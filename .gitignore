@@ -1,0 +1,24 @@
+# NVIDIA RTX Video SDK & proprietary binaries (DO NOT COMMIT)
+sdk/
+*.dll
+*.exe
+*.lib
+*.exp
+*.obj
+*.pdb
+
+# Release archives & local build/dist binaries
+app/release/
+app/dist/payload/
+app/dist/panel/
+app/dist/*.pdf
+
+# Legacy experiments & debug captures/logs
+legacy/
+*.zip
+*.7z
+*.log
+*.bmp
+*.tmp
+.DS_Store
+Thumbs.db

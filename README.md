@@ -1,0 +1,75 @@
+# RTX HDR for Wallpaper Engine
+
+给 Wallpaper Engine 的动态壁纸（**Scene 场景壁纸 & Video 视频壁纸**）实时接入 **NVIDIA RTX HDR（TrueHDR）**，并提供现代 Windows 11 暗色控制面板、线性 scRGB 画面后处理与单壁纸独立配置。
+
+## 核心特性（v1.1.0）
+
+- **Shadow Back Buffer 架构**：通过完整 `IDXGISwapChain4` 包装向 Wallpaper Engine 暴露原格式 SDR 背缓冲，真实交换链以 `R16G16B16A16_FLOAT + scRGB` 呈现，彻底解决此前部分场景/视频壁纸强制 16F 导致的黑屏问题。
+- **全实时热生效（500ms）**：开启/关闭 HDR、调整对比度/饱和度/中间灰/峰值、切换单壁纸 HDR 开关及后处理参数均无需重启 Wallpaper Engine；关闭 HDR 时按 Windows 实际 SDR 白点输出精确中性 SDR。
+- **Windows 11 Fluent 暗色双页签面板**（纯 Win32 + GDI+，零外部依赖，Per-Monitor DPI v2 清晰渲染）：
+  - **HDR 基础**：总开关、柔和/自然/鲜明三档风格、对比度/饱和度独立微调、中间灰/峰值自动读取显示器参数、多屏主显示器壁纸自动识别与标题显示、**按壁纸保存独立配置**。
+  - **画面后处理**：在 TrueHDR 线性 scRGB 输出后实时叠加 **高光柔和压缩**、**阴影提亮/黑位**、**自然饱和度 + 肤色保护** 以及 **HDR 高光安全 3D LUT（`.cube`）调色**（关闭或默认 0 时零额外 GPU 开销）。
+
+---
+
+## 普通用户安装（无需下载 SDK）
+
+直接前往 **GitHub Releases** 下载预编译成品包 `RtxHdrWallpaper-v1.1.0.zip`（已内置运行时 `nvngx_truehdr.dll` 与许可声明）：
+
+1. 确保系统为 **Windows 10/11**、配备 **NVIDIA RTX 20 系及以上显卡**，且已在系统显示设置中开启 **HDR**。
+2. 解压 `RtxHdrWallpaper-v1.1.0.zip`。
+3. 右键 `install.ps1` → **使用 PowerShell 运行**（会自动申请管理员权限并定位 Steam 中的 Wallpaper Engine）。
+4. 双击桌面快捷方式 **RTX HDR Wallpaper** 打开控制面板调节参数。
+5. **卸载**：可在 Windows「应用和功能」中卸载 *RTX HDR for Wallpaper Engine*，或管理员运行 `uninstall.ps1`。
+
+> 若 Wallpaper Engine 更新或 Steam 校验完整性覆盖了 `dxgi.dll`，打开面板点击左下角 **「修复安装」** 即可一键恢复。
+
+---
+
+## 开发者自行编译
+
+本仓库不包含 NVIDIA 专有 SDK 文件（已通过 `.gitignore` 排除）。如需从源码自行编译：
+
+1. 安装 **Visual Studio 2022 Build Tools**（勾选「使用 C++ 的桌面开发」）。
+2. 前往 [NVIDIA Developer](https://developer.nvidia.com/rtx-video-sdk) 同意许可协议并下载 **NVIDIA RTX Video SDK**，将其中的头文件、静态库与运行时放入仓库的 `sdk/` 目录：
+   ```text
+   sdk/
+   ├─ include/   (nvsdk_ngx*.h)
+   ├─ lib/x64/   (nvsdk_ngx_s.lib 等)
+   └─ bin/x64/   (nvngx_truehdr.dll)
+   ```
+3. 执行构建脚本：
+   ```powershell
+   cd src\proxy ; cmd /c build.bat    # 生成 dxgi.dll
+   cd ..\panel  ; cmd /c build.bat    # 生成 RtxHdrPanel.exe
+   ```
+
+---
+
+## 工作原理
+
+```text
+Wallpaper Engine 调用 CreateSwapChainForHwnd / CreateSwapChain（仅桌面壁纸窗口）
+   └─ dxgi.dll 代理将真实交换链升级为 R16G16B16A16_FLOAT + scRGB (G10_NONE_P709)
+        └─ 返回完整 IDXGISwapChain4 包装体（ScWrapper）
+             ├─ GetBuffer() 向 WE 暴露原格式 SDR Shadow Back Buffer（如 R8G8B8A8_UNORM）
+             └─ 每帧 Present 前：保存/恢复 D3D11 状态 → Shadow → NGX TrueHDR → 可选线性后处理/3D LUT → 真实 FP16 背缓冲
+```
+
+---
+
+## 已知说明
+
+- 未做商业代码签名，杀毒软件可能对注入游戏目录的 `dxgi.dll` 产生启发式提醒（安装脚本支持一键添加 Defender 排除路径）。
+- 配置文件位于 `%LOCALAPPDATA%\RtxHdrWallpaper\`（`config.json`、`wallpapers.json`、`wallpaper-profiles.json`），日志为 `dxgi-proxy.log` 与 Wallpaper Engine 目录下的 `ngx_hdr.log`。
+- **请勿**将旧版 `nvngx.dll` 放入 Wallpaper Engine 目录，否则会导致 NGX 初始化失败。
+
+## 致谢与参考
+
+- 本项目的 NVIDIA RTX Video SDK（TrueHDR）接入思路与参数交互设计参考了 **[Luma HDR Photo Viewer](https://github.com/lueluelue12138/luma-hdr-photo-viewer)**。
+
+## 许可与第三方声明
+
+- 本仓库原创源码与脚本采用 **MIT License**（见 [LICENSE](LICENSE)）。
+- 预编译 Release 包中附带的 `nvngx_truehdr.dll` 属于 **NVIDIA Corporation** 专有组件，受 **NVIDIA RTX SDKs License** 约束，不适用 MIT 开源协议（详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。
+- 本项目为独立社区开源工具，与 NVIDIA Corporation 及 Wallpaper Engine 无官方关联或背书。
