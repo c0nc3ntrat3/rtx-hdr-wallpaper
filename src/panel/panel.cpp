@@ -1374,6 +1374,8 @@ static std::string ResolveActiveWallpaperFile(const std::string& cfgJson) {
     return JsonStr(selBlock, "file");
 }
 
+static void ReleaseWallpaperBackdrop();
+
 static void RefreshWallpaperAndInstall(bool reloadProfileIfChanged) {
     std::string prevId = g_wpId;
     g_weDir = FindWeDir();
@@ -1423,6 +1425,9 @@ static void RefreshWallpaperAndInstall(bool reloadProfileIfChanged) {
     g_wpHdrOn = (known != 0);
 
     if (prevId != g_wpId) {
+        // A desktop capture belongs to the old wallpaper; drop it even when the new
+        // wallpaper has no preview image (otherwise the stale capture would stick).
+        if (g_wpBgIsDesktopCapture) ReleaseWallpaperBackdrop();
         g_wpBgIsDesktopCapture = false;
         if (reloadProfileIfChanged) LoadConfigForCurrentWallpaper();
     }
@@ -1486,7 +1491,10 @@ static bool CaptureDesktopBackdrop(HWND hwnd) {
     bool ok = false;
     if (sdc && mdc && hbm) {
         HGDIOBJ old = SelectObject(mdc, hbm);
-        if (BitBlt(mdc, 0, 0, mw, mh, sdc, mi.rcMonitor.left, mi.rcMonitor.top, SRCCOPY)) {
+        const BOOL bltOk = BitBlt(mdc, 0, 0, mw, mh, sdc, mi.rcMonitor.left, mi.rcMonitor.top, SRCCOPY);
+        // GDI+ requires the HBITMAP not to be selected into a DC while a Bitmap wraps it.
+        SelectObject(mdc, old);
+        if (bltOk) {
             Bitmap src(hbm, nullptr);
             if (src.GetLastStatus() == Ok) {
                 const int dstW = 640, dstH = 360;
@@ -1506,7 +1514,6 @@ static bool CaptureDesktopBackdrop(HWND hwnd) {
                 }
             }
         }
-        SelectObject(mdc, old);
     }
     if (hbm) DeleteObject(hbm);
     if (mdc) DeleteDC(mdc);
@@ -1520,6 +1527,23 @@ static bool CaptureDesktopBackdrop(HWND hwnd) {
     return ok;
 }
 
+// AdjustWindowRectEx is not DPI aware. A per-monitor-v2 window moved to a monitor
+// with a different scale factor (WM_DPICHANGED) would otherwise size its client
+// area with the wrong non-client metrics, clipping the layout by the caption-height
+// difference. Resolve the DPI-aware API (Windows 10 1607+) dynamically.
+typedef BOOL(WINAPI* PFN_AdjustWindowRectExForDpi)(LPRECT, DWORD, BOOL, DWORD, UINT);
+static BOOL AdjustWindowRectForDpi(LPRECT prc, DWORD style, BOOL menu, DWORD exStyle, UINT dpi) {
+    static PFN_AdjustWindowRectExForDpi fn = nullptr;
+    static bool resolved = false;
+    if (!resolved) {
+        resolved = true;
+        if (HMODULE u32 = GetModuleHandleW(L"user32.dll"))
+            fn = (PFN_AdjustWindowRectExForDpi)GetProcAddress(u32, "AdjustWindowRectExForDpi");
+    }
+    if (fn && dpi >= 96) return fn(prc, style, menu, exStyle, dpi);
+    return AdjustWindowRectEx(prc, style, menu, exStyle);
+}
+
 static void ResizePanelForTab(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return;
     RECT curWr{};
@@ -1529,7 +1553,7 @@ static void ResizePanelForTab(HWND hwnd) {
 
     DWORD style = (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE);
     RECT wr = { 0, 0, SI((float)CurrentLogicalW()), SI((float)LOGICAL_H) };
-    AdjustWindowRectEx(&wr, style, FALSE, 0);
+    AdjustWindowRectForDpi(&wr, style, FALSE, 0, g_dpi);
     int newW = wr.right - wr.left;
     int newH = wr.bottom - wr.top;
     int nx = curCenterX - newW / 2;
@@ -2319,9 +2343,6 @@ static Color ModeColor(int mode) {
     return Color(255, 118, 185, 0);                 // nvidia #76B900  HDR enhance
 }
 
-static const wchar_t* ModeNameShort(int mode) {
-    return mode == 1 ? L"排除" : (mode == 2 ? L"压暗" : L"增强");
-}
 static const wchar_t* ModeNameLong(int mode) {
     return mode == 1 ? L"SDR 排除" : (mode == 2 ? L"护眼压暗" : L"HDR 增强");
 }
@@ -3552,7 +3573,7 @@ static void RenderPanelToDC(HDC hdc, int cw, int ch) {
             drawCard(g_L.cardEnhance, L"显示增强");
 
             DrawTextLeft(g, L"RTX HDR 实时增强", fLabelBold, Color(255, 242, 246, 252), 36, 156, 260, 22);
-            DrawTextLeft(g, L"自动将动态壁纸扩展至真 HDR（500ms 内热生效）", fSub, Color(255, 132, 144, 166), 36, 177, 340, 18);
+            DrawTextLeft(g, L"自动将动态壁纸扩展至真 HDR（250ms 内热生效）", fSub, Color(255, 132, 144, 166), 36, 177, 340, 18);
             DrawToggleSwitch(g, g_L.toggleHdr, g_cfg.hdrEnabled, g_hover == CTL_TOGGLE_HDR);
 
             Pen divPen(Color(255, 39, 45, 60), S(1.0f));
@@ -5786,7 +5807,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     RECT wr = {0, 0, SI(LOGICAL_W), SI(LOGICAL_H)};
-    AdjustWindowRectEx(&wr, style, FALSE, 0);
+    AdjustWindowRectForDpi(&wr, style, FALSE, 0, g_dpi);
     int winW = wr.right - wr.left;
     int winH = wr.bottom - wr.top;
     int x = (GetSystemMetrics(SM_CXSCREEN) - winW) / 2;

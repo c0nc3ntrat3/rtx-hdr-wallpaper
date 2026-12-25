@@ -10,13 +10,13 @@ extern DXGI_FORMAT WrapperHdrFormat();
 extern HRESULT WrapperGetBuffer(IDXGISwapChain* real, DXGI_FORMAT origFmt, UINT idx, REFIID riid, void** surf);
 extern void WrapperBeforeResize(IDXGISwapChain* real);
 extern void WrapperAfterResize(IDXGISwapChain* real, DXGI_FORMAT origFmt, bool hdrUpgraded);
-extern void WrapperProcessFrame(IDXGISwapChain* real, DXGI_FORMAT origFmt, const char* where);
+extern void WrapperProcessFrame(IDXGISwapChain* real, DXGI_FORMAT origFmt, const char* where, HWND hwnd);
 extern void WrapperReleaseChain(IDXGISwapChain* real);
 
 class ScWrapper : public IDXGISwapChain4 {
 public:
-    ScWrapper(IDXGISwapChain* real, DXGI_FORMAT origFmt, bool hdrUpgraded)
-        : real_(real), origFmt_(origFmt), hdrUpgraded_(hdrUpgraded) {
+    ScWrapper(IDXGISwapChain* real, DXGI_FORMAT origFmt, bool hdrUpgraded, HWND hwnd = nullptr)
+        : real_(real), origFmt_(origFmt), hdrUpgraded_(hdrUpgraded), hwnd_(hwnd) {
         real_->QueryInterface(__uuidof(IDXGISwapChain1), (void**)&c1_);
         real_->QueryInterface(__uuidof(IDXGISwapChain2), (void**)&c2_);
         real_->QueryInterface(__uuidof(IDXGISwapChain3), (void**)&c3_);
@@ -67,7 +67,7 @@ public:
     // ---------------- IDXGISwapChain
     HRESULT STDMETHODCALLTYPE Present(UINT sync, UINT flags) override {
         if (hdrUpgraded_ && !(flags & DXGI_PRESENT_TEST)) {
-            WrapperProcessFrame(real_, origFmt_, "Present");
+            WrapperProcessFrame(real_, origFmt_, "Present", hwnd_);
         }
         return real_->Present(sync, flags);
     }
@@ -119,7 +119,7 @@ public:
 
     HRESULT STDMETHODCALLTYPE Present1(UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* pp) override {
         if (hdrUpgraded_ && !(flags & DXGI_PRESENT_TEST)) {
-            WrapperProcessFrame(real_, origFmt_, "Present1");
+            WrapperProcessFrame(real_, origFmt_, "Present1", hwnd_);
         }
         return c1_ ? c1_->Present1(sync, flags, pp) : real_->Present(sync, flags);
     }
@@ -174,5 +174,6 @@ private:
     IDXGISwapChain4* c4_ = nullptr;
     DXGI_FORMAT origFmt_ = DXGI_FORMAT_UNKNOWN;
     bool hdrUpgraded_ = false;
+    HWND hwnd_ = nullptr;
     ULONG ref_ = 1;
 };

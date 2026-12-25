@@ -51,7 +51,7 @@ static bool g_enabled = true;
 static bool g_hdr10 = false;
 static bool g_factoryHooked = false;
 static double g_windowsSdrWhiteNits = 200.0;
-static bool g_windowsHdrEnabled = true;
+static bool g_windowsHdrEnabled = false; // fail safe to neutral SDR until the first display query succeeds
 
 typedef HRESULT(STDMETHODCALLTYPE* PFN_CreateSwapChain)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
 typedef HRESULT(STDMETHODCALLTYPE* PFN_CreateSwapChainForHwnd)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
@@ -114,54 +114,83 @@ static std::string ReadFileA(const std::wstring& path) {
     return out;
 }
 
-static void QueryWindowsDisplayState(bool logChanges) {
+// Query the Windows HDR/SDR state of the monitor that hosts `hwnd`. `hdrOn` and
+// `sdrWhite` are in/out: on any query failure the caller's previous values are kept.
+// Wallpaper Engine can render a different wallpaper on every monitor, so each
+// swapchain must track its own monitor instead of always following the primary one.
+static void QueryWindowsDisplayState(HWND hwnd, bool& hdrOn, double& sdrWhite, bool logChanges) {
     UINT32 pathCount = 0, modeCount = 0;
     if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS || pathCount == 0) return;
     std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
     std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
-    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) != ERROR_SUCCESS) return;
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) != ERROR_SUCCESS || pathCount == 0) return;
 
-    // Prefer the primary monitor (source position 0,0) so a secondary monitor's HDR state doesn't skew the primary wallpaper.
     UINT32 chosen = 0;
-    for (UINT32 i = 0; i < pathCount; i++) {
-        UINT32 smIdx = paths[i].sourceInfo.modeInfoIdx;
-        if (smIdx < modeCount && modes[smIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
-            const POINTL& pos = modes[smIdx].sourceMode.position;
-            if (pos.x == 0 && pos.y == 0) { chosen = i; break; }
+    bool matched = false;
+    HMONITOR hmon = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
+    if (hmon) {
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(hmon, &mi)) {
+            for (UINT32 i = 0; i < pathCount; i++) {
+                DISPLAYCONFIG_SOURCE_DEVICE_NAME sn{};
+                sn.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+                sn.header.size = sizeof(sn);
+                sn.header.adapterId = paths[i].sourceInfo.adapterId;
+                sn.header.id = paths[i].sourceInfo.id;
+                if (DisplayConfigGetDeviceInfo(&sn.header) == ERROR_SUCCESS &&
+                    _wcsicmp(sn.viewGdiDeviceName, mi.szDevice) == 0) {
+                    chosen = i;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!matched) {
+        // Fallback when the window/monitor cannot be resolved: prefer the primary
+        // monitor (source position 0,0), otherwise the first active path.
+        for (UINT32 i = 0; i < pathCount; i++) {
+            UINT32 smIdx = paths[i].sourceInfo.modeInfoIdx;
+            if (smIdx < modeCount && modes[smIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+                const POINTL& pos = modes[smIdx].sourceMode.position;
+                if (pos.x == 0 && pos.y == 0) { chosen = i; break; }
+            }
         }
     }
 
-    bool hdrOn = g_windowsHdrEnabled;
+    bool newHdrOn = hdrOn;
     DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO adv{};
     adv.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
     adv.header.size = sizeof(adv);
     adv.header.adapterId = paths[chosen].targetInfo.adapterId;
     adv.header.id = paths[chosen].targetInfo.id;
     if (DisplayConfigGetDeviceInfo(&adv.header) == ERROR_SUCCESS) {
-        hdrOn = (adv.advancedColorEnabled != 0);
+        newHdrOn = (adv.advancedColorEnabled != 0);
     }
 
-    double sdrWhite = hdrOn ? g_windowsSdrWhiteNits : 80.0;
-    if (hdrOn) {
+    double newSdrWhite = newHdrOn ? sdrWhite : 80.0;
+    if (newHdrOn) {
         DISPLAYCONFIG_SDR_WHITE_LEVEL w{};
         w.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
         w.header.size = sizeof(w);
         w.header.adapterId = paths[chosen].targetInfo.adapterId;
         w.header.id = paths[chosen].targetInfo.id;
         if (DisplayConfigGetDeviceInfo(&w.header) == ERROR_SUCCESS && w.SDRWhiteLevel) {
-            sdrWhite = w.SDRWhiteLevel * 80.0 / 1000.0;
+            newSdrWhite = w.SDRWhiteLevel * 80.0 / 1000.0;
         }
-        if (sdrWhite < 80.0) sdrWhite = 80.0;
+        if (newSdrWhite < 80.0) newSdrWhite = 80.0;
     } else {
         // In Windows SDR mode, scRGB 1.0 == 100% SDR white (80 nits reference).
-        sdrWhite = 80.0;
+        newSdrWhite = 80.0;
     }
 
-    bool changed = (hdrOn != g_windowsHdrEnabled) || (fabs(sdrWhite - g_windowsSdrWhiteNits) > 0.5);
-    g_windowsHdrEnabled = hdrOn;
-    g_windowsSdrWhiteNits = sdrWhite;
+    const bool changed = (newHdrOn != hdrOn) || (fabs(newSdrWhite - sdrWhite) > 0.5);
+    hdrOn = newHdrOn;
+    sdrWhite = newSdrWhite;
     if (logChanges && changed) {
-        HdrLog("display state changed: winHdr=%d sdrWhite=%.1f nits", g_windowsHdrEnabled ? 1 : 0, g_windowsSdrWhiteNits);
+        HdrLog("display state changed: hwnd=%p path=%u winHdr=%d sdrWhite=%.1f nits",
+               (void*)hwnd, (unsigned)chosen, hdrOn ? 1 : 0, sdrWhite);
     }
 }
 
@@ -603,17 +632,9 @@ static ULONGLONG GetFileStamp(const std::wstring& path) {
 
 static void ReloadParams() {
     static DWORD last = 0;
-    static DWORD lastDisp = 0;
     DWORD now = GetTickCount();
     if (last && now - last < 250) return;
     last = now;
-
-    // Refresh Windows HDR on/off state & SDR content brightness slider every 1 second
-    // so Win+Alt+B or SDR brightness changes never overexpose or dim the wallpaper.
-    if (!lastDisp || now - lastDisp >= 1000) {
-        lastDisp = now;
-        QueryWindowsDisplayState(true);
-    }
 
     wchar_t exe[MAX_PATH] = {0};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -1462,6 +1483,13 @@ struct ScState {
     bool failed = false;
     bool loggedShadow = false;
     long long frames = 0;
+
+    // Per-swapchain monitor state (refreshed once per second for the window's monitor)
+    HWND hwnd = nullptr;
+    bool dispValid = false;
+    DWORD dispTick = 0;
+    bool winHdrEnabled = false;
+    double winSdrWhiteNits = 80.0;
 };
 
 static std::mutex g_statesMtx;
@@ -2313,13 +2341,15 @@ void WrapperReleaseChain(IDXGISwapChain* real) {
     }
 }
 
-void WrapperProcessFrame(IDXGISwapChain* real, DXGI_FORMAT origFmt, const char* where) {
+void WrapperProcessFrame(IDXGISwapChain* real, DXGI_FORMAT origFmt, const char* where, HWND hwnd) {
     (void)where;
     if (!g_enabled || FlagExists(L"dxgi-proxy-noexpand")) return;
 
     std::lock_guard<std::mutex> lk(g_statesMtx);
     ScState* s = GetStateLocked(real);
-    if (!s || s->failed || !s->ctx) return;
+    if (!s) return;
+    if (hwnd) s->hwnd = hwnd;
+    if (s->failed || !s->ctx) return;
 
     // If Wallpaper Engine has not called GetBuffer yet, nothing has been drawn into shadowTex
     if (!s->shadowTex) return;
@@ -2344,6 +2374,24 @@ void WrapperProcessFrame(IDXGISwapChain* real, DXGI_FORMAT origFmt, const char* 
     // Present-thread mask reload: when regionMaskFile or regionMaskRev changes,
     // EnsureBrushMask drops the old RG8 texture/SRV and loads the new .rhm.
     EnsureBrushMask(s);
+
+    // Per-swapchain monitor state: Wallpaper Engine can drive a separate wallpaper per
+    // monitor, so Windows HDR/SDR state must come from the monitor that hosts THIS
+    // swapchain's window rather than always from the primary monitor.
+    DWORD nowTick = GetTickCount();
+    if (!s->dispValid || nowTick - s->dispTick >= 1000) {
+        s->dispValid = true;
+        s->dispTick = nowTick;
+        bool hdrOn = s->winHdrEnabled;
+        double sdrWhite = s->winSdrWhiteNits;
+        QueryWindowsDisplayState(s->hwnd, hdrOn, sdrWhite, true);
+        s->winHdrEnabled = hdrOn;
+        s->winSdrWhiteNits = sdrWhite;
+    }
+    // FillBaseCb/FillPostCb/FillRegionCb read these; publish this chain's monitor state
+    // for the duration of the frame (all of this runs under g_statesMtx).
+    g_windowsHdrEnabled = s->winHdrEnabled;
+    g_windowsSdrWhiteNits = s->winSdrWhiteNits;
 
     // Save & restore full D3D11 immediate context state around all proxy & NGX work
     D3D11StateGuard guard(s->ctx);
@@ -2517,7 +2565,7 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateSwapChainForHwnd(IDXGIFactory2* self
         ApplyColorSpace(*out, "hwnd");
         IDXGISwapChain* real = nullptr;
         if (SUCCEEDED((*out)->QueryInterface(__uuidof(IDXGISwapChain), (void**)&real)) && real) {
-            ScWrapper* w = new ScWrapper(real, before, true);
+            ScWrapper* w = new ScWrapper(real, before, true, hwnd);
             (*out)->Release();
             *out = static_cast<IDXGISwapChain1*>(w);
             HdrLog("wrapped swapchain -> %p (real %p, origFmt=%d)", (void*)w, (void*)real, (int)before);
@@ -2553,7 +2601,7 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateSwapChain(IDXGIFactory* self, IUnkno
     if (SUCCEEDED(hr) && out && *out && upgrade && !FlagExists(L"dxgi-proxy-nohook")) {
         ApplyColorSpace(*out, "legacy");
         IDXGISwapChain* real = *out;
-        ScWrapper* w = new ScWrapper(real, before, true);
+        ScWrapper* w = new ScWrapper(real, before, true, d.OutputWindow);
         *out = static_cast<IDXGISwapChain*>(w);
         HdrLog("wrapped legacy swapchain -> %p (real %p, origFmt=%d)", (void*)w, (void*)real, (int)before);
     }
@@ -2592,7 +2640,7 @@ static void EnsureReal() {
 
         g_enabled = !FlagExists(L"dxgi-proxy.off");
         g_hdr10 = FlagExists(L"dxgi-proxy-hdr10");
-        QueryWindowsDisplayState(false);
+        QueryWindowsDisplayState(nullptr, g_windowsHdrEnabled, g_windowsSdrWhiteNits, false);
         ReloadParams();
         HdrLog("proxy loaded (shadow-bb v2): real=%p enabled=%d hdr10=%d winHdr=%d sdrWhite=%.1f",
                (void*)g_realDxgi, g_enabled ? 1 : 0, g_hdr10 ? 1 : 0, g_windowsHdrEnabled ? 1 : 0, g_windowsSdrWhiteNits);
