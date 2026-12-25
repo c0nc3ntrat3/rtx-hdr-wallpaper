@@ -1,6 +1,7 @@
 // RTX HDR for Wallpaper Engine — Modern Windows 11 Fluent Dark Control Panel
 // Pure Win32 + GDI+ + DWM, Per-Monitor DPI v2 aware, zero external dependencies.
 
+#define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
 #include <commdlg.h>
 #include <dwmapi.h>
@@ -11,8 +12,16 @@
 #include <vector>
 #include <map>
 #include <cstdio>
+#include <cstdarg>
 #include <cmath>
 #include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <cwchar>
+#include <cctype>
+#include <cerrno>
+#include <cstring>
+#include <utility>
 
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "dwmapi.lib")
@@ -40,6 +49,38 @@
 using namespace Gdiplus;
 
 // ---------------- Data model ----------------
+static const int kMaxRegions = 8;
+static const int kMaxPolyPts = 12;
+static const double kMinRegionSize = 0.02;
+static const double kDefaultFeather = 3.0;
+static const int kMaskW = 512;
+static const int kMaskH = 288;
+static const int kMaskCh = 2;
+static const int kMaskHeaderBytes = 16;
+static const size_t kMaskPixels = (size_t)kMaskW * (size_t)kMaskH * (size_t)kMaskCh;
+static const size_t kMaskFileBytes = (size_t)kMaskHeaderBytes + kMaskPixels;
+
+struct PtNorm {
+    double x, y;
+    PtNorm(double x_ = 0.0, double y_ = 0.0) : x(x_), y(y_) {}
+};
+
+// One independently composited HDR layer. Array order = bottom -> top.
+struct HdrRegion {
+    int mode = 0;      // 0 = HDR enhance, 1 = SDR exclude, 2 = eye-care dim
+    int shape = 0;     // 0 = rounded/rotated rect, 1 = rotated ellipse, 2 = linear gradient, 3 = polygon
+    double x = 0.0, y = 0.0, w = 0.5, h = 1.0;
+    double angle = 0.0;                 // [-180,180] degrees, clockwise on screen
+    double radius = 0.0;                // [0,100] % of the short half-side (100% = capsule)
+    double feather = kDefaultFeather;   // per-layer feather, [0,20] % of screen height
+    double strength = 100.0;            // mode 0 [0,150], mode 1 [0,100], mode 2 [0,80]
+    double lumaMin = 0.0;               // [0,95] %, 0 = off
+    bool hueEnabled = false;
+    double hueCenter = 180.0;           // [0,360] degrees
+    double hueRange = 35.0;             // [5,90] degrees
+    std::vector<PtNorm> pts;            // polygon vertices 3..12
+};
+
 struct Config {
     bool hdrEnabled = true;
     bool vsrEnabled = false;
@@ -59,6 +100,18 @@ struct Config {
     bool skinProtect = true;
     std::string lutPath;       // UTF-8 path to .cube file
     int lutStrength = 100;     // 0..100
+
+    // Region HDR v2 (shared schema with dxgi_proxy.cpp and wallpaper-profiles.json)
+    bool regionEnabled = false;
+    bool regionBaseHdr = false;       // false = native SDR base, true = full-screen HDR base
+    bool regionShowBorder = false;    // mode-coloured outline preview on the wallpaper
+    bool regionBrushEnabled = false;  // free-hand brush mask layer
+    int regionBrushStrength = 100;    // 0..150 %
+    int regionBrushLumaMin = 0;       // 0..95 %, 0 = off
+    std::string regionMaskFile;       // safe basename relative to ...\masks\ (global.rhm / wp_<id>.rhm)
+    int regionMaskRev = 0;            // bumped after every atomic mask save (proxy hot reload key)
+    int regionFeather = 3;            // legacy top-level feather: only inherited by old layers lacking "feather"
+    std::vector<HdrRegion> regions = std::vector<HdrRegion>(1);
 };
 
 static Config g_cfg;
@@ -66,22 +119,57 @@ static double g_sdrWhite = 200.0;
 static double g_maxLum = 1000.0;
 static std::string g_wpId;
 static std::wstring g_wpTitle;
+static std::wstring g_wpPreviewPath;
 static bool g_wpHdrOn = true;
 static bool g_wpHasProfile = false;
 static bool g_installOk = false;
 static std::wstring g_weDir;
 
-static int g_activeTab = 0; // 0 = HDR 基础, 1 = 画面后处理
+static int g_activeTab = 0; // 0 = HDR 基础, 1 = 画面后处理, 2 = 区域 HDR
 static std::wstring g_toastText;
 static DWORD g_toastExpire = 0;
 
 static UINT g_dpi = 96;
-static const int LOGICAL_W = 480;
-static const int LOGICAL_H = 708;
+static const int LOGICAL_W = 500;
+static const int LOGICAL_W_WIDE = 860;
+static const int LOGICAL_H = 748;
+
+static int CurrentLogicalW() { return (g_activeTab == 2) ? LOGICAL_W_WIDE : LOGICAL_W; }
 
 static float S(float v) { return v * (g_dpi / 96.0f); }
 static int SI(float v) { return (int)std::round(S(v)); }
 static float U(int px) { return px * (96.0f / g_dpi); }
+
+// Region editor state (Tab 2)
+enum RegionTool {
+    TOOL_SELECT = 0,
+    TOOL_RECT = 1,
+    TOOL_ELLIPSE = 2,
+    TOOL_GRADIENT = 3,
+    TOOL_POLYGON = 4,
+    TOOL_BRUSH_HDR = 5,
+    TOOL_BRUSH_SDR = 6,
+    TOOL_BRUSH_ERASE = 7
+};
+
+static int g_activeRegion = 0;       // 0..RegionCount()-1
+static int g_regionTool = TOOL_SELECT;
+static int g_inspTab = 0;            // kept in sync: 3 when brush tool active, 0 otherwise
+static int g_brushMode = 0;          // 0 HDR 点亮 / 1 SDR 排除 / 2 橡皮擦
+static int g_brushRadius = 24;       // mask pixels (4..120), session-only brush setting
+static int g_brushFeather = 55;      // 0..100 % soft edge, session-only brush setting
+static bool g_showCanvasBg = true;   // show real wallpaper preview / desktop capture inside canvas
+static Bitmap* g_wpBgBmp = nullptr;  // cached 640x360 wallpaper backdrop for canvas
+static std::wstring g_wpBgLoadedPath;
+static bool g_wpBgIsDesktopCapture = false;
+static float g_canvasMouseLx = 0.0f, g_canvasMouseLy = 0.0f;
+static bool g_canvasMouseIn = false;
+
+static bool IsBrushTool() { return g_regionTool >= TOOL_BRUSH_HDR; }
+
+// Free-hand brush mask (512x288 RG8, interleaved R/G, 294,912 bytes).
+static std::vector<uint8_t> g_brushMask(kMaskPixels, 0);
+static std::wstring g_brushLoadedFile;   // basename currently loaded (empty = none)
 
 // ---------------- File & UTF-8 / JSON helpers ----------------
 static std::wstring DataDir() {
@@ -95,6 +183,11 @@ static std::wstring DataDir() {
 static std::wstring ConfigPath() { return DataDir() + L"\\config.json"; }
 static std::wstring CachePath() { return DataDir() + L"\\wallpapers.json"; }
 static std::wstring ProfilesPath() { return DataDir() + L"\\wallpaper-profiles.json"; }
+static std::wstring MaskDir() {
+    std::wstring d = DataDir() + L"\\masks";
+    CreateDirectoryW(d.c_str(), nullptr);
+    return d;
+}
 
 static bool FileExistsW(const std::wstring& p) {
     DWORD a = GetFileAttributesW(p.c_str());
@@ -104,9 +197,9 @@ static bool FileExistsW(const std::wstring& p) {
 static std::string ReadAll(const std::wstring& p) {
     FILE* f = _wfopen(p.c_str(), L"rb");
     if (!f) return "";
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
+    _fseeki64(f, 0, SEEK_END);
+    long long sz = _ftelli64(f);
+    _fseeki64(f, 0, SEEK_SET);
     std::string s(sz > 0 ? (size_t)sz : 0, '\0');
     if (sz > 0) fread(&s[0], 1, (size_t)sz, f);
     fclose(f);
@@ -124,7 +217,7 @@ static std::wstring Utf8ToWide(const std::string& u8) {
     if (u8.empty()) return L"";
     int n = MultiByteToWideChar(CP_UTF8, 0, u8.data(), (int)u8.size(), nullptr, 0);
     if (n <= 0) return L"";
-    std::wstring w(n, L'\0');
+    std::wstring w((size_t)n, L'\0');
     MultiByteToWideChar(CP_UTF8, 0, u8.data(), (int)u8.size(), &w[0], n);
     return w;
 }
@@ -133,40 +226,35 @@ static std::string WideToUtf8(const std::wstring& w) {
     if (w.empty()) return "";
     int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
     if (n <= 0) return "";
-    std::string u8(n, '\0');
+    std::string u8((size_t)n, '\0');
     WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &u8[0], n, nullptr, nullptr);
     return u8;
 }
 
 static std::string JsonEscape(const std::string& s) {
+    static const char* hex = "0123456789abcdef";
     std::string out;
     out.reserve(s.size() + 16);
-    for (char c : s) {
+    for (unsigned char c : s) {
         if (c == '\\') out += "\\\\";
         else if (c == '"') out += "\\\"";
         else if (c == '\n') out += "\\n";
         else if (c == '\r') out += "\\r";
         else if (c == '\t') out += "\\t";
-        else out.push_back(c);
+        else if (c == '\b') out += "\\b";
+        else if (c == '\f') out += "\\f";
+        else if (c < 0x20) {
+            out += "\\u00";
+            out.push_back(hex[(c >> 4) & 0xF]);
+            out.push_back(hex[c & 0xF]);
+        } else {
+            out.push_back((char)c);
+        }
     }
     return out;
 }
 
-static bool JsonBool(const std::string& j, const char* key, bool* out) {
-    std::string k = std::string("\"") + key + "\"";
-    size_t i = j.find(k);
-    if (i == std::string::npos) return false;
-    i = j.find(':', i + k.size());
-    if (i == std::string::npos) return false;
-    i++;
-    while (i < j.size() && (j[i] == ' ' || j[i] == '\t' || j[i] == '\r' || j[i] == '\n')) i++;
-    if (i < j.size()) {
-        if (j[i] == 't' || j[i] == 'T' || j[i] == '1') { *out = true; return true; }
-        if (j[i] == 'f' || j[i] == 'F' || j[i] == '0') { *out = false; return true; }
-    }
-    return false;
-}
-
+// Lightweight helpers still used for Wallpaper Engine's own config.json (read-only, tolerant).
 static bool JsonNum(const std::string& j, const char* key, double* out) {
     std::string k = std::string("\"") + key + "\"";
     size_t i = j.find(k);
@@ -229,6 +317,231 @@ static std::string ExtractBraceBlock(const std::string& s, size_t openBrace) {
     return "";
 }
 
+// ---------------- Small strict JSON reader for our own config files ----------------
+// Handles arbitrarily long strings (LUT paths), all standard escapes and \uXXXX
+// surrogate pairs, so a serialized config can always be read back losslessly.
+struct JVal {
+    enum Kind { K_NULL, K_BOOL, K_NUM, K_STR, K_ARR, K_OBJ };
+    Kind kind = K_NULL;
+    bool boolean = false;
+    double number = 0.0;
+    std::string str;
+    std::vector<JVal> arr;
+    std::vector<std::pair<std::string, JVal>> obj;
+
+    const JVal* Get(const char* key) const {
+        if (kind != K_OBJ) return nullptr;
+        for (const auto& kv : obj) if (kv.first == key) return &kv.second;
+        return nullptr;
+    }
+    bool GetBool(const char* key, bool* out) const {
+        const JVal* v = Get(key);
+        if (!v || v->kind != K_BOOL) return false;
+        *out = v->boolean;
+        return true;
+    }
+    bool GetNum(const char* key, double* out) const {
+        const JVal* v = Get(key);
+        if (!v || v->kind != K_NUM || !std::isfinite(v->number)) return false;
+        *out = v->number;
+        return true;
+    }
+    bool GetStr(const char* key, std::string* out) const {
+        const JVal* v = Get(key);
+        if (!v || v->kind != K_STR) return false;
+        *out = v->str;
+        return true;
+    }
+};
+
+class JReader {
+public:
+    explicit JReader(const std::string& s) : s_(s) {}
+    bool Parse(JVal& out) {
+        Ws();
+        if (!Value(out)) return false;
+        Ws();
+        return p_ == s_.size();
+    }
+private:
+    const std::string& s_;
+    size_t p_ = 0;
+    int depth_ = 0;
+
+    void Ws() {
+        while (p_ < s_.size()) {
+            char c = s_[p_];
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') ++p_;
+            else break;
+        }
+    }
+    static void AppendUtf8(std::string& out, unsigned int cp) {
+        if (cp <= 0x7F) {
+            out.push_back((char)cp);
+        } else if (cp <= 0x7FF) {
+            out.push_back((char)(0xC0 | (cp >> 6)));
+            out.push_back((char)(0x80 | (cp & 0x3F)));
+        } else if (cp <= 0xFFFF) {
+            out.push_back((char)(0xE0 | (cp >> 12)));
+            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back((char)(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back((char)(0xF0 | (cp >> 18)));
+            out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back((char)(0x80 | (cp & 0x3F)));
+        }
+    }
+    bool Hex4(unsigned int& v) {
+        if (p_ + 4 > s_.size()) return false;
+        v = 0;
+        for (int i = 0; i < 4; ++i) {
+            char c = s_[p_++];
+            v <<= 4;
+            if (c >= '0' && c <= '9') v |= (unsigned int)(c - '0');
+            else if (c >= 'a' && c <= 'f') v |= (unsigned int)(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') v |= (unsigned int)(c - 'A' + 10);
+            else return false;
+        }
+        return true;
+    }
+    bool String(std::string& out) {
+        if (p_ >= s_.size() || s_[p_] != '"') return false;
+        ++p_;
+        out.clear();
+        while (p_ < s_.size()) {
+            unsigned char c = (unsigned char)s_[p_++];
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (p_ >= s_.size()) return false;
+                char e = s_[p_++];
+                switch (e) {
+                case '"': out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/': out.push_back('/'); break;
+                case 'b': out.push_back('\b'); break;
+                case 'f': out.push_back('\f'); break;
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                case 'u': {
+                    unsigned int cp = 0;
+                    if (!Hex4(cp)) return false;
+                    if (cp >= 0xD800 && cp <= 0xDBFF) {
+                        if (p_ + 2 <= s_.size() && s_[p_] == '\\' && s_[p_ + 1] == 'u') {
+                            p_ += 2;
+                            unsigned int lo = 0;
+                            if (!Hex4(lo)) return false;
+                            if (lo >= 0xDC00 && lo <= 0xDFFF)
+                                cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                            else
+                                cp = 0xFFFDu;
+                        } else {
+                            cp = 0xFFFDu;
+                        }
+                    } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                        cp = 0xFFFDu;
+                    }
+                    AppendUtf8(out, cp);
+                    break;
+                }
+                default: return false;
+                }
+            } else if (c < 0x20) {
+                return false;
+            } else {
+                out.push_back((char)c);
+            }
+        }
+        return false;
+    }
+    bool Number(JVal& v) {
+        const char* start = s_.c_str() + p_;
+        char first = *start;
+        if (!(first == '-' || (first >= '0' && first <= '9'))) return false;
+        char* end = nullptr;
+        errno = 0;
+        double d = std::strtod(start, &end);
+        if (end == start) return false;
+        p_ += (size_t)(end - start);
+        v.kind = JVal::K_NUM;
+        v.number = d;
+        return true;
+    }
+    bool Value(JVal& v) {
+        Ws();
+        if (p_ >= s_.size()) return false;
+        char c = s_[p_];
+        if (c == '{') {
+            if (++depth_ > 64) return false;
+            ++p_;
+            v.kind = JVal::K_OBJ;
+            v.obj.clear();
+            Ws();
+            if (p_ < s_.size() && s_[p_] == '}') { ++p_; --depth_; return true; }
+            for (;;) {
+                Ws();
+                std::string key;
+                if (!String(key)) return false;
+                Ws();
+                if (p_ >= s_.size() || s_[p_] != ':') return false;
+                ++p_;
+                JVal child;
+                if (!Value(child)) return false;
+                v.obj.emplace_back(std::move(key), std::move(child));
+                Ws();
+                if (p_ < s_.size() && s_[p_] == ',') { ++p_; continue; }
+                if (p_ < s_.size() && s_[p_] == '}') { ++p_; --depth_; return true; }
+                return false;
+            }
+        }
+        if (c == '[') {
+            if (++depth_ > 64) return false;
+            ++p_;
+            v.kind = JVal::K_ARR;
+            v.arr.clear();
+            Ws();
+            if (p_ < s_.size() && s_[p_] == ']') { ++p_; --depth_; return true; }
+            for (;;) {
+                JVal child;
+                if (!Value(child)) return false;
+                v.arr.push_back(std::move(child));
+                Ws();
+                if (p_ < s_.size() && s_[p_] == ',') { ++p_; continue; }
+                if (p_ < s_.size() && s_[p_] == ']') { ++p_; --depth_; return true; }
+                return false;
+            }
+        }
+        if (c == '"') {
+            v.kind = JVal::K_STR;
+            return String(v.str);
+        }
+        if (s_.compare(p_, 4, "true") == 0) { p_ += 4; v.kind = JVal::K_BOOL; v.boolean = true; return true; }
+        if (s_.compare(p_, 5, "false") == 0) { p_ += 5; v.kind = JVal::K_BOOL; v.boolean = false; return true; }
+        if (s_.compare(p_, 4, "null") == 0) { p_ += 4; v.kind = JVal::K_NULL; return true; }
+        if (c == '-' || (c >= '0' && c <= '9')) return Number(v);
+        return false;
+    }
+};
+
+static bool ParseJson(const std::string& text, JVal& out) {
+    JReader r(text);
+    return r.Parse(out);
+}
+
+// ---------------- Region sanitising / JSON model ----------------
+static int ClampI(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+static double ClampD(double v, double lo, double hi) { return v < lo ? lo : (v > hi ? hi : v); }
+static int RoundClampI(double v, int lo, int hi) {
+    if (!std::isfinite(v)) return lo;
+    if (v <= (double)lo) return lo;
+    if (v >= (double)hi) return hi;
+    return ClampI((int)std::llround(v), lo, hi);
+}
+static double Round6(double v) { return std::round(v * 1e6) / 1e6; }
+static double Round2(double v) { return std::round(v * 100.0) / 100.0; }
+static double MaxRegionStrength(int mode) { return mode == 0 ? 150.0 : (mode == 1 ? 100.0 : 80.0); }
+
 static int DetectPreset(double c, double s) {
     int ci = (int)std::round(c * 200.0);
     int si = (int)std::round(s * 200.0);
@@ -248,106 +561,474 @@ static void ApplyPreset(Config& c, int p) {
     }
 }
 
-static int ClampI(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 static int MiddleGrayFromWhite(double whiteNits) { return ClampI((int)(whiteNits * 0.18 + 0.5), 10, 100); }
 
-static void ParseConfigFields(const std::string& j, Config& c, bool includeMaster) {
-    bool b = false;
-    double v = 0;
-    std::string str;
-    if (includeMaster && JsonBool(j, "hdrEnabled", &b)) c.hdrEnabled = b;
-    if (includeMaster && JsonBool(j, "vsrEnabled", &b)) c.vsrEnabled = b;
-    if (JsonNum(j, "preset", &v)) c.preset = (int)v;
-    if (JsonBool(j, "middleGrayAuto", &b)) c.middleGrayAuto = b ? 1 : 0;
-    if (JsonNum(j, "middleGrayNits", &v)) c.middleGrayNits = ClampI((int)std::round(v), 10, 100);
-    if (JsonBool(j, "peakAuto", &b)) c.peakAuto = b ? 1 : 0;
-    if (JsonNum(j, "peakNits", &v)) c.peakNits = ClampI((int)std::round(v), 400, 2000);
-    if (JsonNum(j, "contrast", &v)) c.contrast = (std::max)(0.0, (std::min)(1.0, v));
-    if (JsonNum(j, "saturation", &v)) c.saturation = (std::max)(0.0, (std::min)(1.0, v));
-    c.preset = DetectPreset(c.contrast, c.saturation);
-
-    if (JsonBool(j, "postEnabled", &b)) c.postEnabled = b;
-    if (JsonNum(j, "highlightRolloff", &v)) c.highlightRolloff = ClampI((int)std::round(v), 0, 100);
-    if (JsonNum(j, "shadowLift", &v)) c.shadowLift = ClampI((int)std::round(v), -50, 50);
-    if (JsonNum(j, "vibrance", &v)) c.vibrance = ClampI((int)std::round(v), -100, 100);
-    if (JsonBool(j, "skinProtect", &b)) c.skinProtect = b;
-    if (JsonStrOpt(j, "lutPath", &str)) c.lutPath = str;
-    if (JsonNum(j, "lutStrength", &v)) c.lutStrength = ClampI((int)std::round(v), 0, 100);
+static void EnsurePolygonFallback(HdrRegion& r) {
+    if (r.pts.size() >= 3) return;
+    double bx = std::isfinite(r.x) ? ClampD(r.x, 0.0, 1.0) : 0.25;
+    double by = std::isfinite(r.y) ? ClampD(r.y, 0.0, 1.0) : 0.25;
+    double bw = std::isfinite(r.w) ? ClampD(r.w, kMinRegionSize, 1.0) : 0.5;
+    double bh = std::isfinite(r.h) ? ClampD(r.h, kMinRegionSize, 1.0) : 0.5;
+    bx = ClampD(bx, 0.0, 1.0 - bw);
+    by = ClampD(by, 0.0, 1.0 - bh);
+    r.pts.clear();
+    r.pts.push_back(PtNorm(bx + bw * 0.5, by));
+    r.pts.push_back(PtNorm(bx + bw, by + bh * 0.5));
+    r.pts.push_back(PtNorm(bx + bw * 0.5, by + bh));
+    r.pts.push_back(PtNorm(bx, by + bh * 0.5));
 }
 
-static std::string SerializeConfigBody(const Config& c, bool includeMaster, const char* indent) {
-    char buf[2048];
-    std::string escLut = JsonEscape(c.lutPath);
-    if (includeMaster) {
-        snprintf(buf, sizeof(buf),
-            "{\n"
-            "%s\"hdrEnabled\": %s,\n"
-            "%s\"vsrEnabled\": %s,\n"
-            "%s\"preset\": %d,\n"
-            "%s\"contrast\": %.3f,\n"
-            "%s\"saturation\": %.3f,\n"
-            "%s\"middleGrayAuto\": %s,\n"
-            "%s\"middleGrayNits\": %d,\n"
-            "%s\"peakAuto\": %s,\n"
-            "%s\"peakNits\": %d,\n"
-            "%s\"postEnabled\": %s,\n"
-            "%s\"highlightRolloff\": %d,\n"
-            "%s\"shadowLift\": %d,\n"
-            "%s\"vibrance\": %d,\n"
-            "%s\"skinProtect\": %s,\n"
-            "%s\"lutPath\": \"%s\",\n"
-            "%s\"lutStrength\": %d\n"
-            "}\n",
-            indent, c.hdrEnabled ? "true" : "false",
-            indent, c.vsrEnabled ? "true" : "false",
-            indent, c.preset < 0 ? 1 : c.preset,
-            indent, c.contrast,
-            indent, c.saturation,
-            indent, c.middleGrayAuto ? "true" : "false",
-            indent, c.middleGrayNits,
-            indent, c.peakAuto ? "true" : "false",
-            indent, c.peakNits,
-            indent, c.postEnabled ? "true" : "false",
-            indent, c.highlightRolloff,
-            indent, c.shadowLift,
-            indent, c.vibrance,
-            indent, c.skinProtect ? "true" : "false",
-            indent, escLut.c_str(),
-            indent, c.lutStrength);
+// Clamp/sanitise a region. Shapes 0/1: x,y in [0,1], w,h >= 0.02, x+w<=1, y+h<=1.
+// Shape 2: x,y = p0 and w,h = p1, each clamped to [0,1] (reversed directions allowed, no x+w limit).
+// Shape 3: pts drive the geometry and x,y,w,h are kept as their bounding box.
+static HdrRegion SanitizeRegion(const HdrRegion& in) {
+    HdrRegion r = in;
+    auto fin = [](double v, double fb) { return std::isfinite(v) ? v : fb; };
+    r.mode = ClampI(r.mode, 0, 2);
+    r.shape = ClampI(r.shape, 0, 3);
+    if (r.shape == 2) {
+        r.x = Round6(ClampD(fin(r.x, 0.0), 0.0, 1.0));
+        r.y = Round6(ClampD(fin(r.y, 0.0), 0.0, 1.0));
+        r.w = Round6(ClampD(fin(r.w, 1.0), 0.0, 1.0));
+        r.h = Round6(ClampD(fin(r.h, 1.0), 0.0, 1.0));
     } else {
-        snprintf(buf, sizeof(buf),
-            "{\n"
-            "%s\"preset\": %d,\n"
-            "%s\"contrast\": %.3f,\n"
-            "%s\"saturation\": %.3f,\n"
-            "%s\"middleGrayAuto\": %s,\n"
-            "%s\"middleGrayNits\": %d,\n"
-            "%s\"peakAuto\": %s,\n"
-            "%s\"peakNits\": %d,\n"
-            "%s\"postEnabled\": %s,\n"
-            "%s\"highlightRolloff\": %d,\n"
-            "%s\"shadowLift\": %d,\n"
-            "%s\"vibrance\": %d,\n"
-            "%s\"skinProtect\": %s,\n"
-            "%s\"lutPath\": \"%s\",\n"
-            "%s\"lutStrength\": %d\n"
-            "  }",
-            indent, c.preset < 0 ? 1 : c.preset,
-            indent, c.contrast,
-            indent, c.saturation,
-            indent, c.middleGrayAuto ? "true" : "false",
-            indent, c.middleGrayNits,
-            indent, c.peakAuto ? "true" : "false",
-            indent, c.peakNits,
-            indent, c.postEnabled ? "true" : "false",
-            indent, c.highlightRolloff,
-            indent, c.shadowLift,
-            indent, c.vibrance,
-            indent, c.skinProtect ? "true" : "false",
-            indent, escLut.c_str(),
-            indent, c.lutStrength);
+        r.x = Round6(ClampD(fin(r.x, 0.0), 0.0, 1.0));
+        r.y = Round6(ClampD(fin(r.y, 0.0), 0.0, 1.0));
+        r.w = Round6(ClampD(fin(r.w, 0.5), kMinRegionSize, 1.0));
+        r.h = Round6(ClampD(fin(r.h, 1.0), kMinRegionSize, 1.0));
+        r.x = Round6(ClampD(r.x, 0.0, 1.0 - r.w));
+        r.y = Round6(ClampD(r.y, 0.0, 1.0 - r.h));
+        if (r.shape == 3) {
+            if (r.pts.size() < 3) EnsurePolygonFallback(r);
+            if (r.pts.size() > kMaxPolyPts) r.pts.resize(kMaxPolyPts);
+            double minx = 1.0, miny = 1.0, maxx = 0.0, maxy = 0.0;
+            for (auto& p : r.pts) {
+                p.x = Round6(ClampD(fin(p.x, 0.5), 0.0, 1.0));
+                p.y = Round6(ClampD(fin(p.y, 0.5), 0.0, 1.0));
+                minx = (std::min)(minx, p.x);
+                miny = (std::min)(miny, p.y);
+                maxx = (std::max)(maxx, p.x);
+                maxy = (std::max)(maxy, p.y);
+            }
+            r.x = Round6(minx);
+            r.y = Round6(miny);
+            r.w = Round6(maxx - minx);
+            r.h = Round6(maxy - miny);
+        }
     }
-    return buf;
+    r.angle = Round2(ClampD(fin(r.angle, 0.0), -180.0, 180.0));
+    r.radius = Round2(ClampD(fin(r.radius, 0.0), 0.0, 100.0));
+    r.feather = Round2(ClampD(fin(r.feather, kDefaultFeather), 0.0, 20.0));
+    r.strength = Round2(ClampD(fin(r.strength, 100.0), 0.0, MaxRegionStrength(r.mode)));
+    r.lumaMin = Round2(ClampD(fin(r.lumaMin, 0.0), 0.0, 95.0));
+    r.hueCenter = Round2(ClampD(fin(r.hueCenter, 180.0), 0.0, 360.0));
+    r.hueRange = Round2(ClampD(fin(r.hueRange, 35.0), 5.0, 90.0));
+    if (r.shape != 3 && !r.pts.empty()) {
+        if (r.pts.size() < 3) {
+            r.pts.clear();
+        } else {
+            if (r.pts.size() > kMaxPolyPts) r.pts.resize(kMaxPolyPts);
+            for (auto& p : r.pts) {
+                p.x = Round6(ClampD(fin(p.x, 0.5), 0.0, 1.0));
+                p.y = Round6(ClampD(fin(p.y, 0.5), 0.0, 1.0));
+            }
+        }
+    }
+    return r;
+}
+
+static void NormalizeRegions(std::vector<HdrRegion>& regs) {
+    if (regs.empty()) regs.push_back(HdrRegion());
+    if (regs.size() > (size_t)kMaxRegions) regs.resize((size_t)kMaxRegions);
+    for (auto& r : regs) r = SanitizeRegion(r);
+}
+
+static bool ParseRegionsValue(const JVal& root, double fallbackFeather, std::vector<HdrRegion>& out) {
+    out.clear();
+    const JVal* arr = root.Get("regions");
+    if (!arr) return false;
+    if (arr->kind != JVal::K_ARR) return true; // malformed -> treated as empty -> default single region
+    for (const JVal& el : arr->arr) {
+        if (out.size() >= (size_t)kMaxRegions) break;
+        if (el.kind != JVal::K_OBJ) continue;
+        HdrRegion r;
+        r.feather = ClampD(fallbackFeather, 0.0, 20.0);
+        double v = 0.0;
+        bool b = false;
+        bool any = false;
+        if (el.GetNum("mode", &v)) { r.mode = RoundClampI(v, 0, 2); any = true; }
+        if (el.GetNum("shape", &v)) { r.shape = RoundClampI(v, 0, 3); any = true; }
+        if (el.GetNum("x", &v)) { r.x = v; any = true; }
+        if (el.GetNum("y", &v)) { r.y = v; any = true; }
+        if (el.GetNum("w", &v)) { r.w = v; any = true; }
+        if (el.GetNum("h", &v)) { r.h = v; any = true; }
+        if (el.GetNum("angle", &v)) r.angle = v;
+        if (el.GetNum("radius", &v)) r.radius = v;
+        if (el.GetNum("feather", &v)) { r.feather = v; any = true; }
+        if (el.GetNum("strength", &v)) r.strength = v;
+        if (el.GetNum("lumaMin", &v)) r.lumaMin = v;
+        if (el.GetBool("hueEnabled", &b)) r.hueEnabled = b;
+        if (el.GetNum("hueCenter", &v)) r.hueCenter = v;
+        if (el.GetNum("hueRange", &v)) r.hueRange = v;
+        const JVal* pts = el.Get("pts");
+        if (pts && pts->kind == JVal::K_ARR) {
+            any = true;
+            for (const JVal& pv : pts->arr) {
+                if (r.pts.size() >= 64) break;
+                if (pv.kind == JVal::K_ARR && pv.arr.size() >= 2 &&
+                    pv.arr[0].kind == JVal::K_NUM && pv.arr[1].kind == JVal::K_NUM &&
+                    std::isfinite(pv.arr[0].number) && std::isfinite(pv.arr[1].number)) {
+                    r.pts.push_back(PtNorm(pv.arr[0].number, pv.arr[1].number));
+                }
+            }
+        }
+        if (!any) continue;
+        out.push_back(SanitizeRegion(r));
+    }
+    return true;
+}
+
+static std::string SanitizeMaskFileName(const std::string& raw);
+
+static void ParseConfigFields(const std::string& j, Config& c, bool includeMaster) {
+    JVal root;
+    if (!ParseJson(j, root) || root.kind != JVal::K_OBJ) return;
+    bool b = false;
+    double v = 0.0;
+    std::string str;
+
+    if (includeMaster && root.GetBool("hdrEnabled", &b)) c.hdrEnabled = b;
+    if (includeMaster && root.GetBool("vsrEnabled", &b)) c.vsrEnabled = b;
+    if (root.GetNum("preset", &v)) c.preset = RoundClampI(v, -1, 2);
+    if (root.GetBool("middleGrayAuto", &b)) c.middleGrayAuto = b ? 1 : 0;
+    if (root.GetNum("middleGrayNits", &v)) c.middleGrayNits = RoundClampI(v, 10, 100);
+    if (root.GetBool("peakAuto", &b)) c.peakAuto = b ? 1 : 0;
+    if (root.GetNum("peakNits", &v)) c.peakNits = RoundClampI(v, 400, 2000);
+    if (root.GetNum("contrast", &v)) c.contrast = ClampD(v, 0.0, 1.0);
+    if (root.GetNum("saturation", &v)) c.saturation = ClampD(v, 0.0, 1.0);
+    c.preset = DetectPreset(c.contrast, c.saturation);
+
+    if (root.GetBool("postEnabled", &b)) c.postEnabled = b;
+    if (root.GetNum("highlightRolloff", &v)) c.highlightRolloff = RoundClampI(v, 0, 100);
+    if (root.GetNum("shadowLift", &v)) c.shadowLift = RoundClampI(v, -50, 50);
+    if (root.GetNum("vibrance", &v)) c.vibrance = RoundClampI(v, -100, 100);
+    if (root.GetBool("skinProtect", &b)) c.skinProtect = b;
+    if (root.GetStr("lutPath", &str)) c.lutPath = str;
+    if (root.GetNum("lutStrength", &v)) c.lutStrength = RoundClampI(v, 0, 100);
+
+    if (root.GetBool("regionEnabled", &b)) c.regionEnabled = b;
+    if (root.GetBool("regionShowBorder", &b)) c.regionShowBorder = b;
+    if (root.GetBool("regionBrushEnabled", &b)) c.regionBrushEnabled = b;
+    if (root.GetNum("regionBrushStrength", &v)) c.regionBrushStrength = RoundClampI(v, 0, 150);
+    if (root.GetNum("regionBrushLumaMin", &v)) c.regionBrushLumaMin = RoundClampI(v, 0, 95);
+    if (root.GetStr("regionMaskFile", &str)) c.regionMaskFile = SanitizeMaskFileName(str);
+    if (root.GetNum("regionMaskRev", &v)) c.regionMaskRev = RoundClampI(v, 0, 2000000000);
+
+    // v1 migration: baseHdr did not exist; regionInvert=true meant "exclude regions from HDR".
+    bool hasBase = (root.Get("regionBaseHdr") != nullptr);
+    bool hasInvert = false, invert = false;
+    { bool ib = false; if (root.GetBool("regionInvert", &ib)) { hasInvert = true; invert = ib; } }
+    int legacyMode = -1;
+    if (hasBase) {
+        bool base = false;
+        root.GetBool("regionBaseHdr", &base);
+        c.regionBaseHdr = base;
+    } else if (hasInvert) {
+        c.regionBaseHdr = invert;
+        legacyMode = invert ? 1 : 0;
+    }
+    if (root.GetNum("regionFeather", &v)) c.regionFeather = RoundClampI(v, 0, 20);
+
+    std::vector<HdrRegion> regs;
+    if (ParseRegionsValue(root, (double)c.regionFeather, regs)) {
+        if (regs.empty()) {
+            HdrRegion d;
+            d.feather = ClampD((double)c.regionFeather, 0.0, 20.0);
+            regs.assign(1, SanitizeRegion(d));
+        }
+        c.regions = regs;
+    }
+    if (legacyMode >= 0) {
+        for (auto& r : c.regions) {
+            r.mode = legacyMode;
+            r.strength = ClampD(r.strength, 0.0, MaxRegionStrength(legacyMode));
+        }
+    }
+    NormalizeRegions(c.regions);
+}
+
+static void AppendF(std::string& out, const char* fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int n = vsnprintf(nullptr, 0, fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        size_t old = out.size();
+        out.resize(old + (size_t)n + 1);
+        vsnprintf(&out[old], (size_t)n + 1, fmt, ap2);
+        out.resize(old + (size_t)n);
+    }
+    va_end(ap2);
+}
+
+// ---------------- Safe mask file names / .rhm IO ----------------
+static bool SafeMaskFileNameW(const std::wstring& n) {
+    if (n.empty() || n.size() > 150) return false;
+    if (n == L"." || n == L"..") return false;
+    if (n.front() == L' ' || n.back() == L' ' || n.back() == L'.') return false;
+    if (n.find(L"..") != std::wstring::npos) return false;
+    for (wchar_t c : n) {
+        if (c < 32 || c > 126 || c == L'<' || c == L'>' || c == L':' || c == L'"' ||
+            c == L'/' || c == L'\\' || c == L'|' || c == L'?' || c == L'*') return false;
+    }
+    if (n.size() < 5) return false;
+    wchar_t ext[5] = {0};
+    for (int i = 0; i < 4; ++i) {
+        wchar_t c = n[n.size() - 4 + (size_t)i];
+        ext[i] = (c >= L'A' && c <= L'Z') ? (wchar_t)(c + 32) : c;
+    }
+    if (std::wcscmp(ext, L".rhm") != 0) return false;
+    size_t dot = n.find(L'.');
+    std::wstring base = (dot == std::wstring::npos) ? n : n.substr(0, dot);
+    for (auto& ch : base) if (ch >= L'a' && ch <= L'z') ch = (wchar_t)(ch - 32);
+    static const wchar_t* kReserved[] = {
+        L"CON", L"PRN", L"AUX", L"NUL",
+        L"COM1", L"COM2", L"COM3", L"COM4", L"COM5", L"COM6", L"COM7", L"COM8", L"COM9",
+        L"LPT1", L"LPT2", L"LPT3", L"LPT4", L"LPT5", L"LPT6", L"LPT7", L"LPT8", L"LPT9"
+    };
+    for (const wchar_t* res : kReserved) if (base == res) return false;
+    return true;
+}
+
+// Turn an arbitrary configured string into a safe basename inside ...\masks\.
+// Path components are stripped, traversal/".." and illegal characters are rejected;
+// returns "" when nothing safe can be salvaged.
+static std::string SanitizeMaskFileName(const std::string& raw) {
+    std::wstring w = Utf8ToWide(raw);
+    size_t a = w.find_first_not_of(L" \t\r\n");
+    if (a == std::wstring::npos) return "";
+    size_t b = w.find_last_not_of(L" \t\r\n");
+    w = w.substr(a, b - a + 1);
+    size_t sl = w.find_last_of(L"/\\");
+    if (sl != std::wstring::npos) w = w.substr(sl + 1);
+    if (w.empty()) return "";
+    if (w.size() < 4 || _wcsicmp(w.c_str() + w.size() - 4, L".rhm") != 0) {
+        if (w.back() != L'.') w += L".rhm";
+    }
+    if (w.size() > 150) {
+        std::wstring stem = w.substr(0, w.size() - 4);
+        if (stem.size() > 145) stem.resize(145);
+        w = stem + L".rhm";
+    }
+    if (!SafeMaskFileNameW(w)) return "";
+    return WideToUtf8(w);
+}
+
+static std::string DefaultMaskFileName() {
+    std::string base = "global";
+    if (!g_wpId.empty() && g_wpId.size() <= 48) {
+        bool ok = true;
+        for (char c : g_wpId) {
+            if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '-')) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) base = "wp_" + g_wpId;
+    }
+    return base + ".rhm";
+}
+
+static void EnsureBrushVector() {
+    if (g_brushMask.size() != kMaskPixels) g_brushMask.assign(kMaskPixels, 0);
+}
+
+static bool MaskHasInk(const std::vector<uint8_t>& b) {
+    for (size_t i = 0; i < b.size(); ++i) if (b[i]) return true;
+    return false;
+}
+
+static bool ReadMaskFile(const std::wstring& path, std::vector<uint8_t>& out) {
+    out.clear();
+    FILE* f = _wfopen(path.c_str(), L"rb");
+    if (!f) return false;
+    _fseeki64(f, 0, SEEK_END);
+    long long sz = _ftelli64(f);
+    _fseeki64(f, 0, SEEK_SET);
+    if (sz != (long long)kMaskFileBytes) { fclose(f); return false; }
+    unsigned char hdr[kMaskHeaderBytes];
+    if (fread(hdr, 1, kMaskHeaderBytes, f) != kMaskHeaderBytes) { fclose(f); return false; }
+    if (hdr[0] != 'R' || hdr[1] != 'H' || hdr[2] != 'M' || hdr[3] != '1') { fclose(f); return false; }
+    uint32_t w = 0, h = 0, c = 0;
+    memcpy(&w, hdr + 4, 4);
+    memcpy(&h, hdr + 8, 4);
+    memcpy(&c, hdr + 12, 4);
+    if (w != (uint32_t)kMaskW || h != (uint32_t)kMaskH || c != (uint32_t)kMaskCh) { fclose(f); return false; }
+    out.resize(kMaskPixels);
+    size_t got = fread(out.data(), 1, kMaskPixels, f);
+    fclose(f);
+    if (got != kMaskPixels) { out.clear(); return false; }
+    return true;
+}
+
+// Write "<name>.rhm.tmp" then atomically replace "<name>.rhm". The temporary file
+// is never named by the config, so the proxy (which only opens regionMaskFile) never sees it.
+static bool WriteMaskFileAtomic(const std::wstring& finalPath, const std::vector<uint8_t>& buf) {
+    if (buf.size() != kMaskPixels) return false;
+    std::wstring tmp = finalPath + L".tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    unsigned char hdr[kMaskHeaderBytes] = { 'R', 'H', 'M', '1', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    uint32_t w = (uint32_t)kMaskW, ht = (uint32_t)kMaskH, ch = (uint32_t)kMaskCh;
+    memcpy(hdr + 4, &w, 4);
+    memcpy(hdr + 8, &ht, 4);
+    memcpy(hdr + 12, &ch, 4);
+    DWORD written = 0;
+    bool ok = WriteFile(h, hdr, (DWORD)kMaskHeaderBytes, &written, nullptr) && written == (DWORD)kMaskHeaderBytes;
+    if (ok) ok = WriteFile(h, buf.data(), (DWORD)buf.size(), &written, nullptr) && written == (DWORD)buf.size();
+    if (ok) ok = FlushFileBuffers(h) != FALSE;
+    CloseHandle(h);
+    if (ok) ok = MoveFileExW(tmp.c_str(), finalPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+    if (!ok) DeleteFileW(tmp.c_str());
+    return ok;
+}
+
+static std::wstring EnsureMaskFileNameW() {
+    std::string safe = SanitizeMaskFileName(g_cfg.regionMaskFile);
+    if (safe.empty()) safe = DefaultMaskFileName();
+    g_cfg.regionMaskFile = safe;
+    return Utf8ToWide(safe);
+}
+
+static void EnsureBrushLoaded(bool force = false) {
+    EnsureBrushVector();
+    std::wstring name = Utf8ToWide(SanitizeMaskFileName(g_cfg.regionMaskFile));
+    std::string nameU8 = WideToUtf8(name);
+    if (g_cfg.regionMaskFile != nameU8) g_cfg.regionMaskFile = nameU8;
+    if (name.empty()) {
+        g_brushMask.assign(kMaskPixels, 0);
+        g_brushLoadedFile.clear();
+        return;
+    }
+    if (!force && name == g_brushLoadedFile) return;
+    std::vector<uint8_t> tmp;
+    if (ReadMaskFile(MaskDir() + L"\\" + name, tmp)) g_brushMask.swap(tmp);
+    else g_brushMask.assign(kMaskPixels, 0);
+    g_brushLoadedFile = name;
+}
+
+static void BumpMaskRev() {
+    if (g_cfg.regionMaskRev < 0) g_cfg.regionMaskRev = 0;
+    if (g_cfg.regionMaskRev >= 2000000000) g_cfg.regionMaskRev = 1;
+    else g_cfg.regionMaskRev++;
+}
+
+// ---------------- Brush stamping (pure logic, shared by panel canvas and overlay) ----------------
+static void StampMaskCircle(std::vector<uint8_t>& buf, float cx, float cy, int mode, float radius, float featherFrac) {
+    if (buf.size() != kMaskPixels || radius < 0.5f) return;
+    if (featherFrac < 0.0f) featherFrac = 0.0f;
+    if (featherFrac > 1.0f) featherFrac = 1.0f;
+    float r2 = radius * radius;
+    float inner = radius * (1.0f - featherFrac);
+    float inner2 = inner * inner;
+    int x0 = (std::max)(0, (int)std::floor(cx - radius - 1.0f));
+    int x1 = (std::min)(kMaskW - 1, (int)std::ceil(cx + radius + 1.0f));
+    int y0 = (std::max)(0, (int)std::floor(cy - radius - 1.0f));
+    int y1 = (std::min)(kMaskH - 1, (int)std::ceil(cy + radius + 1.0f));
+    for (int y = y0; y <= y1; ++y) {
+        float dy = (float)y + 0.5f - cy;
+        for (int x = x0; x <= x1; ++x) {
+            float dx = (float)x + 0.5f - cx;
+            float d2 = dx * dx + dy * dy;
+            if (d2 > r2) continue;
+            float a = 1.0f;
+            if (d2 > inner2 && featherFrac > 0.001f) {
+                float t = (radius - std::sqrt(d2)) / (radius - inner);
+                if (t < 0.0f) t = 0.0f;
+                if (t > 1.0f) t = 1.0f;
+                a = t * t * (3.0f - 2.0f * t);
+            }
+            size_t idx = ((size_t)y * (size_t)kMaskW + (size_t)x) * 2;
+            if (mode == 0) {
+                buf[idx] = (uint8_t)std::lround((float)buf[idx] + (255.0f - (float)buf[idx]) * a);
+            } else if (mode == 1) {
+                buf[idx + 1] = (uint8_t)std::lround((float)buf[idx + 1] + (255.0f - (float)buf[idx + 1]) * a);
+            } else {
+                buf[idx] = (uint8_t)std::lround((float)buf[idx] * (1.0f - a));
+                buf[idx + 1] = (uint8_t)std::lround((float)buf[idx + 1] * (1.0f - a));
+            }
+        }
+    }
+}
+
+static void StampMaskSegment(std::vector<uint8_t>& buf, float x0, float y0, float x1, float y1,
+                             int mode, float radius, float featherFrac) {
+    float dx = x1 - x0, dy = y1 - y0;
+    float dist = std::sqrt(dx * dx + dy * dy);
+    float step = (std::max)(0.75f, radius * 0.22f);
+    int n = (std::max)(1, (int)std::ceil(dist / step));
+    for (int i = 0; i <= n; ++i) {
+        float t = (float)i / (float)n;
+        StampMaskCircle(buf, x0 + dx * t, y0 + dy * t, mode, radius, featherFrac);
+    }
+}
+
+// ---------------- config/profiles serialisation ----------------
+static std::string SerializeConfigBody(const Config& c, bool includeMaster, const char* indent) {
+    // std::string based: never truncates long LUT paths or 8 full layers.
+    std::string out;
+    out.reserve(2048 + c.lutPath.size() + c.regions.size() * 512);
+    std::string escLut = JsonEscape(c.lutPath);
+    std::string escMask = JsonEscape(SanitizeMaskFileName(c.regionMaskFile));
+    out += "{\n";
+    if (includeMaster) {
+        AppendF(out, "%s\"hdrEnabled\": %s,\n", indent, c.hdrEnabled ? "true" : "false");
+        AppendF(out, "%s\"vsrEnabled\": %s,\n", indent, c.vsrEnabled ? "true" : "false");
+    }
+    AppendF(out, "%s\"preset\": %d,\n", indent, c.preset < 0 ? 1 : c.preset);
+    AppendF(out, "%s\"contrast\": %.3f,\n", indent, c.contrast);
+    AppendF(out, "%s\"saturation\": %.3f,\n", indent, c.saturation);
+    AppendF(out, "%s\"middleGrayAuto\": %s,\n", indent, c.middleGrayAuto ? "true" : "false");
+    AppendF(out, "%s\"middleGrayNits\": %d,\n", indent, c.middleGrayNits);
+    AppendF(out, "%s\"peakAuto\": %s,\n", indent, c.peakAuto ? "true" : "false");
+    AppendF(out, "%s\"peakNits\": %d,\n", indent, c.peakNits);
+    AppendF(out, "%s\"postEnabled\": %s,\n", indent, c.postEnabled ? "true" : "false");
+    AppendF(out, "%s\"highlightRolloff\": %d,\n", indent, c.highlightRolloff);
+    AppendF(out, "%s\"shadowLift\": %d,\n", indent, c.shadowLift);
+    AppendF(out, "%s\"vibrance\": %d,\n", indent, c.vibrance);
+    AppendF(out, "%s\"skinProtect\": %s,\n", indent, c.skinProtect ? "true" : "false");
+    AppendF(out, "%s\"lutPath\": \"%s\",\n", indent, escLut.c_str());
+    AppendF(out, "%s\"lutStrength\": %d,\n", indent, c.lutStrength);
+
+    AppendF(out, "%s\"regionEnabled\": %s,\n", indent, c.regionEnabled ? "true" : "false");
+    AppendF(out, "%s\"regionBaseHdr\": %s,\n", indent, c.regionBaseHdr ? "true" : "false");
+    AppendF(out, "%s\"regionShowBorder\": %s,\n", indent, c.regionShowBorder ? "true" : "false");
+    AppendF(out, "%s\"regionBrushEnabled\": %s,\n", indent, c.regionBrushEnabled ? "true" : "false");
+    AppendF(out, "%s\"regionBrushStrength\": %d,\n", indent, ClampI(c.regionBrushStrength, 0, 150));
+    AppendF(out, "%s\"regionBrushLumaMin\": %d,\n", indent, ClampI(c.regionBrushLumaMin, 0, 95));
+    AppendF(out, "%s\"regionMaskFile\": \"%s\",\n", indent, escMask.c_str());
+    AppendF(out, "%s\"regionMaskRev\": %d,\n", indent, c.regionMaskRev < 0 ? 0 : c.regionMaskRev);
+    AppendF(out, "%s\"regionFeather\": %d,\n", indent, ClampI(c.regionFeather, 0, 20));
+    AppendF(out, "%s\"regions\": [\n", indent);
+
+    std::vector<HdrRegion> regs = c.regions;
+    NormalizeRegions(regs);
+    for (size_t i = 0; i < regs.size(); ++i) {
+        const HdrRegion& r = regs[i];
+        AppendF(out, "%s  {\"mode\": %d, \"shape\": %d, \"x\": %.6f, \"y\": %.6f, \"w\": %.6f, \"h\": %.6f, "
+                     "\"angle\": %.2f, \"radius\": %.2f, \"feather\": %.2f, \"strength\": %.2f, "
+                     "\"lumaMin\": %.2f, \"hueEnabled\": %s, \"hueCenter\": %.2f, \"hueRange\": %.2f, \"pts\": [",
+                indent, r.mode, r.shape, r.x, r.y, r.w, r.h, r.angle, r.radius, r.feather,
+                r.strength, r.lumaMin, r.hueEnabled ? "true" : "false", r.hueCenter, r.hueRange);
+        for (size_t k = 0; k < r.pts.size(); ++k) {
+            AppendF(out, "%s[%.6f, %.6f]", (k == 0) ? "" : ", ", r.pts[k].x, r.pts[k].y);
+        }
+        AppendF(out, "]}%s\n", (i + 1 < regs.size()) ? "," : "");
+    }
+    AppendF(out, "%s]", indent);
+    out += includeMaster ? "\n}\n" : "\n  }";
+    return out;
 }
 
 static std::map<std::string, std::string> ReadProfilesMap() {
@@ -406,7 +1087,10 @@ static void LoadConfigForCurrentWallpaper() {
 
     if (c.middleGrayAuto) c.middleGrayNits = MiddleGrayFromWhite(g_sdrWhite);
     if (c.peakAuto) c.peakNits = ClampI((int)(g_maxLum + 0.5), 400, 2000);
+    NormalizeRegions(c.regions);
     g_cfg = c;
+    g_activeRegion = 0;
+    g_brushLoadedFile.clear(); // next access reloads the mask matching the new profile
 }
 
 static void SaveGlobalConfig(const Config& c) {
@@ -445,6 +1129,35 @@ static void ClearWallpaperProfile() {
     WriteProfilesMap(profs);
     g_wpHasProfile = false;
     LoadConfigForCurrentWallpaper();
+}
+
+// Atomically store a mask buffer, bump regionMaskRev, optionally enable brush/region and
+// save the configuration (global or current wallpaper profile).
+static bool WriteMaskAndCommit(const std::vector<uint8_t>& buf, bool enableBrush) {
+    if (buf.size() != kMaskPixels) return false;
+    std::wstring name = EnsureMaskFileNameW();
+    if (!WriteMaskFileAtomic(MaskDir() + L"\\" + name, buf)) return false;
+    g_brushMask = buf;
+    g_brushLoadedFile = name;
+    BumpMaskRev();
+    if (enableBrush) {
+        g_cfg.regionBrushEnabled = true;
+        g_cfg.regionEnabled = true;
+    }
+    SaveCurrentSettings();
+    return true;
+}
+
+// Canvas stroke / overlay commit entry point.
+static bool CommitBrushMask() {
+    EnsureBrushVector();
+    return WriteMaskAndCommit(g_brushMask, true);
+}
+
+static bool ClearBrushMask() {
+    EnsureBrushVector();
+    std::vector<uint8_t> zero(kMaskPixels, 0);
+    return WriteMaskAndCommit(zero, false);
 }
 
 // ---------------- Display & Wallpaper Engine detection ----------------
@@ -670,6 +1383,7 @@ static void RefreshWallpaperAndInstall(bool reloadProfileIfChanged) {
 
     g_wpId.clear();
     g_wpTitle.clear();
+    g_wpPreviewPath.clear();
     if (!g_weDir.empty()) {
         std::string j = ReadAll(g_weDir + L"\\config.json");
         std::string val = ResolveActiveWallpaperFile(j);
@@ -685,19 +1399,153 @@ static void RefreshWallpaperAndInstall(bool reloadProfileIfChanged) {
             for (auto& ch : fileW) if (ch == L'/') ch = L'\\';
             size_t sl = fileW.find_last_of(L'\\');
             if (sl != std::wstring::npos) {
-                std::wstring projJson = fileW.substr(0, sl) + L"\\project.json";
+                std::wstring wpFolder = fileW.substr(0, sl);
+                std::wstring projJson = wpFolder + L"\\project.json";
                 std::string pj = ReadAll(projJson);
                 std::string title = JsonStr(pj, "title");
                 if (!title.empty()) g_wpTitle = Utf8ToWide(title);
+                std::string prev = JsonStr(pj, "preview");
+                if (!prev.empty()) {
+                    std::wstring cand = wpFolder + L"\\" + Utf8ToWide(prev);
+                    if (FileExistsW(cand)) g_wpPreviewPath = cand;
+                }
+                if (g_wpPreviewPath.empty()) {
+                    const wchar_t* fallbacks[] = { L"\\preview.jpg", L"\\preview.png", L"\\preview.gif" };
+                    for (auto fb : fallbacks) {
+                        std::wstring cand = wpFolder + fb;
+                        if (FileExistsW(cand)) { g_wpPreviewPath = cand; break; }
+                    }
+                }
             }
         }
     }
     int known = LookupWallpaper(g_wpId);
     g_wpHdrOn = (known != 0);
 
-    if (reloadProfileIfChanged && prevId != g_wpId) {
-        LoadConfigForCurrentWallpaper();
+    if (prevId != g_wpId) {
+        g_wpBgIsDesktopCapture = false;
+        if (reloadProfileIfChanged) LoadConfigForCurrentWallpaper();
     }
+}
+
+static void ReleaseWallpaperBackdrop() {
+    if (g_wpBgBmp) { delete g_wpBgBmp; g_wpBgBmp = nullptr; }
+    g_wpBgLoadedPath.clear();
+}
+
+static void EnsureWallpaperBackdrop() {
+    if (!g_showCanvasBg || g_wpBgIsDesktopCapture) return;
+    if (g_wpPreviewPath == g_wpBgLoadedPath && (g_wpBgBmp != nullptr || g_wpPreviewPath.empty())) return;
+    ReleaseWallpaperBackdrop();
+    g_wpBgLoadedPath = g_wpPreviewPath;
+    if (g_wpPreviewPath.empty() || !FileExistsW(g_wpPreviewPath)) return;
+
+    Image img(g_wpPreviewPath.c_str());
+    if (img.GetLastStatus() != Ok) return;
+    UINT iw = img.GetWidth(), ih = img.GetHeight();
+    if (iw == 0 || ih == 0) return;
+
+    const int dstW = 640, dstH = 360;
+    Bitmap* bmp = new Bitmap(dstW, dstH, PixelFormat32bppPARGB);
+    if (bmp->GetLastStatus() != Ok) { delete bmp; return; }
+    Graphics bg(bmp);
+    bg.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+    // Cover-crop so square preview thumbnails fill the 16:9 canvas cleanly without stretching.
+    double srcAsp = (double)iw / (double)ih;
+    double dstAsp = (double)dstW / (double)dstH;
+    double sx = 0, sy = 0, sw = (double)iw, sh = (double)ih;
+    if (srcAsp > dstAsp) {
+        sw = (double)ih * dstAsp;
+        sx = ((double)iw - sw) * 0.5;
+    } else if (srcAsp < dstAsp) {
+        sh = (double)iw / dstAsp;
+        sy = ((double)ih - sh) * 0.5;
+    }
+    bg.DrawImage(&img, RectF(0, 0, (REAL)dstW, (REAL)dstH),
+                 (REAL)sx, (REAL)sy, (REAL)sw, (REAL)sh, UnitPixel);
+    g_wpBgBmp = bmp;
+}
+
+static bool CaptureDesktopBackdrop(HWND hwnd) {
+    HMONITOR hmon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!hmon || !GetMonitorInfoW(hmon, &mi)) return false;
+    int mw = mi.rcMonitor.right - mi.rcMonitor.left;
+    int mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    if (mw <= 0 || mh <= 0) return false;
+
+    if (hwnd) {
+        ShowWindow(hwnd, SW_HIDE);
+        Sleep(130);
+    }
+
+    HDC sdc = GetDC(nullptr);
+    HDC mdc = sdc ? CreateCompatibleDC(sdc) : nullptr;
+    HBITMAP hbm = (sdc && mdc) ? CreateCompatibleBitmap(sdc, mw, mh) : nullptr;
+    bool ok = false;
+    if (sdc && mdc && hbm) {
+        HGDIOBJ old = SelectObject(mdc, hbm);
+        if (BitBlt(mdc, 0, 0, mw, mh, sdc, mi.rcMonitor.left, mi.rcMonitor.top, SRCCOPY)) {
+            Bitmap src(hbm, nullptr);
+            if (src.GetLastStatus() == Ok) {
+                const int dstW = 640, dstH = 360;
+                Bitmap* dst = new Bitmap(dstW, dstH, PixelFormat32bppPARGB);
+                if (dst->GetLastStatus() == Ok) {
+                    Graphics g(dst);
+                    g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+                    g.DrawImage(&src, RectF(0, 0, (REAL)dstW, (REAL)dstH),
+                                0, 0, (REAL)mw, (REAL)mh, UnitPixel);
+                    ReleaseWallpaperBackdrop();
+                    g_wpBgBmp = dst;
+                    g_wpBgIsDesktopCapture = true;
+                    g_showCanvasBg = true;
+                    ok = true;
+                } else {
+                    delete dst;
+                }
+            }
+        }
+        SelectObject(mdc, old);
+    }
+    if (hbm) DeleteObject(hbm);
+    if (mdc) DeleteDC(mdc);
+    if (sdc) ReleaseDC(nullptr, sdc);
+
+    if (hwnd) {
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+    return ok;
+}
+
+static void ResizePanelForTab(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    RECT curWr{};
+    GetWindowRect(hwnd, &curWr);
+    int curCenterX = (curWr.left + curWr.right) / 2;
+    int curTop = curWr.top;
+
+    DWORD style = (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE);
+    RECT wr = { 0, 0, SI((float)CurrentLogicalW()), SI((float)LOGICAL_H) };
+    AdjustWindowRectEx(&wr, style, FALSE, 0);
+    int newW = wr.right - wr.left;
+    int newH = wr.bottom - wr.top;
+    int nx = curCenterX - newW / 2;
+    int ny = curTop;
+
+    HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (hm && GetMonitorInfoW(hm, &mi)) {
+        if (nx + newW > mi.rcWork.right) nx = mi.rcWork.right - newW;
+        if (nx < mi.rcWork.left) nx = mi.rcWork.left;
+        if (ny + newH > mi.rcWork.bottom) ny = mi.rcWork.bottom - newH;
+        if (ny < mi.rcWork.top) ny = mi.rcWork.top;
+    }
+    SetWindowPos(hwnd, nullptr, nx, ny, newW, newH, SWP_NOZORDER | SWP_NOACTIVATE);
+    InvalidateRect(hwnd, nullptr, FALSE);
 }
 
 static void ShowToast(HWND hwnd, const std::wstring& msg) {
@@ -759,10 +1607,13 @@ static void RunRepair(HWND hwnd) {
 }
 
 // ---------------- UI Layout & Hit Testing ----------------
+static const float kTabShift = 10.0f; // old 480-wide layout is drawn shifted 10px inside the 500-wide window
+
 enum ControlId {
     CTL_NONE = 0,
     CTL_TAB_HDR,
     CTL_TAB_POST,
+    CTL_TAB_REGION,
 
     // Tab 0: HDR Basic
     CTL_TOGGLE_HDR,
@@ -791,11 +1642,93 @@ enum ControlId {
     CTL_BTN_CLEAR_LUT,
     CTL_SLIDER_LUT_STR,
 
+    // Tab 2: Region HDR Studio (Wide Dual-Pane)
+    CTL_REG_BASE_SDR,
+    CTL_REG_BASE_HDR,
+    CTL_REG_BORDER,
+    CTL_TOGGLE_REGION,
+    CTL_BTN_SCREEN_DRAW,
+    CTL_BTN_GRAB_DESKTOP,
+    CTL_CHIP_SHOW_BG,
+    CTL_BTN_RESET_REGION,
+    CTL_TOOL_0, // 选择
+    CTL_TOOL_1, // 矩形
+    CTL_TOOL_2, // 椭圆
+    CTL_TOOL_3, // 渐变
+    CTL_TOOL_4, // 多边形
+    CTL_TOOL_5, // 点亮笔
+    CTL_TOOL_6, // 排除笔
+    CTL_TOOL_7, // 橡皮
+    CTL_LAYER_0,
+    CTL_LAYER_1,
+    CTL_LAYER_2,
+    CTL_LAYER_3,
+    CTL_LAYER_4,
+    CTL_LAYER_5,
+    CTL_LAYER_6,
+    CTL_LAYER_7,
+    CTL_LAYER_DEL_0,
+    CTL_LAYER_DEL_1,
+    CTL_LAYER_DEL_2,
+    CTL_LAYER_DEL_3,
+    CTL_LAYER_DEL_4,
+    CTL_LAYER_DEL_5,
+    CTL_LAYER_DEL_6,
+    CTL_LAYER_DEL_7,
+    CTL_BTN_ADD_LAYER,
+    CTL_BTN_DUP_LAYER,
+    CTL_BTN_DEL_LAYER,
+    CTL_BTN_LAYER_UP,
+    CTL_BTN_LAYER_DOWN,
+    CTL_CANVAS,
+    CTL_TPL_SPLIT,
+    CTL_TPL_GLOW,
+    CTL_TPL_SKY,
+    CTL_TPL_EYE,
+    CTL_MODE_0,
+    CTL_MODE_1,
+    CTL_MODE_2,
+    CTL_SLIDER_STRENGTH,
+    CTL_SLIDER_FEATHER,
+    CTL_SLIDER_RADIUS,
+    CTL_SLIDER_ANGLE,
+    CTL_GRAD_UP,
+    CTL_GRAD_DOWN,
+    CTL_GRAD_RIGHT,
+    CTL_GRAD_DIAG,
+    CTL_GRAD_INVERT,
+    CTL_POLY_TRI,
+    CTL_POLY_DIAMOND,
+    CTL_POLY_HEX,
+    CTL_BTN_POLY_PICK,
+    CTL_SLIDER_LUMA,
+    CTL_TOGGLE_HUE,
+    CTL_SLIDER_HUE_CENTER,
+    CTL_SLIDER_HUE_RANGE,
+    CTL_TOGGLE_BRUSH_ENABLED,
+    CTL_BTN_FULLSCREEN_BRUSH,
+    CTL_BTN_CLEAR_BRUSH,
+    CTL_BRUSH_MODE_0,
+    CTL_BRUSH_MODE_1,
+    CTL_BRUSH_MODE_2,
+    CTL_SLIDER_BRUSH_SIZE,
+    CTL_SLIDER_BRUSH_FEATHER,
+    CTL_SLIDER_BRUSH_STRENGTH,
+    CTL_SLIDER_BRUSH_LUMA,
+
     // Footer
     CTL_BTN_REPAIR,
     CTL_BTN_SAVE,
     CTL_BTN_CLOSE
 };
+
+static bool IsV2Control(ControlId c) {
+    return (int)c >= (int)CTL_REG_BASE_SDR && (int)c <= (int)CTL_SLIDER_BRUSH_LUMA;
+}
+
+static float SliderInputX(ControlId c, float lx) {
+    return IsV2Control(c) ? lx : (lx - kTabShift);
+}
 
 struct RectL {
     float x, y, w, h;
@@ -806,10 +1739,11 @@ struct RectL {
 };
 
 struct Layout {
-    // Top Tab Bar
+    // Top Tab Bar (drawn inside the +10 logical shift, like Tab 0 / Tab 1)
     RectL tabBar         = {20, 72, 440, 34};
-    RectL tabHdr         = {23, 75, 216, 28};
-    RectL tabPost        = {241, 75, 216, 28};
+    RectL tabHdr         = {23, 75, 144, 28};
+    RectL tabPost        = {168, 75, 144, 28};
+    RectL tabRegion      = {313, 75, 144, 28};
 
     // Tab 0: HDR Basic
     RectL cardEnhance    = {20, 118, 440, 228};
@@ -852,55 +1786,277 @@ struct Layout {
     RectL btnClearLut    = {386, 531, 52, 26};
     RectL sliderLutStr   = {36, 604, 408, 22};
 
-    // Shared Footer
-    RectL btnRepair      = {20, 658, 86, 34};
-    RectL btnSave        = {286, 658, 102, 34};
-    RectL btnClose       = {396, 658, 64, 34};
+    // Shared Footer (inside the +10 logical shift)
+    RectL btnRepair      = {20, 698, 86, 34};
+    RectL btnSave        = {286, 698, 102, 34};
+    RectL btnClose       = {396, 698, 64, 34};
 };
 
+// Tab 2 lives in the wide 860x748 dual-pane Studio space (Left x=20..532, Right x=544..840).
+struct LayoutV2 {
+    // Left Column: Tool Bar (y 116..156)
+    RectL cardTools      = {20, 116, 512, 40};
+    RectL ToolBtn(int i) const { return RectL{ 26.0f + (float)i * 63.0f, 122.0f, 59.0f, 28.0f }; }
+
+    // Left Column: Giant 16:9 Live Canvas Card (y 164..486)
+    RectL cardCanvas     = {20, 164, 512, 322};
+    RectL regionCanvas   = {32, 174, 488, 268};
+    RectL btnScreenDraw  = {32, 450, 126, 28};
+    RectL btnGrabDesktop = {164, 450, 96, 28};
+    RectL chipShowBg     = {266, 450, 72, 28};
+    RectL chipBorder     = {344, 450, 76, 28};
+    RectL btnResetRegion = {426, 450, 94, 28};
+
+    // Left Column: Readable Layer List & Templates Card (y 494..686)
+    RectL cardLayers     = {20, 494, 512, 192};
+    RectL btnAddLayer    = {224, 502, 74, 24};
+    RectL btnDupLayer    = {303, 502, 44, 24};
+    RectL btnDelLayer    = {352, 502, 48, 24};
+    RectL btnLayerUp     = {405, 502, 55, 24};
+    RectL btnLayerDown   = {465, 502, 55, 24};
+    RectL LayerRow(int i) const {
+        int col = i % 2, row = i / 2;
+        return RectL{ 32.0f + (float)col * 248.0f, 534.0f + (float)row * 28.0f, 240.0f, 24.0f };
+    }
+    RectL LayerDelBtn(int i) const {
+        RectL r = LayerRow(i);
+        return RectL{ r.x + r.w - 22.0f, r.y + 3.0f, 18.0f, 18.0f };
+    }
+    RectL tpl[4] = {
+        {94, 652, 98, 24},
+        {198, 652, 100, 24},
+        {304, 652, 106, 24},
+        {416, 652, 104, 24}
+    };
+
+    // Right Column Card 1: Master & Default Background (x 544..840, y 116..230)
+    RectL cardMaster     = {544, 116, 296, 114};
+    RectL toggleRegion   = {780, 127, 44, 24};
+    RectL baseSeg        = {560, 188, 264, 30};
+    RectL baseSdr        = {562, 190, 129, 26};
+    RectL baseHdr        = {693, 190, 129, 26};
+
+    // Right Column Card 2: Context Inspector (x 544..840, y 238..686)
+    RectL cardInspector  = {544, 238, 296, 448};
+
+    // Layer Inspector controls (no sub-tabs!)
+    RectL modeSeg        = {560, 276, 264, 28};
+    RectL modeOpt[3]     = { {561, 277, 86, 26}, {649, 277, 86, 26}, {737, 277, 86, 26} };
+    RectL strengthLabel  = {560, 311, 200, 18};
+    RectL strengthPill   = {772, 310, 52, 20};
+    RectL sliderStrength = {560, 330, 264, 20};
+    RectL featherLabel   = {560, 355, 200, 18};
+    RectL featherPill    = {772, 354, 52, 20};
+    RectL sliderFeather  = {560, 374, 264, 20};
+
+    // Shape controls (y 404..504)
+    RectL radiusLabel    = {560, 424, 200, 18};
+    RectL radiusPill     = {772, 423, 52, 20};
+    RectL sliderRadius   = {560, 442, 264, 18};
+    RectL rotateLabel    = {560, 464, 200, 18};
+    RectL rotatePill     = {764, 463, 60, 20};
+    RectL sliderAngle    = {560, 482, 264, 18};
+    RectL ellipseRotateLabel = {560, 430, 200, 18};
+    RectL ellipseRotatePill  = {764, 429, 60, 20};
+    RectL sliderEllipseAngle = {560, 450, 264, 20};
+    RectL gradDir[4]     = { {560, 430, 63, 26}, {627, 430, 63, 26}, {694, 430, 63, 26}, {761, 430, 63, 26} };
+    RectL gradInvert     = {560, 464, 264, 26};
+    RectL polyQuick[3]   = { {560, 430, 84, 26}, {650, 430, 84, 26}, {740, 430, 84, 26} };
+    RectL btnPolyPick    = {560, 464, 152, 26};
+    RectL polyInfo       = {718, 464, 106, 26};
+
+    // Smart Gate controls (y 512..676)
+    RectL lumaLabel      = {560, 534, 200, 18};
+    RectL lumaPill       = {768, 533, 56, 20};
+    RectL sliderLuma     = {560, 554, 264, 18};
+    RectL hueSwitch      = {560, 580, 38, 20};
+    RectL hueToggleHit   = {560, 576, 170, 28};
+    RectL hueLabel       = {604, 577, 130, 26};
+    RectL huePill        = {772, 579, 52, 22};
+    RectL rainbowBar     = {560, 606, 264, 18};
+    RectL hueRangeLabel  = {560, 631, 200, 18};
+    RectL hueRangePill   = {768, 630, 56, 20};
+    RectL sliderHueRange = {560, 650, 264, 18};
+
+    // Brush Inspector controls (shown when tool is 点亮笔 / 排除笔 / 橡皮)
+    RectL btnClearBrush     = {754, 248, 70, 24};
+    RectL brushSwitch       = {780, 284, 44, 24};
+    RectL brushToggleHit    = {560, 280, 264, 30};
+    RectL brushModeSeg      = {560, 318, 264, 28};
+    RectL brushModeOpt[3]   = { {561, 319, 86, 26}, {649, 319, 86, 26}, {737, 319, 86, 26} };
+    RectL brushSizeLabel    = {560, 356, 190, 18};
+    RectL brushSizePill     = {768, 355, 56, 20};
+    RectL sliderBrushSize   = {560, 376, 264, 20};
+    RectL brushFeatherLabel = {560, 404, 190, 18};
+    RectL brushFeatherPill  = {768, 403, 56, 20};
+    RectL sliderBrushFeather = {560, 424, 264, 20};
+    RectL brushStrengthLabel = {560, 452, 190, 18};
+    RectL brushStrengthPill  = {768, 451, 56, 20};
+    RectL sliderBrushStrength = {560, 472, 264, 20};
+    RectL brushLumaLabel     = {560, 500, 190, 18};
+    RectL brushLumaPill      = {768, 499, 56, 20};
+    RectL sliderBrushLuma    = {560, 520, 264, 20};
+    RectL btnBrushFullscreen = {560, 558, 264, 36};
+};
+
+// Dynamic header/tab/footer rects adapting cleanly to narrow (500px) and wide (860px) modes.
+static RectL DynTabBarRect() {
+    float w = (float)CurrentLogicalW() - 40.0f;
+    return RectL{ 20.0f, 72.0f, w, 34.0f };
+}
+static RectL DynTabItemRect(int i) {
+    RectL bar = DynTabBarRect();
+    float innerW = bar.w - 6.0f;
+    float itemW = (innerW - 4.0f) / 3.0f;
+    return RectL{ bar.x + 3.0f + (float)i * (itemW + 2.0f), bar.y + 3.0f, itemW, 28.0f };
+}
+static RectL DynFooterRepairRect() { return RectL{ 20.0f, 698.0f, 86.0f, 34.0f }; }
+static RectL DynFooterSaveRect()   { return RectL{ (float)CurrentLogicalW() - 194.0f, 698.0f, 102.0f, 34.0f }; }
+static RectL DynFooterCloseRect()  { return RectL{ (float)CurrentLogicalW() - 84.0f, 698.0f, 64.0f, 34.0f }; }
+
 static Layout g_L;
+static LayoutV2 g_R;
 static ControlId g_hover = CTL_NONE;
 static ControlId g_drag = CTL_NONE;
 static bool g_trackingMouse = false;
 static DWORD g_lastDragSave = 0;
 
-static ControlId HitTest(float lx, float ly) {
-    if (g_L.tabHdr.Contains(lx, ly)) return CTL_TAB_HDR;
-    if (g_L.tabPost.Contains(lx, ly)) return CTL_TAB_POST;
+static int RegionCount() {
+    int n = (int)g_cfg.regions.size();
+    if (n < 1) n = 1;
+    if (n > kMaxRegions) n = kMaxRegions;
+    return n;
+}
 
+static void ClampActiveRegion() {
+    int n = RegionCount();
+    if (g_activeRegion < 0) g_activeRegion = 0;
+    if (g_activeRegion >= n) g_activeRegion = n - 1;
+}
+
+static void EnsureRegions() {
+    NormalizeRegions(g_cfg.regions);
+    ClampActiveRegion();
+}
+
+static ControlId HitTest(float lx, float ly) {
+    if (DynTabItemRect(0).Contains(lx, ly)) return CTL_TAB_HDR;
+    if (DynTabItemRect(1).Contains(lx, ly)) return CTL_TAB_POST;
+    if (DynTabItemRect(2).Contains(lx, ly)) return CTL_TAB_REGION;
+
+    const float ox = lx - kTabShift;
     if (g_activeTab == 0) {
-        if (g_L.toggleHdr.Contains(lx, ly)) return CTL_TOGGLE_HDR;
-        if (g_L.preset0.Contains(lx, ly)) return CTL_PRESET_0;
-        if (g_L.preset1.Contains(lx, ly)) return CTL_PRESET_1;
-        if (g_L.preset2.Contains(lx, ly)) return CTL_PRESET_2;
-        if (g_L.sliderContrast.Contains(lx, ly)) return CTL_SLIDER_CONTRAST;
-        if (g_L.sliderSat.Contains(lx, ly)) return CTL_SLIDER_SAT;
-        if (g_L.autoMg.Contains(lx, ly)) return CTL_AUTO_MG;
-        if (!g_cfg.middleGrayAuto && g_L.sliderMg.Contains(lx, ly)) return CTL_SLIDER_MG;
-        if (g_L.autoPeak.Contains(lx, ly)) return CTL_AUTO_PEAK;
-        if (!g_cfg.peakAuto && g_L.sliderPeak.Contains(lx, ly)) return CTL_SLIDER_PEAK;
-        if (g_L.btnRefreshWp.Contains(lx, ly)) return CTL_BTN_REFRESH_WP;
-        if (!g_wpId.empty() && g_L.toggleWpHdr.Contains(lx, ly)) return CTL_TOGGLE_WP_HDR;
-        if (!g_wpId.empty() && g_L.btnSaveProf.Contains(lx, ly)) return CTL_BTN_SAVE_PROFILE;
-        if (g_wpHasProfile && g_L.btnClearProf.Contains(lx, ly)) return CTL_BTN_CLEAR_PROFILE;
+        if (g_L.toggleHdr.Contains(ox, ly)) return CTL_TOGGLE_HDR;
+        if (g_L.preset0.Contains(ox, ly)) return CTL_PRESET_0;
+        if (g_L.preset1.Contains(ox, ly)) return CTL_PRESET_1;
+        if (g_L.preset2.Contains(ox, ly)) return CTL_PRESET_2;
+        if (g_L.sliderContrast.Contains(ox, ly)) return CTL_SLIDER_CONTRAST;
+        if (g_L.sliderSat.Contains(ox, ly)) return CTL_SLIDER_SAT;
+        if (g_L.autoMg.Contains(ox, ly)) return CTL_AUTO_MG;
+        if (!g_cfg.middleGrayAuto && g_L.sliderMg.Contains(ox, ly)) return CTL_SLIDER_MG;
+        if (g_L.autoPeak.Contains(ox, ly)) return CTL_AUTO_PEAK;
+        if (!g_cfg.peakAuto && g_L.sliderPeak.Contains(ox, ly)) return CTL_SLIDER_PEAK;
+        if (g_L.btnRefreshWp.Contains(ox, ly)) return CTL_BTN_REFRESH_WP;
+        if (!g_wpId.empty() && g_L.toggleWpHdr.Contains(ox, ly)) return CTL_TOGGLE_WP_HDR;
+        if (!g_wpId.empty() && g_L.btnSaveProf.Contains(ox, ly)) return CTL_BTN_SAVE_PROFILE;
+        if (g_wpHasProfile && g_L.btnClearProf.Contains(ox, ly)) return CTL_BTN_CLEAR_PROFILE;
+    } else if (g_activeTab == 1) {
+        if (g_L.btnResetPost.Contains(ox, ly)) return CTL_BTN_RESET_POST;
+        if (g_L.togglePost.Contains(ox, ly)) return CTL_TOGGLE_POST;
+        if (g_L.sliderRolloff.Contains(ox, ly)) return CTL_SLIDER_ROLLOFF;
+        if (g_L.sliderShadow.Contains(ox, ly)) return CTL_SLIDER_SHADOW;
+        if (g_L.toggleSkin.Contains(ox, ly)) return CTL_TOGGLE_SKIN;
+        if (g_L.sliderVibrance.Contains(ox, ly)) return CTL_SLIDER_VIBRANCE;
+        if (g_L.btnPickLut.Contains(ox, ly)) return CTL_BTN_PICK_LUT;
+        if (!g_cfg.lutPath.empty() && g_L.btnClearLut.Contains(ox, ly)) return CTL_BTN_CLEAR_LUT;
+        if (!g_cfg.lutPath.empty() && g_L.sliderLutStr.Contains(ox, ly)) return CTL_SLIDER_LUT_STR;
     } else {
-        if (g_L.btnResetPost.Contains(lx, ly)) return CTL_BTN_RESET_POST;
-        if (g_L.togglePost.Contains(lx, ly)) return CTL_TOGGLE_POST;
-        if (g_L.sliderRolloff.Contains(lx, ly)) return CTL_SLIDER_ROLLOFF;
-        if (g_L.sliderShadow.Contains(lx, ly)) return CTL_SLIDER_SHADOW;
-        if (g_L.toggleSkin.Contains(lx, ly)) return CTL_TOGGLE_SKIN;
-        if (g_L.sliderVibrance.Contains(lx, ly)) return CTL_SLIDER_VIBRANCE;
-        if (g_L.btnPickLut.Contains(lx, ly)) return CTL_BTN_PICK_LUT;
-        if (!g_cfg.lutPath.empty() && g_L.btnClearLut.Contains(lx, ly)) return CTL_BTN_CLEAR_LUT;
-        if (!g_cfg.lutPath.empty() && g_L.sliderLutStr.Contains(lx, ly)) return CTL_SLIDER_LUT_STR;
+        if (g_cfg.regions.empty()) return CTL_NONE;
+        // Left: Tool Bar
+        for (int i = 0; i < 8; i++) {
+            if (g_R.ToolBtn(i).Contains(lx, ly)) return (ControlId)(CTL_TOOL_0 + i);
+        }
+        // Left: Canvas & Action Bar
+        if (g_R.regionCanvas.Contains(lx, ly)) return CTL_CANVAS;
+        if (g_R.btnScreenDraw.Contains(lx, ly)) return CTL_BTN_SCREEN_DRAW;
+        if (g_R.btnGrabDesktop.Contains(lx, ly)) return CTL_BTN_GRAB_DESKTOP;
+        if (g_R.chipShowBg.Contains(lx, ly)) return CTL_CHIP_SHOW_BG;
+        if (g_R.chipBorder.Contains(lx, ly)) return CTL_REG_BORDER;
+        if (g_R.btnResetRegion.Contains(lx, ly)) return CTL_BTN_RESET_REGION;
+
+        // Left: Layers & Scene Templates
+        const int n = (std::min)(RegionCount(), (int)g_cfg.regions.size());
+        if (n < kMaxRegions && g_R.btnAddLayer.Contains(lx, ly)) return CTL_BTN_ADD_LAYER;
+        if (n < kMaxRegions && g_R.btnDupLayer.Contains(lx, ly)) return CTL_BTN_DUP_LAYER;
+        if (n > 1 && g_R.btnDelLayer.Contains(lx, ly)) return CTL_BTN_DEL_LAYER;
+        if (g_activeRegion < n - 1 && g_R.btnLayerUp.Contains(lx, ly)) return CTL_BTN_LAYER_UP;
+        if (g_activeRegion > 0 && g_R.btnLayerDown.Contains(lx, ly)) return CTL_BTN_LAYER_DOWN;
+        for (int i = 0; i < n; i++) {
+            if (n > 1 && g_R.LayerDelBtn(i).Contains(lx, ly)) return (ControlId)(CTL_LAYER_DEL_0 + i);
+            if (g_R.LayerRow(i).Contains(lx, ly)) return (ControlId)(CTL_LAYER_0 + i);
+        }
+        for (int i = 0; i < 4; i++) {
+            if (g_R.tpl[i].Contains(lx, ly)) return (ControlId)(CTL_TPL_SPLIT + i);
+        }
+
+        // Right: Master & Default Background
+        if (g_R.toggleRegion.Contains(lx, ly)) return CTL_TOGGLE_REGION;
+        if (g_R.baseSdr.Contains(lx, ly)) return CTL_REG_BASE_SDR;
+        if (g_R.baseHdr.Contains(lx, ly)) return CTL_REG_BASE_HDR;
+
+        // Right: Context Inspector (Brush vs Layer)
+        if (IsBrushTool()) {
+            if (g_R.btnClearBrush.Contains(lx, ly)) return CTL_BTN_CLEAR_BRUSH;
+            if (g_R.brushToggleHit.Contains(lx, ly)) return CTL_TOGGLE_BRUSH_ENABLED;
+            for (int i = 0; i < 3; i++) {
+                if (g_R.brushModeOpt[i].Contains(lx, ly)) return (ControlId)(CTL_BRUSH_MODE_0 + i);
+            }
+            if (g_R.sliderBrushSize.Contains(lx, ly)) return CTL_SLIDER_BRUSH_SIZE;
+            if (g_R.sliderBrushFeather.Contains(lx, ly)) return CTL_SLIDER_BRUSH_FEATHER;
+            if (g_R.sliderBrushStrength.Contains(lx, ly)) return CTL_SLIDER_BRUSH_STRENGTH;
+            if (g_R.sliderBrushLuma.Contains(lx, ly)) return CTL_SLIDER_BRUSH_LUMA;
+            if (g_R.btnBrushFullscreen.Contains(lx, ly)) return CTL_BTN_FULLSCREEN_BRUSH;
+        } else {
+            ClampActiveRegion();
+            const HdrRegion& a = g_cfg.regions[g_activeRegion];
+            for (int i = 0; i < 3; i++) {
+                if (g_R.modeOpt[i].Contains(lx, ly)) return (ControlId)(CTL_MODE_0 + i);
+            }
+            if (g_R.sliderStrength.Contains(lx, ly)) return CTL_SLIDER_STRENGTH;
+            if (g_R.sliderFeather.Contains(lx, ly)) return CTL_SLIDER_FEATHER;
+
+            if (a.shape == 0) {
+                if (g_R.sliderRadius.Contains(lx, ly)) return CTL_SLIDER_RADIUS;
+                if (g_R.sliderAngle.Contains(lx, ly)) return CTL_SLIDER_ANGLE;
+            } else if (a.shape == 1) {
+                if (g_R.sliderEllipseAngle.Contains(lx, ly)) return CTL_SLIDER_ANGLE;
+            } else if (a.shape == 2) {
+                for (int i = 0; i < 4; i++) {
+                    if (g_R.gradDir[i].Contains(lx, ly)) return (ControlId)(CTL_GRAD_UP + i);
+                }
+                if (g_R.gradInvert.Contains(lx, ly)) return CTL_GRAD_INVERT;
+            } else if (a.shape == 3) {
+                for (int i = 0; i < 3; i++) {
+                    if (g_R.polyQuick[i].Contains(lx, ly)) return (ControlId)(CTL_POLY_TRI + i);
+                }
+                if (g_R.btnPolyPick.Contains(lx, ly)) return CTL_BTN_POLY_PICK;
+            }
+
+            if (g_R.sliderLuma.Contains(lx, ly)) return CTL_SLIDER_LUMA;
+            if (g_R.hueToggleHit.Contains(lx, ly)) return CTL_TOGGLE_HUE;
+            if (g_R.rainbowBar.Contains(lx, ly)) return CTL_SLIDER_HUE_CENTER;
+            if (g_R.sliderHueRange.Contains(lx, ly)) return CTL_SLIDER_HUE_RANGE;
+        }
     }
 
-    if (g_L.btnRepair.Contains(lx, ly)) return CTL_BTN_REPAIR;
-    if (g_L.btnSave.Contains(lx, ly)) return CTL_BTN_SAVE;
-    if (g_L.btnClose.Contains(lx, ly)) return CTL_BTN_CLOSE;
+    if (DynFooterRepairRect().Contains(lx, ly)) return CTL_BTN_REPAIR;
+    if (DynFooterSaveRect().Contains(lx, ly)) return CTL_BTN_SAVE;
+    if (DynFooterCloseRect().Contains(lx, ly)) return CTL_BTN_CLOSE;
     return CTL_NONE;
 }
 
+// `lx` must be in the coordinate space of the slider's own Layout rect
+// (callers use SliderInputX() for that).
 static void UpdateSliderFromX(ControlId ctl, float lx, bool liveSave) {
     auto frac = [&](const RectL& r) {
         float pad = 8.0f;
@@ -926,16 +2082,69 @@ static void UpdateSliderFromX(ControlId ctl, float lx, bool liveSave) {
         if (g_cfg.highlightRolloff > 0) g_cfg.postEnabled = true;
     } else if (ctl == CTL_SLIDER_SHADOW) {
         int v = ClampI((int)std::round(-50.0f + frac(g_L.sliderShadow) * 100.0f), -50, 50);
-        if (std::abs(v) <= 2) v = 0; // Gentle snap to 0
+        if (std::abs(v) <= 2) v = 0;
         g_cfg.shadowLift = v;
         if (v != 0) g_cfg.postEnabled = true;
     } else if (ctl == CTL_SLIDER_VIBRANCE) {
         int v = ClampI((int)std::round(-100.0f + frac(g_L.sliderVibrance) * 200.0f), -100, 100);
-        if (std::abs(v) <= 3) v = 0; // Gentle snap to 0
+        if (std::abs(v) <= 3) v = 0;
         g_cfg.vibrance = v;
         if (v != 0) g_cfg.postEnabled = true;
     } else if (ctl == CTL_SLIDER_LUT_STR) {
         g_cfg.lutStrength = ClampI((int)std::round(frac(g_L.sliderLutStr) * 100.0f), 0, 100);
+    } else if (ctl == CTL_SLIDER_STRENGTH) {
+        if (g_cfg.regions.empty()) return;
+        ClampActiveRegion();
+        HdrRegion& a = g_cfg.regions[g_activeRegion];
+        int mx = (int)MaxRegionStrength(a.mode);
+        a.strength = (double)ClampI((int)std::round(frac(g_R.sliderStrength) * (float)mx), 0, mx);
+        g_cfg.regionEnabled = true;
+    } else if (ctl == CTL_SLIDER_FEATHER) {
+        if (g_cfg.regions.empty()) return;
+        ClampActiveRegion();
+        g_cfg.regions[g_activeRegion].feather = (double)ClampI((int)std::round(frac(g_R.sliderFeather) * 20.0f), 0, 20);
+        g_cfg.regionEnabled = true;
+    } else if (ctl == CTL_SLIDER_RADIUS) {
+        if (g_cfg.regions.empty()) return;
+        ClampActiveRegion();
+        g_cfg.regions[g_activeRegion].radius = (double)ClampI((int)std::round(frac(g_R.sliderRadius) * 100.0f), 0, 100);
+        g_cfg.regionEnabled = true;
+    } else if (ctl == CTL_SLIDER_ANGLE) {
+        if (g_cfg.regions.empty()) return;
+        ClampActiveRegion();
+        HdrRegion& a = g_cfg.regions[g_activeRegion];
+        const RectL& sr = (a.shape == 1) ? g_R.sliderEllipseAngle : g_R.sliderAngle;
+        int ang = ClampI((int)std::round(-180.0f + frac(sr) * 360.0f), -180, 180);
+        if (std::abs(ang) <= 3) ang = 0; // Gentle snap to 0°
+        a.angle = (double)ang;
+        g_cfg.regionEnabled = true;
+    } else if (ctl == CTL_SLIDER_LUMA) {
+        if (g_cfg.regions.empty()) return;
+        ClampActiveRegion();
+        g_cfg.regions[g_activeRegion].lumaMin = (double)ClampI((int)std::round(frac(g_R.sliderLuma) * 95.0f), 0, 95);
+        g_cfg.regionEnabled = true;
+    } else if (ctl == CTL_SLIDER_HUE_CENTER) {
+        if (g_cfg.regions.empty()) return;
+        ClampActiveRegion();
+        g_cfg.regions[g_activeRegion].hueCenter = (double)ClampI((int)std::round(frac(g_R.rainbowBar) * 360.0f), 0, 360);
+        g_cfg.regions[g_activeRegion].hueEnabled = true; // dragging rainbow bar auto-enables hue lock
+        g_cfg.regionEnabled = true;
+    } else if (ctl == CTL_SLIDER_HUE_RANGE) {
+        if (g_cfg.regions.empty()) return;
+        ClampActiveRegion();
+        g_cfg.regions[g_activeRegion].hueRange = (double)ClampI((int)std::round(5.0f + frac(g_R.sliderHueRange) * 85.0f), 5, 90);
+        g_cfg.regions[g_activeRegion].hueEnabled = true;
+        g_cfg.regionEnabled = true;
+    } else if (ctl == CTL_SLIDER_BRUSH_SIZE) {
+        g_brushRadius = ClampI((int)std::round(4.0f + frac(g_R.sliderBrushSize) * 116.0f), 4, 120);
+    } else if (ctl == CTL_SLIDER_BRUSH_FEATHER) {
+        g_brushFeather = ClampI((int)std::round(frac(g_R.sliderBrushFeather) * 100.0f), 0, 100);
+    } else if (ctl == CTL_SLIDER_BRUSH_STRENGTH) {
+        g_cfg.regionBrushStrength = ClampI((int)std::round(frac(g_R.sliderBrushStrength) * 150.0f), 0, 150);
+        g_cfg.regionEnabled = true;
+    } else if (ctl == CTL_SLIDER_BRUSH_LUMA) {
+        g_cfg.regionBrushLumaMin = ClampI((int)std::round(frac(g_R.sliderBrushLuma) * 95.0f), 0, 95);
+        g_cfg.regionEnabled = true;
     }
 
     DWORD now = GetTickCount();
@@ -1091,16 +2300,1160 @@ static std::wstring BasenameW(const std::string& utf8Path) {
     return (pos != std::wstring::npos) ? w.substr(pos + 1) : w;
 }
 
-static void PaintWindow(HWND hwnd) {
-    PAINTSTRUCT ps;
-    HDC hdc = BeginPaint(hwnd, &ps);
+static void DrawTextRight(Graphics& g, const std::wstring& txt, const Font& font, const Color& col,
+                          float lx, float ly, float lw, float lh) {
+    SolidBrush br(col);
+    StringFormat sf;
+    sf.SetAlignment(StringAlignmentFar);
+    sf.SetLineAlignment(StringAlignmentCenter);
+    sf.SetFormatFlags(StringFormatFlagsNoWrap);
+    sf.SetTrimming(StringTrimmingEllipsisCharacter);
+    RectF r(S(lx), S(ly), S(lw), S(lh));
+    g.DrawString(txt.c_str(), -1, &font, r, &sf, &br);
+}
 
-    RECT rc{};
-    GetClientRect(hwnd, &rc);
-    int cw = rc.right - rc.left;
-    int ch = rc.bottom - rc.top;
-    if (cw <= 0 || ch <= 0) { EndPaint(hwnd, &ps); return; }
+// ---------------- HdrRegion canvas helpers & direct manipulation ----------------
+static Color ModeColor(int mode) {
+    if (mode == 1) return Color(255, 245, 158, 11); // amber  #F59E0B  SDR exclude
+    if (mode == 2) return Color(255, 96, 165, 250); // sky    #60A5FA  eye-care dim
+    return Color(255, 118, 185, 0);                 // nvidia #76B900  HDR enhance
+}
 
+static const wchar_t* ModeNameShort(int mode) {
+    return mode == 1 ? L"排除" : (mode == 2 ? L"压暗" : L"增强");
+}
+static const wchar_t* ModeNameLong(int mode) {
+    return mode == 1 ? L"SDR 排除" : (mode == 2 ? L"护眼压暗" : L"HDR 增强");
+}
+static const wchar_t* ShapeName(int shape) {
+    switch (shape) {
+    case 1: return L"椭圆";
+    case 2: return L"渐变";
+    case 3: return L"多边形";
+    default: return L"矩形";
+    }
+}
+static double DegToRad(double d) { return d * 3.14159265358979323846 / 180.0; }
+
+// Positive angle = clockwise on screen (y grows downwards).
+static void RotateVec(float& x, float& y, double angleDeg) {
+    float c = (float)std::cos(DegToRad(angleDeg));
+    float s = (float)std::sin(DegToRad(angleDeg));
+    float nx = x * c - y * s;
+    float ny = x * s + y * c;
+    x = nx; y = ny;
+}
+static void RotateVecInv(float& x, float& y, double angleDeg) {
+    float c = (float)std::cos(DegToRad(angleDeg));
+    float s = (float)std::sin(DegToRad(angleDeg));
+    float nx = x * c + y * s;
+    float ny = -x * s + y * c;
+    x = nx; y = ny;
+}
+
+static void CanvasNormToLog(double nx, double ny, float& lx, float& ly) {
+    const RectL& cv = g_R.regionCanvas;
+    lx = cv.x + (float)(nx * cv.w);
+    ly = cv.y + (float)(ny * cv.h);
+}
+static PointF CanvasNormToDev(double nx, double ny) {
+    const RectL& cv = g_R.regionCanvas;
+    return PointF(S(cv.x + (float)(nx * cv.w)), S(cv.y + (float)(ny * cv.h)));
+}
+static void RegionCenterNorm(const HdrRegion& r, double& cx, double& cy) {
+    if (r.shape == 2) {
+        cx = (r.x + r.w) * 0.5;
+        cy = (r.y + r.h) * 0.5;
+    } else if (r.shape == 3 && !r.pts.empty()) {
+        double minx = 1.0, miny = 1.0, maxx = 0.0, maxy = 0.0;
+        for (const auto& p : r.pts) {
+            minx = (std::min)(minx, p.x);
+            miny = (std::min)(miny, p.y);
+            maxx = (std::max)(maxx, p.x);
+            maxy = (std::max)(maxy, p.y);
+        }
+        cx = (minx + maxx) * 0.5;
+        cy = (miny + maxy) * 0.5;
+    } else {
+        cx = r.x + r.w * 0.5;
+        cy = r.y + r.h * 0.5;
+    }
+}
+
+// Handle indices: 0 TL, 1 TR, 2 BR, 3 BL, 4 top-mid, 5 right-mid, 6 bottom-mid, 7 left-mid.
+// 8 = rotation knob. Bitmask per handle: 1 = left edge, 2 = right edge, 4 = top edge, 8 = bottom edge.
+static const int kHandleMasks[8] = { 1 | 4, 2 | 4, 2 | 8, 1 | 8, 4, 2, 8, 1 };
+
+static void HandlePointLog(const HdrRegion& r, int idx, float& lx, float& ly) {
+    const RectL& cv = g_R.regionCanvas;
+    double cnx, cny;
+    RegionCenterNorm(r, cnx, cny);
+    float cx = cv.x + (float)(cnx * cv.w);
+    float cy = cv.y + (float)(cny * cv.h);
+    float hw = (float)(r.w * cv.w * 0.5);
+    float hh = (float)(r.h * cv.h * 0.5);
+    float ox = 0.0f, oy = 0.0f;
+    switch (idx) {
+    case 0: ox = -hw; oy = -hh; break;
+    case 1: ox = hw;  oy = -hh; break;
+    case 2: ox = hw;  oy = hh;  break;
+    case 3: ox = -hw; oy = hh;  break;
+    case 4: ox = 0.0f; oy = -hh; break;
+    case 5: ox = hw;  oy = 0.0f; break;
+    case 6: ox = 0.0f; oy = hh;  break;
+    case 7: ox = -hw; oy = 0.0f; break;
+    default: ox = 0.0f; oy = -hh - 22.0f; break; // rotation knob
+    }
+    RotateVec(ox, oy, r.angle);
+    lx = cx + ox;
+    ly = cy + oy;
+    if (idx == 8) {
+        // Keep the rotation knob reachable even when the layer touches a canvas edge.
+        lx = (std::max)(cv.x + 12.0f, (std::min)(lx, cv.x + cv.w - 12.0f));
+        ly = (std::max)(cv.y + 12.0f, (std::min)(ly, cv.y + cv.h - 12.0f));
+    }
+}
+
+static void GradientPointLog(const HdrRegion& r, bool endPoint, float& lx, float& ly) {
+    CanvasNormToLog(endPoint ? r.w : r.x, endPoint ? r.h : r.y, lx, ly);
+}
+static void PolygonVertexLog(const HdrRegion& r, int idx, float& lx, float& ly) {
+    if (idx < 0 || idx >= (int)r.pts.size()) { lx = ly = 0.0f; return; }
+    CanvasNormToLog(r.pts[idx].x, r.pts[idx].y, lx, ly);
+}
+
+// Control hit codes: 0..7 resize handles, 8 rotation knob, 20/21 gradient p0/p1, 30+i polygon vertex i.
+static int HitCanvasControl(const HdrRegion& r, float lx, float ly) {
+    if (r.shape == 0 || r.shape == 1) {
+        for (int i = 0; i < 8; ++i) {
+            float px, py;
+            HandlePointLog(r, i, px, py);
+            if (std::fabs(lx - px) <= 7.5f && std::fabs(ly - py) <= 7.5f) return i;
+        }
+        float rx, ry;
+        HandlePointLog(r, 8, rx, ry);
+        if (std::fabs(lx - rx) <= 8.0f && std::fabs(ly - ry) <= 8.0f) return 8;
+        return -1;
+    }
+    if (r.shape == 2) {
+        float ax, ay, bx, by;
+        GradientPointLog(r, false, ax, ay);
+        GradientPointLog(r, true, bx, by);
+        if (std::sqrt((lx - ax) * (lx - ax) + (ly - ay) * (ly - ay)) <= 9.5f) return 20;
+        if (std::sqrt((lx - bx) * (lx - bx) + (ly - by) * (ly - by)) <= 9.5f) return 21;
+        return -1;
+    }
+    if (r.shape == 3) {
+        for (int i = 0; i < (int)r.pts.size() && i < kMaxPolyPts; ++i) {
+            float px, py;
+            PolygonVertexLog(r, i, px, py);
+            if (std::sqrt((lx - px) * (lx - px) + (ly - py) * (ly - py)) <= 8.0f) return 30 + i;
+        }
+    }
+    return -1;
+}
+
+static bool PointInRegionLog(const HdrRegion& r, float lx, float ly) {
+    const RectL& cv = g_R.regionCanvas;
+    if (r.shape == 0 || r.shape == 1) {
+        double cnx, cny;
+        RegionCenterNorm(r, cnx, cny);
+        double dx = lx - (cv.x + cnx * cv.w);
+        double dy = ly - (cv.y + cny * cv.h);
+        float fdx = (float)dx, fdy = (float)dy;
+        RotateVecInv(fdx, fdy, r.angle);
+        float hw = (float)(r.w * cv.w * 0.5);
+        float hh = (float)(r.h * cv.h * 0.5);
+        if (r.shape == 0) return std::fabs(fdx) <= hw && std::fabs(fdy) <= hh;
+        float ex = fdx / (hw > 0.001f ? hw : 0.001f);
+        float ey = fdy / (hh > 0.001f ? hh : 0.001f);
+        return ex * ex + ey * ey <= 1.0f;
+    }
+    if (r.shape == 2) {
+        double aspect = cv.w / (double)cv.h;
+        double px = (lx - cv.x) / (double)cv.w * aspect;
+        double py = (ly - cv.y) / (double)cv.h;
+        double ax = r.x * aspect, ay = r.y;
+        double bx = r.w * aspect, by = r.h;
+        double vx = bx - ax, vy = by - ay;
+        double len2 = vx * vx + vy * vy;
+        double t = len2 > 1e-9 ? ((px - ax) * vx + (py - ay) * vy) / len2 : 0.0;
+        t = (std::max)(0.0, (std::min)(1.0, t));
+        double qx = ax + vx * t, qy = ay + vy * t;
+        double d = std::sqrt((px - qx) * (px - qx) + (py - qy) * (py - qy));
+        return d <= 0.075;
+    }
+    if (r.shape == 3) {
+        int n = (std::min)((int)r.pts.size(), kMaxPolyPts);
+        if (n < 3) return false;
+        double nx = (lx - cv.x) / (double)cv.w;
+        double ny = (ly - cv.y) / (double)cv.h;
+        bool inside = false;
+        for (int i = 0, j = n - 1; i < n; j = i++) {
+            double xi = r.pts[i].x, yi = r.pts[i].y;
+            double xj = r.pts[j].x, yj = r.pts[j].y;
+            if (((yi > ny) != (yj > ny)) && (nx < (xj - xi) * (ny - yi) / (yj - yi) + xi)) inside = !inside;
+        }
+        return inside;
+    }
+    return false;
+}
+
+static int HitPolygonEdgeLog(const HdrRegion& r, float lx, float ly) {
+    int n = (std::min)((int)r.pts.size(), kMaxPolyPts);
+    if (n < 3) return -1;
+    const RectL& cv = g_R.regionCanvas;
+    int best = -1;
+    float bestD = 6.5f;
+    for (int i = 0; i < n; ++i) {
+        int j = (i + 1) % n;
+        float ax = cv.x + (float)(r.pts[i].x * cv.w), ay = cv.y + (float)(r.pts[i].y * cv.h);
+        float bx = cv.x + (float)(r.pts[j].x * cv.w), by = cv.y + (float)(r.pts[j].y * cv.h);
+        float vx = bx - ax, vy = by - ay;
+        float len2 = vx * vx + vy * vy;
+        float t = len2 > 1e-6f ? ((lx - ax) * vx + (ly - ay) * vy) / len2 : 0.0f;
+        t = (std::max)(0.0f, (std::min)(1.0f, t));
+        float qx = ax + vx * t, qy = ay + vy * t;
+        float d = std::sqrt((lx - qx) * (lx - qx) + (ly - qy) * (ly - qy));
+        if (d < bestD) { bestD = d; best = i; }
+    }
+    return best;
+}
+
+static LPCWSTR CanvasCursorId(float lx, float ly) {
+    if (IsBrushTool()) return IDC_CROSS;
+    if (g_cfg.regions.empty()) return IDC_CROSS;
+    ClampActiveRegion();
+    int code = HitCanvasControl(g_cfg.regions[g_activeRegion], lx, ly);
+    if (code >= 0 && code < 8) {
+        switch (code) {
+        case 0: case 2: return IDC_SIZENWSE;
+        case 1: case 3: return IDC_SIZENESW;
+        case 4: case 6: return IDC_SIZENS;
+        default: return IDC_SIZEWE;
+        }
+    }
+    if (code == 8) return IDC_HAND;
+    if (code >= 20) return IDC_HAND;
+    for (int i = (int)g_cfg.regions.size() - 1; i >= 0; --i) {
+        if (PointInRegionLog(g_cfg.regions[i], lx, ly)) return IDC_SIZEALL;
+    }
+    return IDC_CROSS;
+}
+
+static int CanvasHoverCode(float lx, float ly) {
+    if (IsBrushTool() || g_cfg.regions.empty()) return -1;
+    ClampActiveRegion();
+    return HitCanvasControl(g_cfg.regions[g_activeRegion], lx, ly);
+}
+
+// ---------------- Canvas editor state / mouse interaction ----------------
+enum CanvasDragMode {
+    CD_NONE = 0, CD_MOVE, CD_RESIZE, CD_ROTATE, CD_GRAD_P0, CD_GRAD_P1,
+    CD_VERTEX, CD_DRAW, CD_DRAW_GRAD, CD_BRUSH
+};
+
+static int g_canvasMode = CD_NONE;
+static int g_canvasHandle = -1;       // handle / vertex / gradient-end index
+static int g_canvasHoverCode = -1;    // code returned by HitCanvasControl()
+static float g_canvasStartNx = 0.0f, g_canvasStartNy = 0.0f;
+static float g_canvasStartLx = 0.0f, g_canvasStartLy = 0.0f;
+static HdrRegion g_canvasOrig;
+static DWORD g_canvasLastSave = 0;
+static bool g_canvasMoved = false;
+static DWORD g_canvasLastClickTick = 0;
+static float g_canvasLastClickLx = 0.0f, g_canvasLastClickLy = 0.0f;
+// Brush-on-canvas stroke (inspector tab 4)
+static int g_canvasBrushMode = 0;
+static float g_canvasBrushLastX = 0.0f, g_canvasBrushLastY = 0.0f;
+
+static void CanvasMouseDown(HWND hwnd, float lx, float ly, bool right) {
+    if (g_cfg.regions.empty()) NormalizeRegions(g_cfg.regions);
+    ClampActiveRegion();
+    const RectL& cv = g_R.regionCanvas;
+    const float nx = (std::max)(0.0f, (std::min)(1.0f, (lx - cv.x) / cv.w));
+    const float ny = (std::max)(0.0f, (std::min)(1.0f, (ly - cv.y) / cv.h));
+
+    if (IsBrushTool()) {
+        // Brush tool: left paints with active brush tool mode, right is a quick eraser.
+        EnsureBrushLoaded();
+        EnsureMaskFileNameW(); // allocate the default basename on first use (file written on mouse-up)
+        g_canvasMode = CD_BRUSH;
+        g_canvasHandle = -1;
+        g_canvasBrushMode = right ? 2 : g_brushMode;
+        g_canvasBrushLastX = nx * kMaskW;
+        g_canvasBrushLastY = ny * kMaskH;
+        StampMaskCircle(g_brushMask, g_canvasBrushLastX, g_canvasBrushLastY, g_canvasBrushMode,
+                        (float)g_brushRadius, (float)g_brushFeather / 100.0f);
+        g_canvasMoved = true;
+        g_canvasLastSave = 0;
+        g_canvasOrig = g_cfg.regions[g_activeRegion];
+        g_drag = CTL_CANVAS;
+        SetCapture(hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
+
+    DWORD now = GetTickCount();
+    bool dbl = (g_canvasLastClickTick != 0 &&
+                now - g_canvasLastClickTick <= (DWORD)GetDoubleClickTime() &&
+                std::fabs(lx - g_canvasLastClickLx) <= 5.0f && std::fabs(ly - g_canvasLastClickLy) <= 5.0f);
+    g_canvasLastClickTick = now;
+    g_canvasLastClickLx = lx;
+    g_canvasLastClickLy = ly;
+
+    HdrRegion& activeRegion = g_cfg.regions[g_activeRegion];
+    if (!right && dbl && activeRegion.shape == 3) {
+        int edge = HitPolygonEdgeLog(activeRegion, lx, ly);
+        if (edge >= 0 && (int)activeRegion.pts.size() < kMaxPolyPts) {
+            int n = (int)activeRegion.pts.size();
+            int j = (edge + 1) % n;
+            PtNorm mid((activeRegion.pts[edge].x + activeRegion.pts[j].x) * 0.5,
+                       (activeRegion.pts[edge].y + activeRegion.pts[j].y) * 0.5);
+            activeRegion.pts.insert(activeRegion.pts.begin() + edge + 1, mid);
+            activeRegion = SanitizeRegion(activeRegion);
+            g_canvasLastClickTick = 0;
+            g_canvasHoverCode = -1;
+            SaveCurrentSettings();
+            if (hwnd) ShowToast(hwnd, L"✓ 已在多边形边上添加顶点");
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return;
+        }
+    }
+
+    if (right) {
+        if (activeRegion.shape == 3) {
+            int code = HitCanvasControl(activeRegion, lx, ly);
+            if (code >= 30) {
+                int vi = code - 30;
+                if (vi >= 0 && vi < (int)activeRegion.pts.size()) {
+                    if ((int)activeRegion.pts.size() > 3) {
+                        activeRegion.pts.erase(activeRegion.pts.begin() + vi);
+                        activeRegion = SanitizeRegion(activeRegion);
+                        g_canvasHoverCode = -1;
+                        SaveCurrentSettings();
+                        if (hwnd) ShowToast(hwnd, L"✓ 已删除多边形顶点");
+                    } else if (hwnd) {
+                        ShowToast(hwnd, L"多边形至少需要 3 个顶点");
+                    }
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            }
+        }
+        return;
+    }
+
+    int code = HitCanvasControl(activeRegion, lx, ly);
+    g_canvasOrig = activeRegion;
+    g_canvasHoverCode = code;
+    if (code >= 0) {
+        if (code < 8) { g_canvasMode = CD_RESIZE; g_canvasHandle = code; }
+        else if (code == 8) { g_canvasMode = CD_ROTATE; g_canvasHandle = 8; }
+        else if (code == 20) { g_canvasMode = CD_GRAD_P0; g_canvasHandle = 0; }
+        else if (code == 21) { g_canvasMode = CD_GRAD_P1; g_canvasHandle = 1; }
+        else { g_canvasMode = CD_VERTEX; g_canvasHandle = code - 30; }
+    } else {
+        int hitIdx = -1;
+        for (int i = (int)g_cfg.regions.size() - 1; i >= 0; --i) {
+            if (PointInRegionLog(g_cfg.regions[i], lx, ly)) { hitIdx = i; break; }
+        }
+        if (hitIdx >= 0) {
+            g_activeRegion = hitIdx;
+            g_canvasOrig = g_cfg.regions[hitIdx];
+            g_canvasMode = CD_MOVE;
+            g_canvasHandle = -1;
+        } else if (activeRegion.shape == 0 || activeRegion.shape == 1) {
+            g_canvasMode = CD_DRAW;
+            g_canvasHandle = -1;
+        } else if (activeRegion.shape == 2) {
+            g_canvasMode = CD_DRAW_GRAD;
+            g_canvasHandle = -1;
+        } else {
+            g_canvasHandle = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return;
+        }
+    }
+    g_canvasStartNx = nx;
+    g_canvasStartNy = ny;
+    g_canvasStartLx = lx;
+    g_canvasStartLy = ly;
+    g_canvasMoved = false;
+    g_canvasLastSave = 0;
+    g_drag = CTL_CANVAS;
+    SetCapture(hwnd);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+static void CanvasMouseMove(float lx, float ly) {
+    if (g_canvasMode == CD_NONE) return;
+    const RectL& cv = g_R.regionCanvas;
+    const float nx = (std::max)(0.0f, (std::min)(1.0f, (lx - cv.x) / cv.w));
+    const float ny = (std::max)(0.0f, (std::min)(1.0f, (ly - cv.y) / cv.h));
+
+    if (g_canvasMode == CD_BRUSH) {
+        float mx = nx * kMaskW;
+        float my = ny * kMaskH;
+        StampMaskSegment(g_brushMask, g_canvasBrushLastX, g_canvasBrushLastY, mx, my, g_canvasBrushMode,
+                         (float)g_brushRadius, (float)g_brushFeather / 100.0f);
+        g_canvasBrushLastX = mx;
+        g_canvasBrushLastY = my;
+        g_canvasMoved = true;
+        return;
+    }
+
+    if (g_cfg.regions.empty()) return;
+    ClampActiveRegion();
+    if (std::fabs(lx - g_canvasStartLx) > 2.0f || std::fabs(ly - g_canvasStartLy) > 2.0f) g_canvasMoved = true;
+    if (!g_canvasMoved) return;
+
+    const HdrRegion& o = g_canvasOrig;
+    const double dx = (double)nx - (double)g_canvasStartNx;
+    const double dy = (double)ny - (double)g_canvasStartNy;
+    HdrRegion nr = o;
+    switch (g_canvasMode) {
+    case CD_MOVE: {
+        if (o.shape == 0 || o.shape == 1) {
+            double x = (std::max)(0.0, (std::min)(o.x + dx, 1.0 - o.w));
+            double y = (std::max)(0.0, (std::min)(o.y + dy, 1.0 - o.h));
+            nr.x = x;
+            nr.y = y;
+        } else if (o.shape == 2) {
+            double dxMin = -(std::min)(o.x, o.w), dxMax = 1.0 - (std::max)(o.x, o.w);
+            double dyMin = -(std::min)(o.y, o.h), dyMax = 1.0 - (std::max)(o.y, o.h);
+            double cdx = ClampD(dx, dxMin, dxMax), cdy = ClampD(dy, dyMin, dyMax);
+            nr.x = o.x + cdx;
+            nr.w = o.w + cdx;
+            nr.y = o.y + cdy;
+            nr.h = o.h + cdy;
+        } else if (o.shape == 3 && !o.pts.empty()) {
+            double minx = 1.0, miny = 1.0, maxx = 0.0, maxy = 0.0;
+            for (const auto& p : o.pts) {
+                minx = (std::min)(minx, p.x);
+                miny = (std::min)(miny, p.y);
+                maxx = (std::max)(maxx, p.x);
+                maxy = (std::max)(maxy, p.y);
+            }
+            double cdx = ClampD(dx, -minx, 1.0 - maxx);
+            double cdy = ClampD(dy, -miny, 1.0 - maxy);
+            for (auto& p : nr.pts) { p.x += cdx; p.y += cdy; }
+        }
+        break;
+    }
+    case CD_RESIZE: {
+        if (g_canvasHandle < 0 || g_canvasHandle >= 8) break;
+        double cnx, cny;
+        RegionCenterNorm(o, cnx, cny);
+        float cx = cv.x + (float)(cnx * cv.w);
+        float cy = cv.y + (float)(cny * cv.h);
+        float plx = lx - cx, ply = ly - cy;
+        RotateVecInv(plx, ply, o.angle);
+        float hw = (float)(o.w * cv.w * 0.5);
+        float hh = (float)(o.h * cv.h * 0.5);
+        float minW = (float)kMinRegionSize * cv.w;
+        float minH = (float)kMinRegionSize * cv.h;
+        float L = -hw, R = hw, T = -hh, B = hh;
+        int m = kHandleMasks[g_canvasHandle];
+        if (m & 1) L = (std::min)(plx, R - minW);
+        if (m & 2) R = (std::max)(plx, L + minW);
+        if (m & 4) T = (std::min)(ply, B - minH);
+        if (m & 8) B = (std::max)(ply, T + minH);
+        float lcx = (L + R) * 0.5f, lcy = (T + B) * 0.5f;
+        RotateVec(lcx, lcy, o.angle);
+        float ncx = cx + lcx, ncy = cy + lcy;
+        float nhw = (R - L) * 0.5f, nhh = (B - T) * 0.5f;
+        nr.x = (ncx - nhw - cv.x) / cv.w;
+        nr.y = (ncy - nhh - cv.y) / cv.h;
+        nr.w = 2.0 * nhw / cv.w;
+        nr.h = 2.0 * nhh / cv.h;
+        nr.angle = o.angle;
+        break;
+    }
+    case CD_ROTATE: {
+        double cnx, cny;
+        RegionCenterNorm(o, cnx, cny);
+        float cx = cv.x + (float)(cnx * cv.w);
+        float cy = cv.y + (float)(cny * cv.h);
+        double a = std::atan2((double)(ly - cy), (double)(lx - cx)) * 180.0 / 3.14159265358979323846 + 90.0;
+        while (a > 180.0) a -= 360.0;
+        while (a < -180.0) a += 360.0;
+        nr.angle = a;
+        break;
+    }
+    case CD_GRAD_P0:
+        nr.x = nx;
+        nr.y = ny;
+        break;
+    case CD_GRAD_P1:
+        nr.w = nx;
+        nr.h = ny;
+        break;
+    case CD_VERTEX:
+        if (g_canvasHandle >= 0 && g_canvasHandle < (int)nr.pts.size()) {
+            nr.pts[g_canvasHandle].x = nx;
+            nr.pts[g_canvasHandle].y = ny;
+        }
+        break;
+    case CD_DRAW: {
+        double w = (std::max)(kMinRegionSize, (double)std::fabs(dx));
+        double h = (std::max)(kMinRegionSize, (double)std::fabs(dy));
+        double x = (nx >= g_canvasStartNx) ? (double)g_canvasStartNx : (double)g_canvasStartNx - w;
+        double y = (ny >= g_canvasStartNy) ? (double)g_canvasStartNy : (double)g_canvasStartNy - h;
+        x = ClampD(x, 0.0, 1.0 - w);
+        y = ClampD(y, 0.0, 1.0 - h);
+        nr.x = x;
+        nr.y = y;
+        nr.w = w;
+        nr.h = h;
+        nr.angle = 0.0;
+        break;
+    }
+    case CD_DRAW_GRAD:
+        nr.x = g_canvasStartNx;
+        nr.y = g_canvasStartNy;
+        nr.w = nx;
+        nr.h = ny;
+        break;
+    default:
+        return;
+    }
+
+    g_cfg.regions[g_activeRegion] = SanitizeRegion(nr);
+    g_cfg.regionEnabled = true;
+
+    // Throttled hot-save while dragging (150 ms); mouse-up always saves immediately.
+    DWORD now = GetTickCount();
+    if (g_canvasLastSave == 0 || now - g_canvasLastSave >= 150) {
+        g_canvasLastSave = now;
+        SaveCurrentSettings();
+    }
+}
+
+static void CanvasMouseUp(HWND hwnd) {
+    if (g_drag != CTL_CANVAS) return;
+    ReleaseCapture();
+    int mode = g_canvasMode;
+    bool moved = g_canvasMoved;
+    g_canvasMode = CD_NONE;
+    g_canvasHandle = -1;
+    g_canvasMoved = false;
+    g_canvasHoverCode = -1;
+    g_drag = CTL_NONE;
+
+    if (mode == CD_BRUSH) {
+        g_cfg.regionEnabled = true;
+        bool ok = CommitBrushMask();
+        if (hwnd) ShowToast(hwnd, ok ? L"✓ 画笔蒙版已保存并生效" : L"写入画笔蒙版失败");
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
+    if ((mode == CD_DRAW || mode == CD_DRAW_GRAD) && !moved &&
+        g_activeRegion >= 0 && g_activeRegion < (int)g_cfg.regions.size()) {
+        // Plain click on empty canvas must not destroy the current region.
+        g_cfg.regions[g_activeRegion] = g_canvasOrig;
+    }
+    if (moved) {
+        g_cfg.regionEnabled = true;
+        SaveCurrentSettings();
+        if (hwnd) ShowToast(hwnd, L"✓ 选区已更新并实时生效");
+    }
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// ---------------- Layer operations, scene templates, shape helpers (pure logic) ----------------
+static HdrRegion MakeRectLayer(int mode, double x, double y, double w, double h,
+                               double strength, double feather, double lumaMin) {
+    HdrRegion r;
+    r.mode = mode;
+    r.shape = 0;
+    r.x = x; r.y = y; r.w = w; r.h = h;
+    r.strength = strength;
+    r.feather = feather;
+    r.lumaMin = lumaMin;
+    return SanitizeRegion(r);
+}
+
+static bool AddRegionLayer() {
+    EnsureRegions();
+    if ((int)g_cfg.regions.size() >= kMaxRegions) return false;
+    // Stagger newly added layers so consecutive additions never hide on top of each other.
+    int idx = (int)g_cfg.regions.size();
+    double ox = 0.14 + (idx % 4) * 0.08;
+    double oy = 0.14 + ((idx / 2) % 3) * 0.08;
+    HdrRegion r;
+    r.x = ClampD(ox, 0.05, 0.50);
+    r.y = ClampD(oy, 0.05, 0.50);
+    r.w = 0.42;
+    r.h = 0.42;
+    r.feather = kDefaultFeather;
+    g_cfg.regions.push_back(SanitizeRegion(r));
+    g_activeRegion = (int)g_cfg.regions.size() - 1;
+    g_cfg.regionEnabled = true;
+    return true;
+}
+
+static bool DuplicateActiveRegion() {
+    EnsureRegions();
+    if ((int)g_cfg.regions.size() >= kMaxRegions) return false;
+    HdrRegion copy = g_cfg.regions[g_activeRegion];
+    if (copy.shape == 0 || copy.shape == 1) {
+        copy.x = ClampD(copy.x + 0.04, 0.0, 1.0 - copy.w);
+        copy.y = ClampD(copy.y + 0.04, 0.0, 1.0 - copy.h);
+    } else if (copy.shape == 2) {
+        double dx = (std::min)(0.04, 1.0 - (std::max)(copy.x, copy.w));
+        double dy = (std::min)(0.04, 1.0 - (std::max)(copy.y, copy.h));
+        copy.x += dx; copy.w += dx; copy.y += dy; copy.h += dy;
+    } else if (copy.shape == 3) {
+        for (auto& p : copy.pts) {
+            p.x = ClampD(p.x + 0.03, 0.0, 1.0);
+            p.y = ClampD(p.y + 0.03, 0.0, 1.0);
+        }
+    }
+    g_cfg.regions.push_back(SanitizeRegion(copy));
+    g_activeRegion = (int)g_cfg.regions.size() - 1;
+    g_cfg.regionEnabled = true;
+    return true;
+}
+
+static bool DeleteRegionAt(int idx) {
+    EnsureRegions();
+    if ((int)g_cfg.regions.size() <= 1 || idx < 0 || idx >= (int)g_cfg.regions.size()) return false;
+    g_cfg.regions.erase(g_cfg.regions.begin() + idx);
+    if (g_activeRegion >= (int)g_cfg.regions.size()) g_activeRegion = (int)g_cfg.regions.size() - 1;
+    ClampActiveRegion();
+    return true;
+}
+
+static bool DeleteActiveRegion() {
+    return DeleteRegionAt(g_activeRegion);
+}
+
+// dir > 0: move active layer one step towards the top (later in the array, drawn above).
+static bool MoveActiveLayer(int dir) {
+    EnsureRegions();
+    int n = (int)g_cfg.regions.size();
+    if (dir > 0) {
+        if (g_activeRegion + 1 >= n) return false;
+        std::swap(g_cfg.regions[g_activeRegion], g_cfg.regions[g_activeRegion + 1]);
+        g_activeRegion++;
+        return true;
+    }
+    if (dir < 0) {
+        if (g_activeRegion <= 0) return false;
+        std::swap(g_cfg.regions[g_activeRegion], g_cfg.regions[g_activeRegion - 1]);
+        g_activeRegion--;
+        return true;
+    }
+    return false;
+}
+
+static void ResetRegionLayers() {
+    g_cfg.regions.assign(1, HdrRegion());
+    g_cfg.regionBaseHdr = false;
+    g_activeRegion = 0;
+    EnsureRegions();
+}
+
+static void SetActiveLayerMode(int mode) {
+    EnsureRegions();
+    HdrRegion& r = g_cfg.regions[g_activeRegion];
+    r.mode = ClampI(mode, 0, 2);
+    r.strength = ClampD(r.strength, 0.0, MaxRegionStrength(r.mode));
+}
+
+static void PointsBBox(const std::vector<PtNorm>& pts, double& x, double& y, double& w, double& h) {
+    if (pts.empty()) { x = 0.25; y = 0.25; w = 0.5; h = 0.5; return; }
+    double minx = 1.0, miny = 1.0, maxx = 0.0, maxy = 0.0;
+    for (const auto& p : pts) {
+        minx = (std::min)(minx, p.x);
+        miny = (std::min)(miny, p.y);
+        maxx = (std::max)(maxx, p.x);
+        maxy = (std::max)(maxy, p.y);
+    }
+    x = minx; y = miny; w = maxx - minx; h = maxy - miny;
+}
+
+static void FitBoxIntoUnit(double& x, double& y, double& w, double& h) {
+    w = ClampD(w, kMinRegionSize, 1.0);
+    h = ClampD(h, kMinRegionSize, 1.0);
+    double cx = x + w * 0.5, cy = y + h * 0.5;
+    x = ClampD(cx - w * 0.5, 0.0, 1.0 - w);
+    y = ClampD(cy - h * 0.5, 0.0, 1.0 - h);
+}
+
+static void SetActiveRegionShape(int newShape) {
+    EnsureRegions();
+    newShape = ClampI(newShape, 0, 3);
+    HdrRegion& r = g_cfg.regions[g_activeRegion];
+    int old = r.shape;
+    if (old == newShape) return;
+
+    // Gradients hold p0/p1 in x,y,w,h; the other shapes hold a bounding box.
+    if (old == 2) {
+        double bx = (std::min)(r.x, r.w), by = (std::min)(r.y, r.h);
+        double bw = std::fabs(r.w - r.x), bh = std::fabs(r.h - r.y);
+        FitBoxIntoUnit(bx, by, bw, bh);
+        r.x = bx; r.y = by; r.w = bw; r.h = bh;
+    } else if (old == 3) {
+        double bx, by, bw, bh;
+        PointsBBox(r.pts, bx, by, bw, bh);
+        FitBoxIntoUnit(bx, by, bw, bh);
+        r.x = bx; r.y = by; r.w = bw; r.h = bh;
+    }
+
+    if (newShape == 2) {
+        double x0 = r.x, x1 = r.x + r.w, cy = r.y + r.h * 0.5;
+        r.x = x0; r.y = cy; r.w = x1; r.h = cy;
+        r.shape = 2;
+    } else if (newShape == 3) {
+        if (old != 3) {
+            r.pts.clear();
+            r.pts.push_back(PtNorm(r.x, r.y));
+            r.pts.push_back(PtNorm(r.x + r.w, r.y));
+            r.pts.push_back(PtNorm(r.x + r.w, r.y + r.h));
+            r.pts.push_back(PtNorm(r.x, r.y + r.h));
+        }
+        r.shape = 3;
+    } else {
+        r.shape = newShape;
+    }
+    r = SanitizeRegion(r);
+    EnsureRegions();
+}
+
+static void SetActiveGradientDir(int dir) {
+    EnsureRegions();
+    HdrRegion& r = g_cfg.regions[g_activeRegion];
+    if (r.shape != 2) return;
+    switch (dir) {
+    case 0: r.x = 0.5; r.y = 0.0; r.w = 0.5; r.h = 1.0; break; // top -> bottom
+    case 1: r.x = 0.5; r.y = 1.0; r.w = 0.5; r.h = 0.0; break; // bottom -> top
+    case 2: r.x = 0.0; r.y = 0.5; r.w = 1.0; r.h = 0.5; break; // left -> right
+    default: r.x = 0.0; r.y = 0.0; r.w = 1.0; r.h = 1.0; break; // diagonal 45 deg
+    }
+    r = SanitizeRegion(r);
+}
+
+static void InvertActiveGradient() {
+    EnsureRegions();
+    HdrRegion& r = g_cfg.regions[g_activeRegion];
+    if (r.shape != 2) return;
+    double ox = r.x, oy = r.y, ow = r.w, oh = r.h;
+    r.x = ow; r.y = oh; r.w = ox; r.h = oy;
+    r = SanitizeRegion(r);
+}
+
+// kind: 0 triangle, 1 diamond, 2 hexagon; generated inside the current bounding box.
+static void SetActivePolygonPreset(int kind) {
+    EnsureRegions();
+    HdrRegion& r = g_cfg.regions[g_activeRegion];
+    double bx, by, bw, bh;
+    if (r.shape == 3 && !r.pts.empty()) {
+        PointsBBox(r.pts, bx, by, bw, bh);
+    } else if (r.shape == 2) {
+        bx = (std::min)(r.x, r.w); by = (std::min)(r.y, r.h);
+        bw = std::fabs(r.w - r.x); bh = std::fabs(r.h - r.y);
+    } else {
+        bx = r.x; by = r.y; bw = r.w; bh = r.h;
+    }
+    if (bw < 0.05 || bh < 0.05) { bx = 0.15; by = 0.12; bw = 0.70; bh = 0.76; }
+    bx = ClampD(bx, 0.0, 1.0);
+    by = ClampD(by, 0.0, 1.0);
+    bw = ClampD(bw, 0.02, 1.0 - bx);
+    bh = ClampD(bh, 0.02, 1.0 - by);
+    int n = kind == 0 ? 3 : (kind == 1 ? 4 : 6);
+    double cx = bx + bw * 0.5, cy = by + bh * 0.5;
+    double rx = bw * 0.5, ry = bh * 0.5;
+    r.pts.clear();
+    for (int i = 0; i < n; ++i) {
+        double ang = -90.0 + 360.0 * i / n;
+        double rad = DegToRad(ang);
+        r.pts.push_back(PtNorm(ClampD(cx + rx * std::cos(rad), 0.0, 1.0),
+                               ClampD(cy + ry * std::sin(rad), 0.0, 1.0)));
+    }
+    r.shape = 3;
+    r = SanitizeRegion(r);
+    EnsureRegions();
+}
+
+// 0 分屏对比 / 1 高光自发光 / 2 天空渐变 / 3 图标护眼
+static void ApplySceneTemplate(int t) {
+    g_cfg.regions.clear();
+    g_cfg.regionEnabled = true;
+    g_cfg.regionBaseHdr = false;
+    switch (t) {
+    case 0: // split screen: HDR left, SDR-excluded right
+        g_cfg.regionBaseHdr = false;
+        g_cfg.regions.push_back(MakeRectLayer(0, 0.0, 0.0, 0.5, 1.0, 115.0, 4.0, 0.0));
+        g_cfg.regions.push_back(MakeRectLayer(1, 0.5, 0.0, 0.5, 1.0, 100.0, 4.0, 0.0));
+        g_activeRegion = 0;
+        break;
+    case 1: // self-luminous highlights: full-screen, only bright pixels, 130%
+        g_cfg.regionBaseHdr = false;
+        g_cfg.regions.push_back(MakeRectLayer(0, 0.0, 0.0, 1.0, 1.0, 130.0, 4.0, 65.0));
+        g_activeRegion = 0;
+        break;
+    case 2: { // top sky gradient: clean vertical top -> lower-mid transition, works on any wallpaper
+        g_cfg.regionBaseHdr = false;
+        HdrRegion sky;
+        sky.mode = 0;
+        sky.shape = 2;
+        sky.x = 0.5; sky.y = 0.0; sky.w = 0.5; sky.h = 0.65;
+        sky.strength = 120.0;
+        sky.feather = 4.0;
+        sky.lumaMin = 0.0;
+        sky.hueEnabled = false;
+        g_cfg.regions.push_back(SanitizeRegion(sky));
+        g_activeRegion = 0;
+        break;
+    }
+    case 3: // icon eye-care: HDR base + gentle dim on left desktop icons + HDR highlight focus
+    default:
+        g_cfg.regionBaseHdr = true;
+        g_cfg.regions.push_back(MakeRectLayer(2, 0.0, 0.0, 0.22, 1.0, 40.0, 6.0, 0.0));
+        g_cfg.regions.push_back(MakeRectLayer(0, 0.30, 0.08, 0.64, 0.84, 120.0, 5.0, 35.0));
+        g_activeRegion = 0;
+        break;
+    }
+    NormalizeRegions(g_cfg.regions);
+    ClampActiveRegion();
+}
+
+// ---------------- Canvas drawing helpers (GDI+) ----------------
+static void BuildShapePathDev(const HdrRegion& r, GraphicsPath& path) {
+    const RectL& cv = g_R.regionCanvas;
+    double cnx, cny;
+    RegionCenterNorm(r, cnx, cny);
+    float cx = S(cv.x + (float)(cnx * cv.w));
+    float cy = S(cv.y + (float)(cny * cv.h));
+    float wpx = S((float)(r.w * cv.w));
+    float hpx = S((float)(r.h * cv.h));
+    if (r.shape == 1) {
+        path.AddEllipse(-wpx * 0.5f, -hpx * 0.5f, wpx, hpx);
+    } else {
+        float rad = (float)(r.radius / 100.0) * (std::min)(wpx, hpx) * 0.5f;
+        float maxR = (std::min)(wpx, hpx) * 0.5f;
+        if (rad > maxR) rad = maxR;
+        if (rad < 0.01f) {
+            path.AddRectangle(RectF(-wpx * 0.5f, -hpx * 0.5f, wpx, hpx));
+            path.CloseFigure();
+        } else {
+            AddRoundedRect(path, RectF(-wpx * 0.5f, -hpx * 0.5f, wpx, hpx), rad);
+        }
+    }
+    Matrix m;
+    m.Rotate((REAL)r.angle, MatrixOrderAppend);
+    m.Translate(cx, cy, MatrixOrderAppend);
+    path.Transform(&m);
+}
+
+static void DrawGradientLayer(Graphics& g, const HdrRegion& r, bool selected, int mode) {
+    PointF a = CanvasNormToDev(r.x, r.y);
+    PointF b = CanvasNormToDev(r.w, r.h);
+    float dx = b.X - a.X, dy = b.Y - a.Y;
+    float len = std::sqrt(dx * dx + dy * dy);
+    Color mc = ModeColor(mode);
+    BYTE mr = mc.GetR(), mg = mc.GetG(), mb = mc.GetB();
+    if (len > 1.0f) {
+        LinearGradientBrush band(a, b, Color((BYTE)(selected ? 108 : 70), mr, mg, mb),
+                                 Color(0, mr, mg, mb));
+        if (band.GetLastStatus() == Ok) {
+            Pen bandPen(&band, S(selected ? 40.0f : 32.0f));
+            bandPen.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
+            g.DrawLine(&bandPen, a, b);
+        }
+        Pen line(Color((BYTE)(selected ? 235 : 150), mr, mg, mb), S(selected ? 2.0f : 1.4f));
+        g.DrawLine(&line, a, b);
+        float ux = dx / len, uy = dy / len;
+        float ah = S(11.0f), aw = S(5.5f);
+        PointF tip(b.X + ux * S(2.0f), b.Y + uy * S(2.0f));
+        float baseX = b.X - ux * ah, baseY = b.Y - uy * ah;
+        PointF tri[3] = {
+            tip,
+            PointF(baseX - uy * aw, baseY + ux * aw),
+            PointF(baseX + uy * aw, baseY - ux * aw)
+        };
+        SolidBrush ab(Color(255, mr, mg, mb));
+        g.FillPolygon(&ab, tri, 3);
+    } else {
+        SolidBrush dot(Color(255, mr, mg, mb));
+        g.FillEllipse(&dot, a.X - S(4), a.Y - S(4), S(8), S(8));
+    }
+    // Endpoint markers (the active layer gets larger, draggable handles later).
+    float rad = S(4.0f);
+    SolidBrush d0(selected ? Color(255, 248, 250, 252) : Color(255, 18, 22, 30));
+    SolidBrush d1(Color(255, 18, 22, 30));
+    Pen ring(mc, S(1.5f));
+    g.FillEllipse(&d0, a.X - rad, a.Y - rad, rad * 2, rad * 2);
+    g.DrawEllipse(&ring, a.X - rad, a.Y - rad, rad * 2, rad * 2);
+    g.FillEllipse(&d1, b.X - rad, b.Y - rad, rad * 2, rad * 2);
+    g.DrawEllipse(&ring, b.X - rad, b.Y - rad, rad * 2, rad * 2);
+}
+
+// Turn the 512x288 RG8 mask into a premultiplied ARGB bitmap and alpha-blend it over
+// the target rect. R-channel paint = NVIDIA green, G-channel paint = amber, eraser = neither.
+static void PaintMaskPreview(Graphics& g, const RectF& dst, const std::vector<uint8_t>& buf, float opacityMul = 1.0f) {
+    if (buf.size() != kMaskPixels || !MaskHasInk(buf) || dst.Width <= 0.0f || dst.Height <= 0.0f) return;
+    Bitmap bmp(kMaskW, kMaskH, PixelFormat32bppPARGB);
+    if (bmp.GetLastStatus() != Ok) return;
+    Rect rc(0, 0, kMaskW, kMaskH);
+    BitmapData bd;
+    if (bmp.LockBits(&rc, ImageLockModeWrite, PixelFormat32bppPARGB, &bd) != Ok) return;
+    for (int y = 0; y < kMaskH; ++y) {
+        uint32_t* row = (uint32_t*)((uint8_t*)bd.Scan0 + (size_t)y * (size_t)bd.Stride);
+        for (int x = 0; x < kMaskW; ++x) {
+            size_t i = ((size_t)y * (size_t)kMaskW + (size_t)x) * 2;
+            unsigned int rv = buf[i], gv = buf[i + 1];
+            if (!rv && !gv) { row[x] = 0; continue; }
+            double rn = rv / 255.0, gn = gv / 255.0;
+            double tot = rn + gn;
+            double cr = (rn * 0x76 + gn * 0xF5) / tot;
+            double cg = (rn * 0xB9 + gn * 0x9E) / tot;
+            double cb = (rn * 0x00 + gn * 0x0B) / tot;
+            double alpha = (std::max)(rn, gn) * 0.62 * (double)opacityMul;
+            if (alpha > 1.0) alpha = 1.0;
+            if (alpha < 0.0) alpha = 0.0;
+            unsigned int a = (unsigned int)std::lround(alpha * 255.0);
+            unsigned int r8 = (unsigned int)std::lround(cr * alpha);
+            unsigned int g8 = (unsigned int)std::lround(cg * alpha);
+            unsigned int b8 = (unsigned int)std::lround(cb * alpha);
+            row[x] = (a << 24) | ((std::min)(r8, 255u) << 16) | ((std::min)(g8, 255u) << 8) | (std::min)(b8, 255u);
+        }
+    }
+    bmp.UnlockBits(&bd);
+    g.SetInterpolationMode(InterpolationModeHighQualityBilinear);
+    g.DrawImage(&bmp, dst, 0.0f, 0.0f, (REAL)kMaskW, (REAL)kMaskH, UnitPixel);
+}
+
+static void DrawHueBar(Graphics& g, const RectL& bar, float frac, bool active, bool hot) {
+    RectF r = bar.Scaled();
+    GraphicsPath path;
+    AddRoundedRect(path, r, r.Height * 0.5f);
+    Color cols[7] = {
+        Color(255, 255, 0, 0), Color(255, 255, 255, 0), Color(255, 0, 255, 0),
+        Color(255, 0, 255, 255), Color(255, 0, 0, 255), Color(255, 255, 0, 255),
+        Color(255, 255, 0, 0)
+    };
+    REAL pos[7] = { 0.0f, 1.0f / 6.0f, 2.0f / 6.0f, 3.0f / 6.0f, 4.0f / 6.0f, 5.0f / 6.0f, 1.0f };
+    LinearGradientBrush br(PointF(r.X, r.Y), PointF(r.X + r.Width, r.Y), cols[0], cols[6]);
+    br.SetInterpolationColors(cols, pos, 7);
+    g.FillPath(&br, &path);
+    if (!active) {
+        SolidBrush dim(Color(128, 18, 20, 26));
+        g.FillPath(&dim, &path);
+    }
+    StrokeRoundRect(g, bar.Scaled(), r.Height * 0.5f, Color(255, 70, 82, 104), S(1.0f));
+
+    frac = (std::max)(0.0f, (std::min)(1.0f, frac));
+    float pad = S(8.0f);
+    float mx = r.X + pad + (r.Width - pad * 2.0f) * frac;
+    float my = r.Y + r.Height * 0.5f;
+    float mr = (hot || active) ? S(7.6f) : S(6.6f);
+    SolidBrush outer(Color(255, 12, 15, 22));
+    g.FillEllipse(&outer, mx - mr - S(2.0f), my - mr - S(2.0f), (mr + S(2.0f)) * 2.0f, (mr + S(2.0f)) * 2.0f);
+    SolidBrush inner(Color(255, 250, 252, 255));
+    g.FillEllipse(&inner, mx - mr, my - mr, mr * 2.0f, mr * 2.0f);
+    Pen ring(Color(255, 118, 185, 0), S(1.5f));
+    g.DrawEllipse(&ring, mx - mr, my - mr, mr * 2.0f, mr * 2.0f);
+}
+
+static void DrawRegionCanvas(Graphics& g) {
+    if (g_cfg.regions.empty()) return;
+    EnsureRegions();
+    EnsureBrushLoaded();
+    EnsureWallpaperBackdrop();
+    const RectL& cv = g_R.regionCanvas;
+    const RectF cvf = cv.Scaled();
+    const float cvRad = S(8.0f);
+    FillRoundRect(g, cvf, cvRad, Color(255, 11, 14, 21));
+
+    GraphicsPath clip;
+    AddRoundedRect(clip, cvf, cvRad);
+    g.SetClip(&clip);
+
+    // 0) Real wallpaper preview or captured desktop backdrop (dimmed gently so overlays pop clearly)
+    if (g_showCanvasBg && g_wpBgBmp) {
+        g.SetInterpolationMode(InterpolationModeHighQualityBilinear);
+        g.DrawImage(g_wpBgBmp, cvf);
+        SolidBrush scrim(Color(115, 8, 10, 16));
+        g.FillRectangle(&scrim, cvf);
+    }
+
+    Pen grid(Color(g_showCanvasBg && g_wpBgBmp ? 48 : 255, 26, 32, 45), S(1.0f));
+    for (int i = 1; i < 12; i++) {
+        if (i == 4 || i == 8) continue;
+        float gx = S(cv.x + cv.w * i / 12.0f);
+        g.DrawLine(&grid, gx, S(cv.y), gx, S(cv.y + cv.h));
+    }
+    for (int i = 1; i < 6; i++) {
+        if (i == 2 || i == 4) continue;
+        float gy = S(cv.y + cv.h * i / 6.0f);
+        g.DrawLine(&grid, S(cv.x), gy, S(cv.x + cv.w), gy);
+    }
+    // True 1/3 rule-of-thirds guides
+    Pen thirds(Color(g_showCanvasBg && g_wpBgBmp ? 90 : 255, 78, 92, 120), S(1.0f));
+    thirds.SetDashStyle(DashStyleDash);
+    for (int k = 1; k <= 2; k++) {
+        float tx = S(cv.x + cv.w * (float)k / 3.0f);
+        float ty = S(cv.y + cv.h * (float)k / 3.0f);
+        g.DrawLine(&thirds, tx, S(cv.y), tx, S(cv.y + cv.h));
+        g.DrawLine(&thirds, S(cv.x), ty, S(cv.x + cv.w), ty);
+    }
+
+    if (g_cfg.regionBaseHdr) {
+        SolidBrush hb(Color(38, 118, 185, 0));
+        g.FillRectangle(&hb, S(cv.x), S(cv.y), S(cv.w), S(cv.h));
+    }
+
+    const bool brushTab = IsBrushTool();
+    const int rn = (std::min)(RegionCount(), (int)g_cfg.regions.size());
+    const bool hasBg = (g_showCanvasBg && g_wpBgBmp != nullptr);
+    const BYTE fillSel = hasBg ? 46 : 78;
+    const BYTE fillUnsel = hasBg ? 26 : 46;
+
+    // 1) translucent fills, bottom -> top
+    for (int i = 0; i < rn; i++) {
+        const HdrRegion& r = g_cfg.regions[i];
+        bool sel = (i == g_activeRegion);
+        Color mc = ModeColor(r.mode);
+        if (r.shape == 0 || r.shape == 1) {
+            GraphicsPath p; BuildShapePathDev(r, p);
+            SolidBrush fb(Color(sel ? fillSel : fillUnsel, mc.GetR(), mc.GetG(), mc.GetB()));
+            g.FillPath(&fb, &p);
+        } else if (r.shape == 3) {
+            int n = (std::min)((int)r.pts.size(), kMaxPolyPts);
+            if (n >= 3) {
+                PointF pts[kMaxPolyPts];
+                for (int k = 0; k < n; ++k) pts[k] = CanvasNormToDev(r.pts[k].x, r.pts[k].y);
+                GraphicsPath p;
+                p.AddPolygon(pts, n);
+                SolidBrush fb(Color(sel ? fillSel : fillUnsel, mc.GetR(), mc.GetG(), mc.GetB()));
+                g.FillPath(&fb, &p);
+            }
+        }
+    }
+
+    // 2) brush-mask heat preview (green = HDR paint, amber = SDR exclude paint)
+    PaintMaskPreview(g, cvf, g_brushMask, brushTab ? 1.0f : (g_cfg.regionBrushEnabled ? 0.82f : 0.55f));
+
+    // 3) outlines + gradient arrows
+    for (int i = 0; i < rn; i++) {
+        const HdrRegion& r = g_cfg.regions[i];
+        bool sel = (i == g_activeRegion);
+        Color mc = ModeColor(r.mode);
+        if (r.shape == 0 || r.shape == 1) {
+            GraphicsPath p; BuildShapePathDev(r, p);
+            Pen pen(Color((BYTE)(sel ? 255 : 170), mc.GetR(), mc.GetG(), mc.GetB()), S(sel ? 2.0f : 1.3f));
+            g.DrawPath(&pen, &p);
+        } else if (r.shape == 2) {
+            DrawGradientLayer(g, r, sel, r.mode);
+        } else if (r.shape == 3) {
+            int n = (std::min)((int)r.pts.size(), kMaxPolyPts);
+            if (n >= 2) {
+                PointF pts[kMaxPolyPts];
+                for (int k = 0; k < n; ++k) pts[k] = CanvasNormToDev(r.pts[k].x, r.pts[k].y);
+                Pen pen(Color((BYTE)(sel ? 255 : 170), mc.GetR(), mc.GetG(), mc.GetB()), S(sel ? 2.0f : 1.3f));
+                g.DrawLines(&pen, pts, n);
+                g.DrawLine(&pen, pts[n - 1], pts[0]);
+            }
+        }
+    }
+
+    // 4) active-layer handles / rotation knob / gradient ends / polygon vertices
+    if (!brushTab && g_activeRegion >= 0 && g_activeRegion < rn) {
+        const HdrRegion& a = g_cfg.regions[g_activeRegion];
+        Color mc = ModeColor(a.mode);
+        if (a.shape == 0 || a.shape == 1) {
+            for (int h = 0; h < 8; ++h) {
+                float hx, hy;
+                HandlePointLog(a, h, hx, hy);
+                float hs = S(8.0f);
+                bool hot = (g_canvasHoverCode == h) || (g_drag == CTL_CANVAS && g_canvasHandle == h && (g_canvasMode == CD_RESIZE || g_canvasMode == CD_DRAW));
+                SolidBrush fb(hot ? Color(255, 248, 250, 252) : mc);
+                g.FillRectangle(&fb, S(hx) - hs * 0.5f, S(hy) - hs * 0.5f, hs, hs);
+                Pen hp(Color(255, 10, 13, 18), S(1.2f));
+                g.DrawRectangle(&hp, S(hx) - hs * 0.5f, S(hy) - hs * 0.5f, hs, hs);
+            }
+            float kx, ky, tx, ty;
+            HandlePointLog(a, 8, kx, ky);
+            HandlePointLog(a, 4, tx, ty);
+            Pen stem(Color(170, 225, 235, 247), S(1.0f));
+            g.DrawLine(&stem, S(tx), S(ty), S(kx), S(ky));
+            bool hotKnob = (g_canvasHoverCode == 8) || (g_drag == CTL_CANVAS && g_canvasHandle == 8 && g_canvasMode == CD_ROTATE);
+            float kr = S(4.5f);
+            SolidBrush kb(hotKnob ? Color(255, 248, 250, 252) : Color(255, 26, 32, 44));
+            g.FillEllipse(&kb, S(kx) - kr, S(ky) - kr, kr * 2.0f, kr * 2.0f);
+            Pen kp(mc, S(1.8f));
+            g.DrawEllipse(&kp, S(kx) - kr, S(ky) - kr, kr * 2.0f, kr * 2.0f);
+        } else if (a.shape == 2) {
+            float ax, ay, bx, by;
+            GradientPointLog(a, false, ax, ay);
+            GradientPointLog(a, true, bx, by);
+            bool hot0 = (g_canvasHoverCode == 20) || (g_drag == CTL_CANVAS && g_canvasMode == CD_GRAD_P0);
+            bool hot1 = (g_canvasHoverCode == 21) || (g_drag == CTL_CANVAS && g_canvasMode == CD_GRAD_P1);
+            float rad = S(7.0f);
+            SolidBrush f0(hot0 ? Color(255, 248, 250, 252) : Color(255, 30, 38, 54));
+            Pen p0(mc, S(2.0f));
+            g.FillEllipse(&f0, S(ax) - rad, S(ay) - rad, rad * 2.0f, rad * 2.0f);
+            g.DrawEllipse(&p0, S(ax) - rad, S(ay) - rad, rad * 2.0f, rad * 2.0f);
+            SolidBrush f1(hot1 ? Color(255, 248, 250, 252) : Color(255, 30, 38, 54));
+            Pen p1(mc, S(2.0f));
+            g.FillEllipse(&f1, S(bx) - rad, S(by) - rad, rad * 2.0f, rad * 2.0f);
+            g.DrawEllipse(&p1, S(bx) - rad, S(by) - rad, rad * 2.0f, rad * 2.0f);
+        } else if (a.shape == 3) {
+            int n = (std::min)((int)a.pts.size(), kMaxPolyPts);
+            for (int k = 0; k < n; ++k) {
+                float vx, vy;
+                PolygonVertexLog(a, k, vx, vy);
+                bool hot = (g_canvasHoverCode == 30 + k) || (g_drag == CTL_CANVAS && g_canvasMode == CD_VERTEX && g_canvasHandle == k);
+                float rad = S(hot ? 5.4f : 3.8f);
+                SolidBrush fb(Color(255, 248, 250, 252));
+                Pen vp(Color(255, 10, 13, 18), S(1.2f));
+                g.FillEllipse(&fb, S(vx) - rad, S(vy) - rad, rad * 2.0f, rad * 2.0f);
+                g.DrawEllipse(&vp, S(vx) - rad, S(vy) - rad, rad * 2.0f, rad * 2.0f);
+            }
+        }
+    }
+
+    // 5) Live circular brush preview ring on canvas when hovering with a brush tool
+    if (brushTab && g_canvasMouseIn && cv.Contains(g_canvasMouseLx, g_canvasMouseLy)) {
+        float rad = S((float)g_brushRadius * cv.h / (float)kMaskH);
+        float mx = S(g_canvasMouseLx), my = S(g_canvasMouseLy);
+        Color ringCol = (g_brushMode == 2) ? Color(255, 240, 244, 252)
+                      : (g_brushMode == 1 ? Color(255, 245, 158, 11) : Color(255, 118, 185, 0));
+        Pen outer(Color(200, 0, 0, 0), S(2.4f));
+        g.DrawEllipse(&outer, mx - rad, my - rad, rad * 2.0f, rad * 2.0f);
+        Pen inner(ringCol, S(1.5f));
+        g.DrawEllipse(&inner, mx - rad, my - rad, rad * 2.0f, rad * 2.0f);
+    }
+
+    // 6) Subtle contextual corner hint pill inside canvas (auto-sized to text)
+    {
+        FontFamily ff(L"Microsoft YaHei UI");
+        Font fHint(&ff, S(10.0f), FontStyleRegular, UnitPixel);
+        const wchar_t* tip = L"左键拖拽移动 / 手柄缩放 · 空白处拖拽重画";
+        if (brushTab) {
+            tip = L"左键直接涂抹 · 右键擦除 · 滚轮调笔刷大小";
+        } else if (g_activeRegion >= 0 && g_activeRegion < rn) {
+            int sh = g_cfg.regions[g_activeRegion].shape;
+            if (sh == 2) tip = L"拖拽起/止圆点调渐变方向（白点=100% · 黑点=0%）";
+            else if (sh == 3) tip = L"拖拽顶点调整 · 双击边加点 · 右键删点";
+        }
+        RectF meas;
+        g.MeasureString(tip, -1, &fHint, RectF(0, 0, S(460.0f), S(30.0f)), &meas);
+        float pw = (std::min)(cv.w - 16.0f, U((int)std::ceil(meas.Width)) + 16.0f);
+        RectL pillR = { cv.x + 8.0f, cv.y + cv.h - 24.0f, pw, 18.0f };
+        FillRoundRect(g, pillR.Scaled(), S(9.0f), Color(175, 12, 16, 24));
+        DrawTextLeft(g, tip, fHint, Color(215, 206, 218, 236), pillR.x + 8.0f, pillR.y, pillR.w - 12.0f, pillR.h, true);
+    }
+
+    g.ResetClip();
+    StrokeRoundRect(g, cvf, cvRad, Color(255, 50, 58, 78), S(1.0f));
+}
+
+// Renders the complete client area into hdc. Kept separate from WM_PAINT so the
+// same drawing code can be exercised by the temporary render test.
+static void RenderPanelToDC(HDC hdc, int cw, int ch) {
     HDC memDc = CreateCompatibleDC(hdc);
     HBITMAP memBmp = CreateCompatibleBitmap(hdc, cw, ch);
     HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
@@ -1122,7 +3475,9 @@ static void PaintWindow(HWND hwnd) {
         Font fBadge(&ff, S(10.5f), FontStyleBold, UnitPixel);
         Font fValue(&ff, S(11.5f), FontStyleBold, UnitPixel);
 
-        // ---------------- Header ----------------
+        const float winW = (float)CurrentLogicalW();
+
+        // ---------------- Adaptive Header ----------------
         DrawTextLeft(g, L"RTX HDR", fHeader, Color(255, 244, 247, 252), 22, 12, 108, 28);
 
         RectL badgeR = {112, 16, 66, 20};
@@ -1130,56 +3485,67 @@ static void PaintWindow(HWND hwnd) {
         StrokeRoundRect(g, badgeR.Scaled(), S(10.0f), Color(120, 118, 185, 0), S(1.0f));
         DrawTextCenter(g, L"TrueHDR", fBadge, Color(255, 158, 226, 44), badgeR);
 
-        RectL statusR = {346, 14, 114, 24};
+        RectL statusR = {winW - 134.0f, 14, 114, 24};
         FillRoundRect(g, statusR.Scaled(), S(12.0f),
                       g_installOk ? Color(34, 64, 200, 110) : Color(40, 235, 160, 40));
         StrokeRoundRect(g, statusR.Scaled(), S(12.0f),
                         g_installOk ? Color(100, 64, 200, 110) : Color(120, 235, 160, 40), S(1.0f));
         SolidBrush dotBr(g_installOk ? Color(255, 76, 217, 120) : Color(255, 245, 178, 52));
-        g.FillEllipse(&dotBr, S(358), S(22.5f), S(7), S(7));
+        g.FillEllipse(&dotBr, S(statusR.x + 12.0f), S(22.5f), S(7), S(7));
         DrawTextLeft(g, g_installOk ? L"组件运行正常" : L"缺少代理组件", fSub,
                      g_installOk ? Color(255, 162, 236, 188) : Color(255, 250, 206, 120),
-                     370, 14, 86, 24);
+                     statusR.x + 24.0f, 14, 86, 24);
 
-        wchar_t hwSub[128];
-        swprintf_s(hwSub, L"SDR 白点 %.0f nits  ·  显示器峰值 %.0f nits", g_sdrWhite, g_maxLum);
-        DrawTextLeft(g, hwSub, fSub, Color(255, 134, 146, 168), 22, 44, 438, 20);
-
-        // ---------------- Segmented Tab Bar ----------------
-        FillRoundRect(g, g_L.tabBar.Scaled(), S(9.0f), Color(255, 24, 28, 38));
-        StrokeRoundRect(g, g_L.tabBar.Scaled(), S(9.0f), Color(255, 42, 48, 64), S(1.0f));
-
-        // Tab 0
-        if (g_activeTab == 0) {
-            FillRoundRect(g, g_L.tabHdr.Scaled(), S(7.0f), Color(255, 42, 49, 66));
-            StrokeRoundRect(g, g_L.tabHdr.Scaled(), S(7.0f), Color(255, 62, 72, 96), S(1.0f));
-            DrawTextCenter(g, L"HDR 基础", fLabelBold, Color(255, 244, 247, 252), g_L.tabHdr);
+        wchar_t hwSub[160];
+        if (g_activeTab == 2 && !g_wpTitle.empty()) {
+            swprintf_s(hwSub, L"SDR 白点 %.0f nits  ·  峰值 %.0f nits  ·  当前壁纸：%s", g_sdrWhite, g_maxLum, g_wpTitle.c_str());
         } else {
-            if (g_hover == CTL_TAB_HDR) FillRoundRect(g, g_L.tabHdr.Scaled(), S(7.0f), Color(255, 32, 37, 50));
-            DrawTextCenter(g, L"HDR 基础", fLabel, Color(255, 152, 164, 186), g_L.tabHdr);
+            swprintf_s(hwSub, L"SDR 白点 %.0f nits  ·  显示器峰值 %.0f nits", g_sdrWhite, g_maxLum);
         }
+        DrawTextLeft(g, hwSub, fSub, Color(255, 134, 146, 168), 22, 44, winW - 44.0f, 20, true);
 
-        // Tab 1
-        if (g_activeTab == 1) {
-            FillRoundRect(g, g_L.tabPost.Scaled(), S(7.0f), Color(255, 42, 49, 66));
-            StrokeRoundRect(g, g_L.tabPost.Scaled(), S(7.0f), Color(255, 62, 72, 96), S(1.0f));
-            DrawTextCenter(g, L"画面后处理", fLabelBold, Color(255, 244, 247, 252), g_L.tabPost);
-        } else {
-            if (g_hover == CTL_TAB_POST) FillRoundRect(g, g_L.tabPost.Scaled(), S(7.0f), Color(255, 32, 37, 50));
-            DrawTextCenter(g, L"画面后处理", fLabel, Color(255, 152, 164, 186), g_L.tabPost);
-        }
-        if (g_cfg.postEnabled) {
+        // ---------------- Adaptive Segmented Tab Bar ----------------
+        RectL tBar = DynTabBarRect();
+        FillRoundRect(g, tBar.Scaled(), S(9.0f), Color(255, 24, 28, 38));
+        StrokeRoundRect(g, tBar.Scaled(), S(9.0f), Color(255, 42, 48, 64), S(1.0f));
+
+        {
+            const wchar_t* tabNames[3] = { L"HDR 基础", L"画面后处理", L"区域 HDR" };
+            const ControlId tabIds[3] = { CTL_TAB_HDR, CTL_TAB_POST, CTL_TAB_REGION };
+            for (int i = 0; i < 3; i++) {
+                RectL tr = DynTabItemRect(i);
+                if (g_activeTab == i) {
+                    FillRoundRect(g, tr.Scaled(), S(7.0f), Color(255, 42, 49, 66));
+                    StrokeRoundRect(g, tr.Scaled(), S(7.0f), Color(255, 62, 72, 96), S(1.0f));
+                    DrawTextCenter(g, tabNames[i], fLabelBold, Color(255, 244, 247, 252), tr);
+                } else {
+                    if (g_hover == tabIds[i]) FillRoundRect(g, tr.Scaled(), S(7.0f), Color(255, 32, 37, 50));
+                    DrawTextCenter(g, tabNames[i], fLabel, Color(255, 152, 164, 186), tr);
+                }
+            }
             SolidBrush actDot(Color(255, 134, 212, 24));
-            g.FillEllipse(&actDot, S(391), S(86.0f), S(6.5f), S(6.5f));
+            if (g_cfg.postEnabled) {
+                RectL tr1 = DynTabItemRect(1);
+                g.FillEllipse(&actDot, S(tr1.x + tr1.w - 16.0f), S(86.0f), S(6.0f), S(6.0f));
+            }
+            if (g_cfg.regionEnabled) {
+                RectL tr2 = DynTabItemRect(2);
+                g.FillEllipse(&actDot, S(tr2.x + tr2.w - 16.0f), S(86.0f), S(6.0f), S(6.0f));
+            }
         }
 
         auto drawCard = [&](const RectL& r, const std::wstring& title) {
             FillRoundRect(g, r.Scaled(), S(12.0f), Color(255, 27, 31, 42));
             StrokeRoundRect(g, r.Scaled(), S(12.0f), Color(255, 42, 48, 64), S(1.0f));
-            DrawTextLeft(g, title, fSection, Color(255, 232, 238, 248), r.x + 16, r.y + 12, 220, 22);
+            if (!title.empty()) {
+                DrawTextLeft(g, title, fSection, Color(255, 232, 238, 248), r.x + 16, r.y + 12, 220, 22);
+            }
         };
 
         wchar_t valBuf[64];
+
+        // Tab 0 / Tab 1 keep their original 480-wide coordinates, shifted +10 so the 500-wide window is centered.
+        if (g_activeTab != 2) g.TranslateTransform(S(kTabShift), 0.0f);
 
         if (g_activeTab == 0) {
             // ---------------- TAB 0: HDR 基础 ----------------
@@ -1285,7 +3651,7 @@ static void PaintWindow(HWND hwnd) {
                        fSub, false, g_hover == CTL_BTN_SAVE_PROFILE, g_wpId.empty());
             DrawButton(g, g_L.btnClearProf, L"恢复全局默认",
                        fSub, false, g_hover == CTL_BTN_CLEAR_PROFILE, !g_wpHasProfile);
-        } else {
+        } else if (g_activeTab == 1) {
             // ---------------- TAB 1: 画面后处理 ----------------
             drawCard(g_L.cardPostMaster, L"后处理管线");
             DrawButton(g, g_L.btnResetPost, L"重置默认", fSub, false, g_hover == CTL_BTN_RESET_POST);
@@ -1356,21 +3722,353 @@ static void PaintWindow(HWND hwnd) {
                        g_hover == CTL_SLIDER_LUT_STR, g_drag == CTL_SLIDER_LUT_STR);
         }
 
-        // ---------------- Footer ----------------
-        DrawButton(g, g_L.btnRepair, L"修复安装", fLabel, false, g_hover == CTL_BTN_REPAIR);
+        g.ResetTransform();
 
-        if (!g_toastText.empty() && GetTickCount() < g_toastExpire) {
-            DrawTextLeft(g, g_toastText, fSub, Color(255, 158, 226, 56), 116, 664, 166, 22, true);
+        if (g_activeTab == 2) {
+            EnsureRegions();
+            EnsureBrushLoaded();
+            const int rn = RegionCount();
+            const HdrRegion& ar = g_cfg.regions[g_activeRegion];
+            wchar_t buf[160];
+
+            // ===== Left Row 1: Direct Tool Bar (no hidden sub-tabs!) =====
+            drawCard(g_R.cardTools, L"");
+            {
+                const wchar_t* toolNames[8] = {
+                    L"选择", L"矩形", L"椭圆", L"渐变", L"多边形", L"点亮笔", L"排除笔", L"橡皮"
+                };
+                for (int i = 0; i < 8; i++) {
+                    RectL tr = g_R.ToolBtn(i);
+                    bool sel = (g_regionTool == i);
+                    bool hov = (g_hover == (ControlId)(CTL_TOOL_0 + i));
+                    if (sel) {
+                        Color accent = (i == TOOL_BRUSH_SDR) ? Color(255, 245, 158, 11)
+                                     : (i == TOOL_BRUSH_ERASE) ? Color(255, 212, 220, 236)
+                                     : Color(255, 118, 185, 0);
+                        FillRoundRect(g, tr.Scaled(), S(7.0f), accent);
+                        DrawTextCenter(g, toolNames[i], fValue, Color(255, 14, 18, 10), tr);
+                    } else {
+                        FillRoundRect(g, tr.Scaled(), S(7.0f), hov ? Color(255, 44, 52, 70) : Color(255, 32, 37, 50));
+                        StrokeRoundRect(g, tr.Scaled(), S(7.0f), Color(255, 50, 58, 78), S(1.0f));
+                        Color tc = (i == TOOL_BRUSH_HDR) ? Color(255, 158, 226, 60)
+                                 : (i == TOOL_BRUSH_SDR) ? Color(255, 248, 186, 78)
+                                 : Color(255, 212, 220, 236);
+                        DrawTextCenter(g, toolNames[i], fSub, tc, tr);
+                    }
+                }
+            }
+
+            // ===== Left Row 2: Giant 16:9 Live Wallpaper Canvas + Quick Actions =====
+            drawCard(g_R.cardCanvas, L"");
+            DrawRegionCanvas(g);
+            DrawButton(g, g_R.btnScreenDraw, IsBrushTool() ? L"全屏直接涂抹" : L"全屏对着桌面画",
+                       fSub, true, g_hover == CTL_BTN_SCREEN_DRAW);
+            DrawButton(g, g_R.btnGrabDesktop, L"抓取桌面底图", fSub, false, g_hover == CTL_BTN_GRAB_DESKTOP);
+            DrawToggleChip(g, g_R.chipShowBg, L"显示底图", fSub, g_showCanvasBg, g_hover == CTL_CHIP_SHOW_BG);
+            DrawToggleChip(g, g_R.chipBorder, L"壁纸框线", fSub, g_cfg.regionShowBorder, g_hover == CTL_REG_BORDER);
+            DrawButton(g, g_R.btnResetRegion, L"重置全部", fSub, false, g_hover == CTL_BTN_RESET_REGION);
+
+            // ===== Left Row 3: Readable Layer List + Scene Templates =====
+            swprintf_s(buf, L"共存图层 (%d/%d)", rn, kMaxRegions);
+            drawCard(g_R.cardLayers, buf);
+            DrawButton(g, g_R.btnAddLayer, L"+ 添加区域", fSub, false, g_hover == CTL_BTN_ADD_LAYER, rn >= kMaxRegions);
+            DrawButton(g, g_R.btnDupLayer, L"复制", fSub, false, g_hover == CTL_BTN_DUP_LAYER, rn >= kMaxRegions);
+            // Delete active layer button (highlighted subtly red on hover)
+            {
+                bool delDis = (rn <= 1);
+                bool delHov = (!delDis && g_hover == CTL_BTN_DEL_LAYER);
+                RectF drf = g_R.btnDelLayer.Scaled();
+                if (delDis) {
+                    FillRoundRect(g, drf, S(7.5f), Color(255, 26, 30, 40));
+                    StrokeRoundRect(g, drf, S(7.5f), Color(255, 40, 46, 60), S(1.0f));
+                    DrawTextCenter(g, L"删除", fSub, Color(255, 96, 106, 126), g_R.btnDelLayer);
+                } else {
+                    FillRoundRect(g, drf, S(7.5f), delHov ? Color(210, 210, 62, 62) : Color(55, 220, 68, 68));
+                    StrokeRoundRect(g, drf, S(7.5f), delHov ? Color(255, 240, 96, 96) : Color(140, 220, 78, 78), S(1.0f));
+                    DrawTextCenter(g, L"删除", fSub, delHov ? Color(255, 255, 255, 255) : Color(255, 248, 168, 168), g_R.btnDelLayer);
+                }
+            }
+            DrawButton(g, g_R.btnLayerUp, L"上移 ↑", fSub, false, g_hover == CTL_BTN_LAYER_UP, g_activeRegion >= rn - 1);
+            DrawButton(g, g_R.btnLayerDown, L"下移 ↓", fSub, false, g_hover == CTL_BTN_LAYER_DOWN, g_activeRegion <= 0);
+
+            for (int i = 0; i < rn; i++) {
+                RectL lr = g_R.LayerRow(i);
+                const HdrRegion& r = g_cfg.regions[i];
+                bool sel = (!IsBrushTool() && i == g_activeRegion);
+                bool hov = (g_hover == (ControlId)(CTL_LAYER_0 + i));
+                Color mc = ModeColor(r.mode);
+                if (sel) {
+                    FillRoundRect(g, lr.Scaled(), S(6.5f), Color(255, 34, 44, 56));
+                    StrokeRoundRect(g, lr.Scaled(), S(6.5f), Color(235, mc.GetR(), mc.GetG(), mc.GetB()), S(1.4f));
+                } else {
+                    FillRoundRect(g, lr.Scaled(), S(6.5f), hov ? Color(255, 40, 48, 66) : Color(255, 22, 26, 36));
+                    StrokeRoundRect(g, lr.Scaled(), S(6.5f), Color(255, 44, 52, 70), S(1.0f));
+                }
+                SolidBrush ldot(mc);
+                g.FillEllipse(&ldot, S(lr.x + 8.0f), S(lr.y + lr.h * 0.5f - 3.5f), S(7.0f), S(7.0f));
+
+                std::wstring gateTag;
+                if (r.lumaMin > 0.5 && r.hueEnabled) gateTag = L" · 高光+色相";
+                else if (r.lumaMin > 0.5) gateTag = L" · 高光";
+                else if (r.hueEnabled) gateTag = L" · 色相";
+
+                if (r.mode == 0) {
+                    swprintf_s(buf, L"%d. %s · HDR %d%%%s", i + 1, ShapeName(r.shape), (int)std::lround(r.strength), gateTag.c_str());
+                } else if (r.mode == 1) {
+                    swprintf_s(buf, L"%d. %s · 排除 SDR%s", i + 1, ShapeName(r.shape), gateTag.c_str());
+                } else {
+                    swprintf_s(buf, L"%d. %s · 压暗 %d%%%s", i + 1, ShapeName(r.shape), (int)std::lround(r.strength), gateTag.c_str());
+                }
+                DrawTextLeft(g, buf, sel ? fValue : fSub,
+                             sel ? Color(255, 244, 247, 252) : Color(255, 192, 202, 222),
+                             lr.x + 20.0f, lr.y, lr.w - (rn > 1 ? 44.0f : 26.0f), lr.h, true);
+
+                if (rn > 1) {
+                    RectL dr = g_R.LayerDelBtn(i);
+                    bool dhov = (g_hover == (ControlId)(CTL_LAYER_DEL_0 + i));
+                    FillRoundRect(g, dr.Scaled(), S(4.5f), dhov ? Color(215, 220, 68, 68) : Color(255, 38, 44, 58));
+                    DrawTextCenter(g, L"×", fValue, dhov ? Color(255, 255, 255, 255) : Color(255, 198, 208, 224), dr);
+                }
+            }
+
+            DrawTextLeft(g, L"场景模板", fSub, Color(255, 138, 150, 172), 32, 652, 60, 24);
+            {
+                const wchar_t* tplNames[4] = { L"左右对比", L"仅亮部发光", L"顶部天空渐变", L"护眼避让图标" };
+                const ControlId tplIds[4] = { CTL_TPL_SPLIT, CTL_TPL_GLOW, CTL_TPL_SKY, CTL_TPL_EYE };
+                for (int i = 0; i < 4; i++) DrawButton(g, g_R.tpl[i], tplNames[i], fSub, false, g_hover == tplIds[i]);
+            }
+
+            // ===== Right Card 1: Master Switch & Plain-Language Background Mode =====
+            drawCard(g_R.cardMaster, L"");
+            DrawTextLeft(g, L"启用自定义区域 HDR", fLabelBold, Color(255, 242, 246, 252), 560, 127, 208, 24);
+            DrawToggleSwitch(g, g_R.toggleRegion, g_cfg.regionEnabled, g_hover == CTL_TOGGLE_REGION);
+
+            Pen rDiv(Color(255, 39, 45, 60), S(1.0f));
+            g.DrawLine(&rDiv, S(560), S(160), S(824), S(160));
+
+            DrawTextLeft(g, L"未选中区域的默认画面", fSub, Color(255, 148, 160, 182), 560, 166, 260, 18);
+            FillRoundRect(g, g_R.baseSeg.Scaled(), S(8.0f), Color(255, 19, 22, 30));
+            StrokeRoundRect(g, g_R.baseSeg.Scaled(), S(8.0f), Color(255, 42, 49, 66), S(1.0f));
+            {
+                bool sdrSel = !g_cfg.regionBaseHdr;
+                if (sdrSel) {
+                    FillRoundRect(g, g_R.baseSdr.Scaled(), S(6.5f), Color(255, 48, 58, 78));
+                    StrokeRoundRect(g, g_R.baseSdr.Scaled(), S(6.5f), Color(255, 80, 96, 126), S(1.0f));
+                    DrawTextCenter(g, L"保持原生 SDR", fValue, Color(255, 244, 247, 252), g_R.baseSdr);
+                } else {
+                    if (g_hover == CTL_REG_BASE_SDR) FillRoundRect(g, g_R.baseSdr.Scaled(), S(6.5f), Color(255, 32, 38, 52));
+                    DrawTextCenter(g, L"保持原生 SDR", fSub, Color(255, 152, 164, 186), g_R.baseSdr);
+                }
+                if (!sdrSel) {
+                    FillRoundRect(g, g_R.baseHdr.Scaled(), S(6.5f), Color(255, 118, 185, 0));
+                    DrawTextCenter(g, L"全屏开启 HDR", fValue, Color(255, 14, 18, 10), g_R.baseHdr);
+                } else {
+                    if (g_hover == CTL_REG_BASE_HDR) FillRoundRect(g, g_R.baseHdr.Scaled(), S(6.5f), Color(255, 32, 38, 52));
+                    DrawTextCenter(g, L"全屏开启 HDR", fSub, Color(255, 152, 164, 186), g_R.baseHdr);
+                }
+            }
+
+            // ===== Right Card 2: Context Inspector (Brush OR Layer — All Controls Direct!) =====
+            if (IsBrushTool()) {
+                drawCard(g_R.cardInspector, L"画笔蒙版设置");
+                DrawButton(g, g_R.btnClearBrush, L"清空笔迹", fSub, false, g_hover == CTL_BTN_CLEAR_BRUSH);
+
+                DrawTextLeft(g, L"启用画笔蒙版图层", fLabelBold, Color(255, 232, 238, 248), 560, 284, 200, 24);
+                DrawToggleSwitch(g, g_R.brushSwitch, g_cfg.regionBrushEnabled, g_hover == CTL_TOGGLE_BRUSH_ENABLED);
+
+                FillRoundRect(g, g_R.brushModeSeg.Scaled(), S(8.0f), Color(255, 19, 22, 30));
+                StrokeRoundRect(g, g_R.brushModeSeg.Scaled(), S(8.0f), Color(255, 42, 49, 66), S(1.0f));
+                const wchar_t* bmNames[3] = { L"点亮 HDR", L"排除 SDR", L"橡皮擦" };
+                for (int i = 0; i < 3; i++) {
+                    bool sel = (g_brushMode == i);
+                    bool hov = (g_hover == (ControlId)(CTL_BRUSH_MODE_0 + i));
+                    if (sel) {
+                        Color bc = (i == 1) ? Color(255, 245, 158, 11)
+                                 : (i == 2) ? Color(255, 214, 222, 238)
+                                 : Color(255, 118, 185, 0);
+                        FillRoundRect(g, g_R.brushModeOpt[i].Scaled(), S(6.0f), bc);
+                        DrawTextCenter(g, bmNames[i], fValue, Color(255, 14, 18, 10), g_R.brushModeOpt[i]);
+                    } else {
+                        if (hov) FillRoundRect(g, g_R.brushModeOpt[i].Scaled(), S(6.0f), Color(255, 36, 42, 58));
+                        DrawTextCenter(g, bmNames[i], fSub, Color(255, 178, 188, 208), g_R.brushModeOpt[i]);
+                    }
+                }
+
+                DrawTextLeft(g, L"笔刷大小", fLabel, Color(255, 204, 214, 230), g_R.brushSizeLabel.x, g_R.brushSizeLabel.y, g_R.brushSizeLabel.w, g_R.brushSizeLabel.h);
+                swprintf_s(buf, L"%d px", g_brushRadius);
+                FillRoundRect(g, g_R.brushSizePill.Scaled(), S(6.0f), Color(255, 20, 24, 34));
+                DrawTextCenter(g, buf, fValue, Color(255, 228, 236, 248), g_R.brushSizePill);
+                DrawSlider(g, g_R.sliderBrushSize, (g_brushRadius - 4) / 116.0f, false,
+                           g_hover == CTL_SLIDER_BRUSH_SIZE, g_drag == CTL_SLIDER_BRUSH_SIZE);
+
+                DrawTextLeft(g, L"笔刷柔和度", fLabel, Color(255, 204, 214, 230), g_R.brushFeatherLabel.x, g_R.brushFeatherLabel.y, g_R.brushFeatherLabel.w, g_R.brushFeatherLabel.h);
+                swprintf_s(buf, L"%d%%", g_brushFeather);
+                FillRoundRect(g, g_R.brushFeatherPill.Scaled(), S(6.0f), Color(255, 20, 24, 34));
+                DrawTextCenter(g, buf, fValue, Color(255, 228, 236, 248), g_R.brushFeatherPill);
+                DrawSlider(g, g_R.sliderBrushFeather, g_brushFeather / 100.0f, false,
+                           g_hover == CTL_SLIDER_BRUSH_FEATHER, g_drag == CTL_SLIDER_BRUSH_FEATHER);
+
+                DrawTextLeft(g, L"画笔 HDR 强度", fLabel, Color(255, 204, 214, 230), g_R.brushStrengthLabel.x, g_R.brushStrengthLabel.y, g_R.brushStrengthLabel.w, g_R.brushStrengthLabel.h);
+                swprintf_s(buf, L"%d%%", g_cfg.regionBrushStrength);
+                FillRoundRect(g, g_R.brushStrengthPill.Scaled(), S(6.0f), Color(255, 20, 24, 34));
+                DrawTextCenter(g, buf, fValue, Color(255, 228, 236, 248), g_R.brushStrengthPill);
+                DrawSlider(g, g_R.sliderBrushStrength, g_cfg.regionBrushStrength / 150.0f, false,
+                           g_hover == CTL_SLIDER_BRUSH_STRENGTH, g_drag == CTL_SLIDER_BRUSH_STRENGTH);
+
+                DrawTextLeft(g, L"仅亮部生效 (高光门槛)", fLabel, Color(255, 204, 214, 230), g_R.brushLumaLabel.x, g_R.brushLumaLabel.y, g_R.brushLumaLabel.w, g_R.brushLumaLabel.h);
+                if (g_cfg.regionBrushLumaMin <= 0) swprintf_s(buf, L"关闭");
+                else swprintf_s(buf, L"%d%%", g_cfg.regionBrushLumaMin);
+                FillRoundRect(g, g_R.brushLumaPill.Scaled(), S(6.0f), Color(255, 20, 24, 34));
+                DrawTextCenter(g, buf, fValue, Color(255, 228, 236, 248), g_R.brushLumaPill);
+                DrawSlider(g, g_R.sliderBrushLuma, g_cfg.regionBrushLumaMin / 95.0f, false,
+                           g_hover == CTL_SLIDER_BRUSH_LUMA, g_drag == CTL_SLIDER_BRUSH_LUMA);
+
+                DrawButton(g, g_R.btnBrushFullscreen, L"进入全屏直接对着壁纸涂抹", fLabelBold, true, g_hover == CTL_BTN_FULLSCREEN_BRUSH);
+
+                RectL tipBox = {560, 606, 264, 66};
+                FillRoundRect(g, tipBox.Scaled(), S(8.0f), Color(255, 20, 24, 34));
+                DrawTextLeft(g, L"· 左侧画布左键涂抹，右键快速擦除", fSub, Color(255, 146, 158, 180), 570, 612, 244, 18);
+                DrawTextLeft(g, L"· 鼠标滚轮可随时调整笔刷大小", fSub, Color(255, 146, 158, 180), 570, 631, 244, 18);
+                DrawTextLeft(g, L"· 涂抹后会自动启用并实时生效", fSub, Color(255, 146, 158, 180), 570, 650, 244, 18);
+            } else {
+                swprintf_s(buf, L"第 %d 层设置", g_activeRegion + 1);
+                drawCard(g_R.cardInspector, buf);
+                {
+                    Color mc = ModeColor(ar.mode);
+                    RectL shBadge = {750, 249, 74, 20};
+                    FillRoundRect(g, shBadge.Scaled(), S(10.0f), Color(42, mc.GetR(), mc.GetG(), mc.GetB()));
+                    StrokeRoundRect(g, shBadge.Scaled(), S(10.0f), Color(130, mc.GetR(), mc.GetG(), mc.GetB()), S(1.0f));
+                    DrawTextCenter(g, ShapeName(ar.shape), fBadge, mc, shBadge);
+                }
+
+                // Section 1: Effect Mode + Strength + Feather
+                FillRoundRect(g, g_R.modeSeg.Scaled(), S(8.0f), Color(255, 19, 22, 30));
+                StrokeRoundRect(g, g_R.modeSeg.Scaled(), S(8.0f), Color(255, 42, 49, 66), S(1.0f));
+                const wchar_t* modeNames[3] = { L"HDR 增强", L"SDR 排除", L"护眼压暗" };
+                for (int i = 0; i < 3; i++) {
+                    bool sel = (ar.mode == i);
+                    bool hov = (g_hover == (ControlId)(CTL_MODE_0 + i));
+                    if (sel) {
+                        FillRoundRect(g, g_R.modeOpt[i].Scaled(), S(6.5f), ModeColor(i));
+                        DrawTextCenter(g, modeNames[i], fValue, Color(255, 14, 18, 10), g_R.modeOpt[i]);
+                    } else {
+                        if (hov) FillRoundRect(g, g_R.modeOpt[i].Scaled(), S(6.5f), Color(255, 36, 42, 58));
+                        DrawTextCenter(g, modeNames[i], fSub, Color(255, 178, 188, 208), g_R.modeOpt[i]);
+                    }
+                }
+                const wchar_t* sLabel = ar.mode == 0 ? L"HDR 强度" : (ar.mode == 1 ? L"排除强度" : L"压暗幅度");
+                DrawTextLeft(g, sLabel, fLabel, Color(255, 206, 215, 232), g_R.strengthLabel.x, g_R.strengthLabel.y, g_R.strengthLabel.w, g_R.strengthLabel.h);
+                swprintf_s(buf, L"%d%%", (int)std::lround(ar.strength));
+                FillRoundRect(g, g_R.strengthPill.Scaled(), S(6.0f), Color(255, 20, 24, 34));
+                DrawTextCenter(g, buf, fValue, Color(255, 228, 236, 248), g_R.strengthPill);
+                DrawSlider(g, g_R.sliderStrength, (float)(ar.strength / MaxRegionStrength(ar.mode)), false,
+                           g_hover == CTL_SLIDER_STRENGTH, g_drag == CTL_SLIDER_STRENGTH);
+
+                DrawTextLeft(g, L"边缘柔和羽化", fLabel, Color(255, 206, 215, 232), g_R.featherLabel.x, g_R.featherLabel.y, g_R.featherLabel.w, g_R.featherLabel.h);
+                swprintf_s(buf, L"%d%%", (int)std::lround(ar.feather));
+                FillRoundRect(g, g_R.featherPill.Scaled(), S(6.0f), Color(255, 20, 24, 34));
+                DrawTextCenter(g, buf, fValue, Color(255, 228, 236, 248), g_R.featherPill);
+                DrawSlider(g, g_R.sliderFeather, (float)(ar.feather / 20.0), false,
+                           g_hover == CTL_SLIDER_FEATHER, g_drag == CTL_SLIDER_FEATHER);
+
+                // Section 2: Shape Fine-Tuning (only relevant controls for current shape!)
+                g.DrawLine(&rDiv, S(560), S(402), S(824), S(402));
+                DrawTextLeft(g, L"形状微调", fBadge, Color(255, 134, 146, 168), 560, 405, 120, 16);
+
+                if (ar.shape == 0) {
+                    DrawTextLeft(g, L"圆角", fSub, Color(255, 206, 215, 232), g_R.radiusLabel.x, g_R.radiusLabel.y, g_R.radiusLabel.w, g_R.radiusLabel.h);
+                    swprintf_s(buf, L"%d%%", (int)std::lround(ar.radius));
+                    FillRoundRect(g, g_R.radiusPill.Scaled(), S(5.5f), Color(255, 20, 24, 34));
+                    DrawTextCenter(g, buf, fValue, Color(255, 228, 236, 248), g_R.radiusPill);
+                    DrawSlider(g, g_R.sliderRadius, (float)(ar.radius / 100.0), false,
+                               g_hover == CTL_SLIDER_RADIUS, g_drag == CTL_SLIDER_RADIUS);
+
+                    DrawTextLeft(g, L"旋转角度", fSub, Color(255, 206, 215, 232), g_R.rotateLabel.x, g_R.rotateLabel.y, g_R.rotateLabel.w, g_R.rotateLabel.h);
+                    swprintf_s(buf, L"%d°", (int)std::lround(ar.angle));
+                    FillRoundRect(g, g_R.rotatePill.Scaled(), S(5.5f), Color(255, 20, 24, 34));
+                    DrawTextCenter(g, buf, fValue, Color(255, 228, 236, 248), g_R.rotatePill);
+                    DrawSlider(g, g_R.sliderAngle, (float)((ar.angle + 180.0) / 360.0), false,
+                               g_hover == CTL_SLIDER_ANGLE, g_drag == CTL_SLIDER_ANGLE, true);
+                } else if (ar.shape == 1) {
+                    DrawTextLeft(g, L"旋转角度", fSub, Color(255, 206, 215, 232), g_R.ellipseRotateLabel.x, g_R.ellipseRotateLabel.y, g_R.ellipseRotateLabel.w, g_R.ellipseRotateLabel.h);
+                    swprintf_s(buf, L"%d°", (int)std::lround(ar.angle));
+                    FillRoundRect(g, g_R.ellipseRotatePill.Scaled(), S(5.5f), Color(255, 20, 24, 34));
+                    DrawTextCenter(g, buf, fValue, Color(255, 228, 236, 248), g_R.ellipseRotatePill);
+                    DrawSlider(g, g_R.sliderEllipseAngle, (float)((ar.angle + 180.0) / 360.0), false,
+                               g_hover == CTL_SLIDER_ANGLE, g_drag == CTL_SLIDER_ANGLE, true);
+                    DrawTextLeft(g, L"也可直接拖动画布顶部圆点自由旋转", fSub, Color(255, 126, 138, 160), 560, 476, 264, 18, true);
+                } else if (ar.shape == 2) {
+                    const wchar_t* dirNames[4] = { L"上→下", L"下→上", L"左→右", L"斜45°" };
+                    for (int i = 0; i < 4; i++) DrawButton(g, g_R.gradDir[i], dirNames[i], fSub, false, g_hover == (ControlId)(CTL_GRAD_UP + i));
+                    DrawButton(g, g_R.gradInvert, L"反转渐变方向（起点 ↔ 终点）", fSub, false, g_hover == CTL_GRAD_INVERT);
+                } else {
+                    const wchar_t* polyNames[3] = { L"三角形", L"菱形", L"六边形" };
+                    for (int i = 0; i < 3; i++) DrawButton(g, g_R.polyQuick[i], polyNames[i], fSub, false, g_hover == (ControlId)(CTL_POLY_TRI + i));
+                    DrawButton(g, g_R.btnPolyPick, L"全屏打点绘制多边形", fSub, false, g_hover == CTL_BTN_POLY_PICK);
+                    swprintf_s(buf, L"当前 %d/12 顶点", (int)ar.pts.size());
+                    DrawTextRight(g, buf, fSub, Color(255, 176, 188, 210), g_R.polyInfo.x, g_R.polyInfo.y, g_R.polyInfo.w, g_R.polyInfo.h);
+                }
+
+                // Section 3: Smart Content-Aware Gating (Luma + Hue)
+                g.DrawLine(&rDiv, S(560), S(510), S(824), S(510));
+                DrawTextLeft(g, L"智能限定（仅亮部 / 指定颜色）", fBadge, Color(255, 134, 146, 168), 560, 514, 260, 16);
+
+                DrawTextLeft(g, L"仅亮部生效 (高光门槛)", fSub, Color(255, 206, 215, 232), g_R.lumaLabel.x, g_R.lumaLabel.y, g_R.lumaLabel.w, g_R.lumaLabel.h);
+                if (ar.lumaMin <= 0.005) swprintf_s(buf, L"关闭");
+                else swprintf_s(buf, L"%d%%", (int)std::lround(ar.lumaMin));
+                FillRoundRect(g, g_R.lumaPill.Scaled(), S(5.5f), Color(255, 20, 24, 34));
+                DrawTextCenter(g, buf, fValue, Color(255, 228, 236, 248), g_R.lumaPill);
+                DrawSlider(g, g_R.sliderLuma, (float)(ar.lumaMin / 95.0), false,
+                           g_hover == CTL_SLIDER_LUMA, g_drag == CTL_SLIDER_LUMA);
+
+                DrawToggleSwitch(g, g_R.hueSwitch, ar.hueEnabled, g_hover == CTL_TOGGLE_HUE);
+                DrawTextLeft(g, L"仅锁定指定色相", fSub, Color(255, 206, 215, 232), g_R.hueLabel.x, g_R.hueLabel.y, g_R.hueLabel.w, g_R.hueLabel.h);
+                swprintf_s(buf, L"%d°", (int)std::lround(ar.hueCenter));
+                FillRoundRect(g, g_R.huePill.Scaled(), S(5.5f), Color(255, 20, 24, 34));
+                DrawTextCenter(g, buf, fValue, Color(255, 228, 236, 248), g_R.huePill);
+                DrawHueBar(g, g_R.rainbowBar, (float)(ar.hueCenter / 360.0), ar.hueEnabled,
+                           g_hover == CTL_SLIDER_HUE_CENTER || g_drag == CTL_SLIDER_HUE_CENTER);
+
+                DrawTextLeft(g, L"颜色容差范围", fSub, ar.hueEnabled ? Color(255, 206, 215, 232) : Color(255, 110, 120, 140),
+                             g_R.hueRangeLabel.x, g_R.hueRangeLabel.y, g_R.hueRangeLabel.w, g_R.hueRangeLabel.h);
+                swprintf_s(buf, L"±%d°", (int)std::lround(ar.hueRange));
+                FillRoundRect(g, g_R.hueRangePill.Scaled(), S(5.5f), Color(255, 20, 24, 34));
+                DrawTextCenter(g, buf, fValue, ar.hueEnabled ? Color(255, 228, 236, 248) : Color(255, 110, 120, 140), g_R.hueRangePill);
+                DrawSlider(g, g_R.sliderHueRange, (float)((ar.hueRange - 5.0) / 85.0), !ar.hueEnabled,
+                           g_hover == CTL_SLIDER_HUE_RANGE, g_drag == CTL_SLIDER_HUE_RANGE);
+            }
         }
 
-        DrawButton(g, g_L.btnSave, L"保存并应用", fLabelBold, true, g_hover == CTL_BTN_SAVE);
-        DrawButton(g, g_L.btnClose, L"关闭", fLabel, false, g_hover == CTL_BTN_CLOSE);
+        // ---------------- Adaptive Shared Footer ----------------
+        RectL fRep = DynFooterRepairRect();
+        RectL fSav = DynFooterSaveRect();
+        RectL fCls = DynFooterCloseRect();
+        DrawButton(g, fRep, L"修复安装", fLabel, false, g_hover == CTL_BTN_REPAIR);
+
+        if (!g_toastText.empty() && GetTickCount() < g_toastExpire) {
+            float tx = fRep.x + fRep.w + 14.0f;
+            float tw = (std::max)(80.0f, fSav.x - tx - 14.0f);
+            DrawTextLeft(g, g_toastText, fSub, Color(255, 158, 226, 56), tx, 704, tw, 22, true);
+        }
+
+        DrawButton(g, fSav, L"保存并应用", fLabelBold, true, g_hover == CTL_BTN_SAVE);
+        DrawButton(g, fCls, L"关闭", fLabel, false, g_hover == CTL_BTN_CLOSE);
     }
 
     BitBlt(hdc, 0, 0, cw, ch, memDc, 0, 0, SRCCOPY);
     SelectObject(memDc, oldBmp);
     DeleteObject(memBmp);
     DeleteDC(memDc);
+}
+
+static void PaintWindow(HWND hwnd) {
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(hwnd, &ps);
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    int cw = rc.right - rc.left;
+    int ch = rc.bottom - rc.top;
+    if (cw > 0 && ch > 0) RenderPanelToDC(hdc, cw, ch);
     EndPaint(hwnd, &ps);
 }
 
@@ -1392,6 +4090,1025 @@ static HICON CreateAppIcon() {
     HICON hIcon = nullptr;
     bmp.GetHICON(&hIcon);
     return hIcon;
+}
+
+// ---------------- Fullscreen interactive screen draw / brush overlay (UpdateLayeredWindow) ----------------
+// A per-pixel-alpha layered popup covering the primary monitor's physical rcMonitor rect.
+// Tool adapts to the active layer: rectangle / ellipse marquee, gradient drag, polygon points, or soft brush.
+enum OverlayTool { OT_RECT = 0, OT_ELLIPSE = 1, OT_GRADIENT = 2, OT_POLYGON = 3, OT_BRUSH = 4 };
+
+static const wchar_t* kOverlayClass = L"RtxHdrRegionOverlay";
+static bool g_overlayClassRegistered = false;
+static HWND g_overlay = nullptr;
+static HWND g_overlayPanel = nullptr;
+static RECT g_overlayMon = {};
+static int g_overlayW = 0, g_overlayH = 0;
+static UINT g_overlayDpi = 96;
+static HDC g_overlayMemDc = nullptr;
+static HBITMAP g_overlayBmp = nullptr;
+static HGDIOBJ g_overlayOldBmp = nullptr;
+static void* g_overlayBits = nullptr;
+
+static int g_overlayTool = OT_RECT;
+static bool g_overlayDrag = false;       // rect / ellipse / gradient marquee
+static int g_overlayDragButton = 0;
+static bool g_overlayPainting = false;   // brush stroke in progress
+static int g_overlayPaintButton = 0;     // 1 = left paint, 2 = right temporary eraser
+static POINT g_overlayStart = {};
+static POINT g_overlayCur = {};
+static POINT g_overlayMouse = {};
+static bool g_overlayMouseValid = false;
+static std::vector<POINT> g_overlayPts;            // polygon points (client physical px)
+static std::vector<uint8_t> g_overlayBrush;        // overlay working copy of the RG8 mask
+static std::vector<std::vector<uint8_t>> g_overlayBrushUndo; // up to 16 stroke undo snapshots
+static int g_overlayBrushMode = 0;
+static float g_overlayBrushRadius = 24.0f;         // in mask pixels
+static float g_overlayBrushFeather = 0.55f;        // 0..1
+static float g_overlayBrushLastX = 0.0f, g_overlayBrushLastY = 0.0f; // mask coords
+static RECT g_overlayDoneRect = {};                // top-right brush "完成" button hit rect
+static RECT g_overlayBarBtns[7] = {};              // brush top bar: 0=HDR,1=SDR,2=Erase,3=Undo,4=Clear,5=Done,6=Cancel
+static RECT g_overlayPolyBtns[3] = {};             // poly top bar: 0=UndoPt,1=Close,2=Cancel
+static RECT g_overlayToolbarBox = {};              // bounding box of top bar (blocks accidental painting)
+static bool g_overlayPending = false;
+static DWORD g_overlayLastPaint = 0;
+static bool g_overlaySuppressCaptureChange = false;
+static std::wstring g_overlayError;
+static DWORD g_overlayErrorUntil = 0;
+
+static float OverlaySc() { return (float)g_overlayDpi / 96.0f; }
+
+static POINT OverlayPtFromLParam(LPARAM lp) {
+    int x = (short)LOWORD(lp);
+    int y = (short)HIWORD(lp);
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x > g_overlayW - 1) x = g_overlayW - 1;
+    if (y > g_overlayH - 1) y = g_overlayH - 1;
+    POINT p = { x, y };
+    return p;
+}
+
+static bool OverlayPtInRect(const RECT& r, POINT p) {
+    return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
+}
+
+static void ReleaseOverlaySurface() {
+    if (g_overlayMemDc && g_overlayOldBmp) SelectObject(g_overlayMemDc, g_overlayOldBmp);
+    g_overlayOldBmp = nullptr;
+    if (g_overlayBmp) { DeleteObject(g_overlayBmp); g_overlayBmp = nullptr; }
+    if (g_overlayMemDc) { DeleteDC(g_overlayMemDc); g_overlayMemDc = nullptr; }
+    g_overlayBits = nullptr;
+}
+
+static void UnregisterOverlayClass() {
+    if (g_overlayClassRegistered) {
+        UnregisterClassW(kOverlayClass, GetModuleHandleW(nullptr));
+        g_overlayClassRegistered = false;
+    }
+}
+
+static RECT OverlaySelRect() {
+    RECT r;
+    r.left = (std::min)(g_overlayStart.x, g_overlayCur.x);
+    r.top = (std::min)(g_overlayStart.y, g_overlayCur.y);
+    r.right = (std::max)(g_overlayStart.x, g_overlayCur.x);
+    r.bottom = (std::max)(g_overlayStart.y, g_overlayCur.y);
+    return r;
+}
+
+static void OverlayRequestPaint(bool force);
+static void PaintOverlayNow();
+
+static void OverlayReleaseCapture() {
+    g_overlaySuppressCaptureChange = true;
+    if (g_overlay && GetCapture() == g_overlay) ReleaseCapture();
+    g_overlaySuppressCaptureChange = false;
+}
+
+static void CloseOverlay(bool applied, const std::wstring& msg, bool restorePanel = true) {
+    HWND ov = g_overlay;
+    HWND panel = g_overlayPanel;
+    if (!ov && !g_overlayMemDc && !g_overlayBmp) {
+        g_overlay = nullptr;
+        g_overlayPanel = nullptr;
+        return;
+    }
+    g_overlay = nullptr;
+    g_overlayPanel = nullptr;
+    if (ov) {
+        g_overlaySuppressCaptureChange = true;
+        if (GetCapture() == ov) ReleaseCapture();
+        g_overlaySuppressCaptureChange = false;
+        KillTimer(ov, 2);
+        DestroyWindow(ov);
+    }
+    g_overlayPending = false;
+    g_overlayDrag = false;
+    g_overlayDragButton = 0;
+    g_overlayPainting = false;
+    g_overlayPaintButton = 0;
+    g_overlayPts.clear();
+    g_overlayBrush.clear();
+    g_overlayBrushUndo.clear();
+    g_overlayError.clear();
+    g_overlayErrorUntil = 0;
+    g_overlayDoneRect = RECT{ 0, 0, 0, 0 };
+    g_overlayToolbarBox = RECT{ 0, 0, 0, 0 };
+    memset(g_overlayBarBtns, 0, sizeof(g_overlayBarBtns));
+    memset(g_overlayPolyBtns, 0, sizeof(g_overlayPolyBtns));
+    g_overlayLastPaint = 0;
+    ReleaseOverlaySurface();
+    UnregisterOverlayClass();
+    if (restorePanel && panel && IsWindow(panel)) {
+        ShowWindow(panel, SW_SHOW);
+        SetForegroundWindow(panel);
+        EnsureBrushLoaded();
+        InvalidateRect(panel, nullptr, FALSE);
+        if (applied) ShowToast(panel, msg.empty() ? L"✓ 已应用屏幕绘制" : msg);
+    }
+}
+
+static bool ApplyOverlayRectEllipse() {
+    RECT sel = OverlaySelRect();
+    int sw = sel.right - sel.left;
+    int sh = sel.bottom - sel.top;
+    int minpx = (std::max)(6, (int)std::lround(6.0f * OverlaySc()));
+    if (sw < minpx || sh < minpx || g_overlayW <= 0 || g_overlayH <= 0) return false;
+    NormalizeRegions(g_cfg.regions);
+    ClampActiveRegion();
+    HdrRegion nr = g_cfg.regions[g_activeRegion];
+    nr.shape = (g_overlayTool == OT_ELLIPSE) ? 1 : 0;
+    nr.angle = 0.0; // the marquee preview is axis-aligned, so the applied layer matches it
+    nr.x = (double)sel.left / (double)g_overlayW;
+    nr.y = (double)sel.top / (double)g_overlayH;
+    nr.w = (double)sw / (double)g_overlayW;
+    nr.h = (double)sh / (double)g_overlayH;
+    g_cfg.regions[g_activeRegion] = SanitizeRegion(nr);
+    g_cfg.regionEnabled = true;
+    SaveCurrentSettings();
+    CloseOverlay(true, g_overlayTool == OT_ELLIPSE ? L"✓ 已应用屏幕椭圆选区" : L"✓ 已应用屏幕矩形选区");
+    return true;
+}
+
+static bool ApplyOverlayGradient() {
+    double dx = (double)g_overlayCur.x - (double)g_overlayStart.x;
+    double dy = (double)g_overlayCur.y - (double)g_overlayStart.y;
+    if (std::sqrt(dx * dx + dy * dy) < 6.0 * (double)OverlaySc()) return false;
+    if (g_overlayW <= 0 || g_overlayH <= 0) return false;
+    NormalizeRegions(g_cfg.regions);
+    ClampActiveRegion();
+    HdrRegion nr = g_cfg.regions[g_activeRegion];
+    nr.shape = 2; // p0 = drag start (100% effect), p1 = drag end (0% effect); reversed direction allowed
+    nr.x = ClampD((double)g_overlayStart.x / (double)g_overlayW, 0.0, 1.0);
+    nr.y = ClampD((double)g_overlayStart.y / (double)g_overlayH, 0.0, 1.0);
+    nr.w = ClampD((double)g_overlayCur.x / (double)g_overlayW, 0.0, 1.0);
+    nr.h = ClampD((double)g_overlayCur.y / (double)g_overlayH, 0.0, 1.0);
+    g_cfg.regions[g_activeRegion] = SanitizeRegion(nr);
+    g_cfg.regionEnabled = true;
+    SaveCurrentSettings();
+    CloseOverlay(true, L"✓ 已应用线性渐变图层");
+    return true;
+}
+
+static bool CloseOverlayPolygon() {
+    if (g_overlayPts.size() < 3) {
+        g_overlayError = L"多边形至少需要 3 个点（当前 " + std::to_wstring(g_overlayPts.size()) + L" 个）";
+        g_overlayErrorUntil = GetTickCount() + 3000;
+        OverlayRequestPaint(true);
+        return false;
+    }
+    if (g_overlayW <= 0 || g_overlayH <= 0) return false;
+    NormalizeRegions(g_cfg.regions);
+    ClampActiveRegion();
+    HdrRegion nr = g_cfg.regions[g_activeRegion];
+    nr.shape = 3;
+    nr.angle = 0.0;
+    nr.pts.clear();
+    for (size_t i = 0; i < g_overlayPts.size() && i < (size_t)kMaxPolyPts; ++i) {
+        nr.pts.push_back(PtNorm(ClampD((double)g_overlayPts[i].x / (double)g_overlayW, 0.0, 1.0),
+                                ClampD((double)g_overlayPts[i].y / (double)g_overlayH, 0.0, 1.0)));
+    }
+    g_cfg.regions[g_activeRegion] = SanitizeRegion(nr);
+    g_cfg.regionEnabled = true;
+    SaveCurrentSettings();
+    CloseOverlay(true, L"✓ 已应用多边形图层");
+    return true;
+}
+
+static bool CommitOverlayBrush() {
+    if (g_overlayBrush.size() != kMaskPixels) return false;
+    if (!WriteMaskAndCommit(g_overlayBrush, true)) {
+        g_overlayError = L"写入画笔蒙版失败，请检查磁盘/权限后重试";
+        g_overlayErrorUntil = GetTickCount() + 4000;
+        OverlayRequestPaint(true);
+        return false;
+    }
+    CloseOverlay(true, L"✓ 已保存画笔蒙版并生效");
+    return true;
+}
+
+static void OverlayPolygonAdd(POINT p) {
+    float sc = OverlaySc();
+    if (g_overlayPts.size() >= (size_t)kMaxPolyPts) {
+        g_overlayError = L"已达到 12 个顶点：双击 / Enter / 点击起点闭合";
+        g_overlayErrorUntil = GetTickCount() + 2500;
+        return;
+    }
+    if (!g_overlayPts.empty()) {
+        POINT last = g_overlayPts.back();
+        int dupe = (int)std::lround(3.0f * sc);
+        if (std::abs(p.x - last.x) <= dupe && std::abs(p.y - last.y) <= dupe) return;
+    }
+    g_overlayPts.push_back(p);
+}
+
+static bool OverlayPolygonNearFirst(POINT p) {
+    if (g_overlayPts.size() < 3) return false;
+    float th = (std::max)(8.0f, 12.0f * OverlaySc());
+    float dx = (float)(p.x - g_overlayPts[0].x);
+    float dy = (float)(p.y - g_overlayPts[0].y);
+    return std::sqrt(dx * dx + dy * dy) <= th;
+}
+
+static void OverlayBrushStampTo(POINT p, bool fromLast) {
+    if (g_overlayW <= 0 || g_overlayH <= 0 || g_overlayBrush.size() != kMaskPixels) return;
+    float mx = (float)p.x / (float)g_overlayW * (float)kMaskW;
+    float my = (float)p.y / (float)g_overlayH * (float)kMaskH;
+    int mode = (g_overlayPainting && g_overlayPaintButton == 2) ? 2 : g_overlayBrushMode;
+    if (fromLast) {
+        StampMaskSegment(g_overlayBrush, g_overlayBrushLastX, g_overlayBrushLastY, mx, my, mode,
+                         g_overlayBrushRadius, g_overlayBrushFeather);
+    } else {
+        StampMaskCircle(g_overlayBrush, mx, my, mode, g_overlayBrushRadius, g_overlayBrushFeather);
+    }
+    g_overlayBrushLastX = mx;
+    g_overlayBrushLastY = my;
+}
+
+static void DrawOverlayHintCapsule(Graphics& g, const wchar_t* hint, float sc, int mw) {
+    FontFamily ff(L"Microsoft YaHei UI");
+    Font fHint(&ff, 14.0f * sc, FontStyleBold, UnitPixel);
+    RectF measureLayout(0, 0, 4000.0f * sc, 200.0f * sc);
+    RectF measured;
+    g.MeasureString(hint, -1, &fHint, measureLayout, &measured);
+    float hh = 42.0f * sc;
+    float hw = measured.Width + 52.0f * sc;
+    float maxW = (float)mw - 16.0f * sc;
+    if (hw > maxW) hw = maxW;
+    float hx = ((float)mw - hw) * 0.5f;
+    if (hx < 8.0f * sc) hx = 8.0f * sc;
+    float hy = 26.0f * sc;
+    RectF pill(hx, hy, hw, hh);
+    FillRoundRect(g, pill, hh * 0.5f, Color(230, 14, 18, 26));
+    StrokeRoundRect(g, pill, hh * 0.5f, Color(210, 78, 90, 112), 1.2f * sc);
+    SolidBrush gdot(Color(255, 118, 185, 0));
+    g.FillEllipse(&gdot, hx + 18.0f * sc, hy + hh * 0.5f - 4.5f * sc, 9.0f * sc, 9.0f * sc);
+    SolidBrush hbr(Color(255, 244, 247, 252));
+    StringFormat sf;
+    sf.SetAlignment(StringAlignmentCenter);
+    sf.SetLineAlignment(StringAlignmentCenter);
+    sf.SetFormatFlags(StringFormatFlagsNoWrap);
+    RectF tr(hx + 14.0f * sc, hy, hw - 14.0f * sc, hh);
+    g.DrawString(hint, -1, &fHint, tr, &sf, &hbr);
+}
+
+static void DrawOverlayErrorPill(Graphics& g, const std::wstring& err, float sc, int mw, int mh) {
+    FontFamily ff(L"Microsoft YaHei UI");
+    Font fErr(&ff, 13.0f * sc, FontStyleBold, UnitPixel);
+    RectF measureLayout(0, 0, 4000.0f * sc, 200.0f * sc);
+    RectF measured;
+    g.MeasureString(err.c_str(), -1, &fErr, measureLayout, &measured);
+    float hh = 38.0f * sc;
+    float hw = measured.Width + 44.0f * sc;
+    if (hw > (float)mw - 16.0f * sc) hw = (float)mw - 16.0f * sc;
+    float hx = ((float)mw - hw) * 0.5f;
+    if (hx < 8.0f * sc) hx = 8.0f * sc;
+    float hy = (float)mh - 88.0f * sc;
+    RectF pill(hx, hy, hw, hh);
+    FillRoundRect(g, pill, hh * 0.5f, Color(235, 14, 18, 26));
+    StrokeRoundRect(g, pill, hh * 0.5f, Color(230, 245, 158, 11), 1.2f * sc);
+    SolidBrush tbr(Color(255, 255, 214, 150));
+    StringFormat sf;
+    sf.SetAlignment(StringAlignmentCenter);
+    sf.SetLineAlignment(StringAlignmentCenter);
+    sf.SetFormatFlags(StringFormatFlagsNoWrap);
+    g.DrawString(err.c_str(), -1, &fErr, pill, &sf, &tbr);
+}
+
+static void PaintOverlayNow() {
+    if (!g_overlay || !g_overlayMemDc || !g_overlayBits) return;
+    g_overlayLastPaint = GetTickCount();
+    const int mw = g_overlayW, mh = g_overlayH;
+    const float sc = OverlaySc();
+    const int tool = g_overlayTool;
+
+    {
+        Graphics g(g_overlayMemDc);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+        g.SetCompositingMode(CompositingModeSourceCopy);
+        g.Clear(Color(0, 0, 0, 0));
+        g.SetCompositingMode(CompositingModeSourceOver);
+
+        // Semi-transparent dark mask over the whole primary monitor.
+        SolidBrush dim((tool == OT_BRUSH) ? Color(102, 6, 8, 13) : Color(150, 6, 8, 13));
+        g.FillRectangle(&dim, 0, 0, mw, mh);
+        g_overlayDoneRect = RECT{ 0, 0, 0, 0 };
+        g_overlayToolbarBox = RECT{ 0, 0, 0, 0 };
+        memset(g_overlayBarBtns, 0, sizeof(g_overlayBarBtns));
+        memset(g_overlayPolyBtns, 0, sizeof(g_overlayPolyBtns));
+
+        if (tool == OT_RECT || tool == OT_ELLIPSE) {
+            if (g_overlayDrag) {
+                RECT sel = OverlaySelRect();
+                int selW = sel.right - sel.left;
+                int selH = sel.bottom - sel.top;
+                if (selW > 0 && selH > 0) {
+                    // Punch a fully transparent hole so the desktop wallpaper shows through clearly.
+                    g.SetCompositingMode(CompositingModeSourceCopy);
+                    SolidBrush clear(Color(0, 0, 0, 0));
+                    if (tool == OT_ELLIPSE) g.FillEllipse(&clear, (REAL)sel.left, (REAL)sel.top, (REAL)selW, (REAL)selH);
+                    else g.FillRectangle(&clear, (REAL)sel.left, (REAL)sel.top, (REAL)selW, (REAL)selH);
+                    g.SetCompositingMode(CompositingModeSourceOver);
+
+                    Pen halo(Color(170, 0, 0, 0), 5.0f * sc);
+                    Pen border(Color(255, 118, 185, 0), 2.4f * sc);
+                    if (tool == OT_ELLIPSE) {
+                        g.DrawEllipse(&halo, (REAL)sel.left, (REAL)sel.top, (REAL)selW, (REAL)selH);
+                        g.DrawEllipse(&border, (REAL)sel.left, (REAL)sel.top, (REAL)selW, (REAL)selH);
+                    } else {
+                        g.DrawRectangle(&halo, (REAL)sel.left, (REAL)sel.top, (REAL)selW, (REAL)selH);
+                        g.DrawRectangle(&border, (REAL)sel.left, (REAL)sel.top, (REAL)selW, (REAL)selH);
+                    }
+
+                    wchar_t info[128];
+                    int xp = (int)std::lround(100.0 * sel.left / (double)mw);
+                    int yp = (int)std::lround(100.0 * sel.top / (double)mh);
+                    int wp = (int)std::lround(100.0 * selW / (double)mw);
+                    int hpct = (int)std::lround(100.0 * selH / (double)mh);
+                    swprintf_s(info, L"X%d%% Y%d%% · %d%%×%d%% · %d×%d px", xp, yp, wp, hpct, selW, selH);
+
+                    FontFamily ff(L"Microsoft YaHei UI");
+                    Font fInfo(&ff, 12.5f * sc, FontStyleBold, UnitPixel);
+                    RectF measureLayout(0, 0, 4000.0f * sc, 200.0f * sc);
+                    RectF measured;
+                    g.MeasureString(info, -1, &fInfo, measureLayout, &measured);
+                    float bw = measured.Width + 26.0f * sc;
+                    float bh = 32.0f * sc;
+                    float bx = (float)sel.right + 12.0f * sc;
+                    float by = (float)sel.top + 12.0f * sc;
+                    if (bx + bw > (float)mw - 8.0f * sc) bx = (float)sel.left - bw - 12.0f * sc;
+                    if (bx < 8.0f * sc) bx = 8.0f * sc;
+                    if (by + bh > (float)mh - 8.0f * sc) by = (float)mh - bh - 8.0f * sc;
+                    if (by < 8.0f * sc) by = 8.0f * sc;
+                    RectF pill(bx, by, bw, bh);
+                    FillRoundRect(g, pill, 8.0f * sc, Color(235, 14, 18, 26));
+                    StrokeRoundRect(g, pill, 8.0f * sc, Color(215, 118, 185, 0), 1.0f * sc);
+                    SolidBrush tbr(Color(255, 236, 244, 220));
+                    StringFormat sf;
+                    sf.SetAlignment(StringAlignmentCenter);
+                    sf.SetLineAlignment(StringAlignmentCenter);
+                    sf.SetFormatFlags(StringFormatFlagsNoWrap);
+                    g.DrawString(info, -1, &fInfo, pill, &sf, &tbr);
+                }
+            }
+        } else if (tool == OT_GRADIENT) {
+            if (g_overlayDrag) {
+                float x0 = (float)g_overlayStart.x, y0 = (float)g_overlayStart.y;
+                float x1 = (float)g_overlayCur.x, y1 = (float)g_overlayCur.y;
+                float dx = x1 - x0, dy = y1 - y0;
+                float len = std::sqrt(dx * dx + dy * dy);
+                if (len > 1.0f) {
+                    float ux = dx / len, uy = dy / len;
+                    float nx = -uy, ny = ux;
+                    float halfW = 58.0f * sc;
+                    // transition-band preview: opaque green at the start, fading to transparent at the end
+                    PointF band[4] = {
+                        PointF(x0 - nx * halfW, y0 - ny * halfW),
+                        PointF(x0 + nx * halfW, y0 + ny * halfW),
+                        PointF(x1 + nx * halfW, y1 + ny * halfW),
+                        PointF(x1 - nx * halfW, y1 - ny * halfW)
+                    };
+                    LinearGradientBrush lgb(PointF(x0, y0), PointF(x1, y1),
+                                            Color(150, 118, 185, 0), Color(0, 118, 185, 0));
+                    g.FillPolygon(&lgb, band, 4);
+                    SolidBrush cap0(Color(96, 118, 185, 0));
+                    g.FillEllipse(&cap0, x0 - halfW, y0 - halfW, halfW * 2.0f, halfW * 2.0f);
+
+                    // direction arrow
+                    Pen shadow(Color(200, 0, 0, 0), 7.0f * sc);
+                    g.DrawLine(&shadow, x0, y0, x1, y1);
+                    Pen line(Color(255, 150, 222, 24), 3.0f * sc);
+                    g.DrawLine(&line, x0, y0, x1, y1);
+                    float ah = 20.0f * sc, aw = 9.0f * sc;
+                    PointF tip(x1 + ux * 2.0f * sc, y1 + uy * 2.0f * sc);
+                    float bx = x1 - ux * ah, by = y1 - uy * ah;
+                    PointF tri[3] = {
+                        tip,
+                        PointF(bx - uy * aw, by + ux * aw),
+                        PointF(bx + uy * aw, by - ux * aw)
+                    };
+                    SolidBrush ab(Color(255, 150, 222, 24));
+                    g.FillPolygon(&ab, tri, 3);
+
+                    // 50% midpoint tick
+                    float mx = x0 + dx * 0.5f, my = y0 + dy * 0.5f;
+                    Pen mid(Color(215, 255, 255, 255), 2.0f * sc);
+                    mid.SetDashStyle(DashStyleDash);
+                    g.DrawLine(&mid, mx - nx * 34.0f * sc, my - ny * 34.0f * sc,
+                               mx + nx * 34.0f * sc, my + ny * 34.0f * sc);
+
+                    // draggable endpoint markers
+                    SolidBrush endFill(Color(255, 248, 250, 252));
+                    Pen endPen(Color(255, 118, 185, 0), 2.5f * sc);
+                    g.FillEllipse(&endFill, x0 - 8.0f * sc, y0 - 8.0f * sc, 16.0f * sc, 16.0f * sc);
+                    g.DrawEllipse(&endPen, x0 - 8.0f * sc, y0 - 8.0f * sc, 16.0f * sc, 16.0f * sc);
+                    SolidBrush endFill1(Color(255, 14, 18, 26));
+                    g.FillEllipse(&endFill1, x1 - 7.0f * sc, y1 - 7.0f * sc, 14.0f * sc, 14.0f * sc);
+                    g.DrawEllipse(&endPen, x1 - 7.0f * sc, y1 - 7.0f * sc, 14.0f * sc, 14.0f * sc);
+
+                    // "100% -> 0%" direction label near the start
+                    FontFamily ff(L"Microsoft YaHei UI");
+                    Font fTag(&ff, 11.5f * sc, FontStyleBold, UnitPixel);
+                    SolidBrush tb(Color(255, 238, 246, 230));
+                    StringFormat sf;
+                    sf.SetAlignment(StringAlignmentCenter);
+                    sf.SetLineAlignment(StringAlignmentCenter);
+                    sf.SetFormatFlags(StringFormatFlagsNoWrap);
+                    wchar_t tag[64];
+                    swprintf_s(tag, L"渐变：起点 100%% → 终点 0%%");
+                    RectF tagR(x0 - 90.0f * sc, y0 - 40.0f * sc, 180.0f * sc, 22.0f * sc);
+                    if (tagR.Y < 78.0f * sc) tagR.Y = 78.0f * sc;
+                    if (tagR.Y > (float)mh - 30.0f * sc) tagR.Y = (float)mh - 30.0f * sc;
+                    g.DrawString(tag, -1, &fTag, tagR, &sf, &tb);
+                }
+            }
+        } else if (tool == OT_POLYGON) {
+            int n = (int)g_overlayPts.size();
+            if (n > 0) {
+                std::vector<PointF> pf((size_t)n);
+                for (int i = 0; i < n; ++i) pf[(size_t)i] = PointF((REAL)g_overlayPts[(size_t)i].x, (REAL)g_overlayPts[(size_t)i].y);
+                if (n >= 3) {
+                    SolidBrush fill(Color(54, 118, 185, 0));
+                    g.FillPolygon(&fill, pf.data(), n);
+                }
+                Pen line(Color(255, 150, 222, 24), 2.6f * sc);
+                if (n >= 2) g.DrawLines(&line, pf.data(), n);
+                if (n >= 3) {
+                    Pen closePen(Color(140, 150, 222, 24), 1.6f * sc);
+                    closePen.SetDashStyle(DashStyleDash);
+                    g.DrawLine(&closePen, pf[(size_t)n - 1], pf[0]);
+                }
+                if (g_overlayMouseValid) {
+                    PointF mp((REAL)g_overlayMouse.x, (REAL)g_overlayMouse.y);
+                    Pen hov(Color(180, 244, 247, 252), 1.5f * sc);
+                    hov.SetDashStyle(DashStyleDash);
+                    g.DrawLine(&hov, pf[(size_t)n - 1], mp);
+                    if (n >= 2) g.DrawLine(&hov, mp, pf[0]);
+                }
+                for (int i = 0; i < n; ++i) {
+                    bool first = (i == 0);
+                    float rad = (first && n >= 3) ? 10.0f * sc : 6.0f * sc;
+                    SolidBrush vb(first ? Color(255, 150, 222, 24) : Color(255, 248, 250, 252));
+                    g.FillEllipse(&vb, pf[(size_t)i].X - rad, pf[(size_t)i].Y - rad, rad * 2.0f, rad * 2.0f);
+                    Pen vp(Color(255, 10, 13, 18), 1.5f * sc);
+                    g.DrawEllipse(&vp, pf[(size_t)i].X - rad, pf[(size_t)i].Y - rad, rad * 2.0f, rad * 2.0f);
+                    if (first && n >= 3) {
+                        Pen ring(Color(255, 255, 255, 255), 1.5f * sc);
+                        g.DrawEllipse(&ring, pf[0].X - rad - 3.0f * sc, pf[0].Y - rad - 3.0f * sc,
+                                      (rad + 3.0f * sc) * 2.0f, (rad + 3.0f * sc) * 2.0f);
+                    }
+                }
+            }
+        } else if (tool == OT_BRUSH) {
+            // live mask preview (green = HDR paint, amber = SDR exclude paint)
+            PaintMaskPreview(g, RectF(0.0f, 0.0f, (REAL)mw, (REAL)mh), g_overlayBrush, 1.0f);
+            if (g_overlayMouseValid) {
+                float rad = g_overlayBrushRadius * (float)mh / 288.0f;
+                float mx = (float)g_overlayMouse.x, my = (float)g_overlayMouse.y;
+                bool erasing = (g_overlayPainting && g_overlayPaintButton == 2) || (!g_overlayPainting && g_overlayBrushMode == 2);
+                Color ringC = erasing ? Color(255, 244, 247, 252)
+                                      : (g_overlayBrushMode == 1 ? Color(255, 245, 158, 11) : Color(255, 118, 185, 0));
+                Pen outer(Color(220, 0, 0, 0), 4.0f * sc);
+                g.DrawEllipse(&outer, mx - rad - 2.0f * sc, my - rad - 2.0f * sc,
+                              (rad + 2.0f * sc) * 2.0f, (rad + 2.0f * sc) * 2.0f);
+                Pen inner(ringC, 2.0f * sc);
+                g.DrawEllipse(&inner, mx - rad, my - rad, rad * 2.0f, rad * 2.0f);
+                if (g_overlayBrushFeather > 0.01f) {
+                    float ir = rad * (1.0f - g_overlayBrushFeather);
+                    Pen ip(Color(135, 255, 255, 255), 1.0f * sc);
+                    ip.SetDashStyle(DashStyleDash);
+                    g.DrawEllipse(&ip, mx - ir, my - ir, ir * 2.0f, ir * 2.0f);
+                }
+            }
+            // Floating top toolbar for brush painting: mode switches + undo + clear + done + cancel
+            {
+                FontFamily ff(L"Microsoft YaHei UI");
+                Font fBar(&ff, 12.5f * sc, FontStyleBold, UnitPixel);
+                const wchar_t* labels[7] = { L"点亮 HDR", L"排除 SDR", L"橡皮擦", L"撤销", L"清空", L"完成 ✓", L"取消" };
+                const float widths[7] = { 84.0f, 84.0f, 68.0f, 56.0f, 56.0f, 82.0f, 56.0f };
+                const float gap = 6.0f * sc;
+                const float padX = 12.0f * sc;
+                const float padY = 8.0f * sc;
+                const float btnH = 32.0f * sc;
+                float totalW = padX * 2.0f + gap * 6.0f;
+                for (int i = 0; i < 7; i++) totalW += widths[i] * sc;
+                float barH = btnH + padY * 2.0f;
+                float barX = ((float)mw - totalW) * 0.5f;
+                if (barX < 8.0f * sc) barX = 8.0f * sc;
+                float barY = 22.0f * sc;
+
+                RectF barR(barX, barY, totalW, barH);
+                FillRoundRect(g, barR, barH * 0.5f, Color(236, 14, 18, 26));
+                StrokeRoundRect(g, barR, barH * 0.5f, Color(210, 74, 86, 110), 1.2f * sc);
+                g_overlayToolbarBox = RECT{ (LONG)std::floor(barX), (LONG)std::floor(barY),
+                                            (LONG)std::ceil(barX + totalW), (LONG)std::ceil(barY + barH) };
+
+                StringFormat sf;
+                sf.SetAlignment(StringAlignmentCenter);
+                sf.SetLineAlignment(StringAlignmentCenter);
+                sf.SetFormatFlags(StringFormatFlagsNoWrap);
+
+                float cx = barX + padX;
+                for (int i = 0; i < 7; i++) {
+                    float bw = widths[i] * sc;
+                    RectF br(cx, barY + padY, bw, btnH);
+                    g_overlayBarBtns[i] = RECT{ (LONG)std::floor(br.X), (LONG)std::floor(br.Y),
+                                                (LONG)std::ceil(br.X + br.Width), (LONG)std::ceil(br.Y + br.Height) };
+                    bool hov = g_overlayMouseValid && OverlayPtInRect(g_overlayBarBtns[i], g_overlayMouse);
+                    bool active = (i < 3 && g_overlayBrushMode == i);
+                    bool disabled = (i == 3 && g_overlayBrushUndo.empty());
+                    Color bg = Color(255, 34, 40, 54);
+                    Color fg = Color(255, 224, 232, 245);
+                    if (disabled) {
+                        bg = Color(255, 24, 28, 38);
+                        fg = Color(255, 96, 106, 126);
+                    } else if (i == 5) {
+                        bg = hov ? Color(255, 134, 206, 12) : Color(255, 118, 185, 0);
+                        fg = Color(255, 14, 18, 10);
+                    } else if (active) {
+                        bg = (i == 1) ? Color(255, 245, 158, 11)
+                           : (i == 2) ? Color(255, 214, 222, 238)
+                           : Color(255, 118, 185, 0);
+                        fg = Color(255, 14, 18, 10);
+                    } else if (hov) {
+                        bg = Color(255, 52, 62, 82);
+                    }
+                    FillRoundRect(g, br, btnH * 0.5f, bg);
+                    SolidBrush tbr(fg);
+                    g.DrawString(labels[i], -1, &fBar, br, &sf, &tbr);
+                    cx += bw + gap;
+                }
+                g_overlayDoneRect = g_overlayBarBtns[5];
+
+                // Compact hint below the floating bar
+                Font fSub(&ff, 11.5f * sc, FontStyleRegular, UnitPixel);
+                wchar_t sub[128];
+                swprintf_s(sub, L"滚轮调大小（当前 %d px）· 右键快速擦除 · Ctrl+Z 撤销 · Enter 完成 · ESC 取消",
+                           (int)std::lround(g_overlayBrushRadius));
+                RectF subR(barX, barY + barH + 8.0f * sc, totalW, 22.0f * sc);
+                FillRoundRect(g, subR, 11.0f * sc, Color(185, 12, 16, 24));
+                SolidBrush sbr(Color(235, 210, 220, 236));
+                g.DrawString(sub, -1, &fSub, subR, &sf, &sbr);
+            }
+        }
+
+        // Top-centre hint capsule / polygon action bar.
+        if (tool == OT_RECT || tool == OT_ELLIPSE) {
+            DrawOverlayHintCapsule(g, L"左键拖拽框选区域 · 松手应用 · 右键 / ESC 取消", sc, mw);
+        } else if (tool == OT_GRADIENT) {
+            DrawOverlayHintCapsule(g, L"左键从起点拖到终点（起点 100% → 终点 0%）· 松手应用 · 右键 / ESC 取消", sc, mw);
+        } else if (tool == OT_POLYGON) {
+            FontFamily ff(L"Microsoft YaHei UI");
+            Font fBar(&ff, 12.5f * sc, FontStyleBold, UnitPixel);
+            const wchar_t* labels[3] = { L"撤销上一点", L"闭合完成 ✓", L"取消" };
+            const float widths[3] = { 96.0f, 98.0f, 62.0f };
+            const float gap = 8.0f * sc;
+            const float padX = 14.0f * sc;
+            const float padY = 8.0f * sc;
+            const float btnH = 32.0f * sc;
+            float totalW = padX * 2.0f + gap * 2.0f + (widths[0] + widths[1] + widths[2]) * sc;
+            float barH = btnH + padY * 2.0f;
+            float barX = ((float)mw - totalW) * 0.5f;
+            float barY = 22.0f * sc;
+            RectF barR(barX, barY, totalW, barH);
+            FillRoundRect(g, barR, barH * 0.5f, Color(236, 14, 18, 26));
+            StrokeRoundRect(g, barR, barH * 0.5f, Color(210, 74, 86, 110), 1.2f * sc);
+            g_overlayToolbarBox = RECT{ (LONG)std::floor(barX), (LONG)std::floor(barY),
+                                        (LONG)std::ceil(barX + totalW), (LONG)std::ceil(barY + barH) };
+            StringFormat sf;
+            sf.SetAlignment(StringAlignmentCenter);
+            sf.SetLineAlignment(StringAlignmentCenter);
+            sf.SetFormatFlags(StringFormatFlagsNoWrap);
+            float cx = barX + padX;
+            for (int i = 0; i < 3; i++) {
+                float bw = widths[i] * sc;
+                RectF br(cx, barY + padY, bw, btnH);
+                g_overlayPolyBtns[i] = RECT{ (LONG)std::floor(br.X), (LONG)std::floor(br.Y),
+                                             (LONG)std::ceil(br.X + br.Width), (LONG)std::ceil(br.Y + br.Height) };
+                bool hov = g_overlayMouseValid && OverlayPtInRect(g_overlayPolyBtns[i], g_overlayMouse);
+                bool disabled = (i == 0 && g_overlayPts.empty()) || (i == 1 && g_overlayPts.size() < 3);
+                Color bg = disabled ? Color(255, 24, 28, 38)
+                         : (i == 1 ? (hov ? Color(255, 134, 206, 12) : Color(255, 118, 185, 0))
+                                   : (hov ? Color(255, 52, 62, 82) : Color(255, 34, 40, 54)));
+                Color fg = disabled ? Color(255, 96, 106, 126)
+                         : (i == 1 ? Color(255, 14, 18, 10) : Color(255, 224, 232, 245));
+                FillRoundRect(g, br, btnH * 0.5f, bg);
+                SolidBrush tbr(fg);
+                g.DrawString(labels[i], -1, &fBar, br, &sf, &tbr);
+                cx += bw + gap;
+            }
+            Font fSub(&ff, 11.5f * sc, FontStyleRegular, UnitPixel);
+            wchar_t sub[128];
+            swprintf_s(sub, L"左键逐点打点（已选 %d/12 点）· 双击 / 点起点 / Enter 闭合 · 右键撤销", (int)g_overlayPts.size());
+            RectF subR(((float)mw - 460.0f * sc) * 0.5f, barY + barH + 8.0f * sc, 460.0f * sc, 22.0f * sc);
+            FillRoundRect(g, subR, 11.0f * sc, Color(185, 12, 16, 24));
+            SolidBrush sbr(Color(235, 210, 220, 236));
+            g.DrawString(sub, -1, &fSub, subR, &sf, &sbr);
+        }
+
+        if (!g_overlayError.empty() && GetTickCount() < g_overlayErrorUntil) {
+            DrawOverlayErrorPill(g, g_overlayError, sc, mw, mh);
+        }
+    }
+
+    HDC screenDc = GetDC(nullptr);
+    if (!screenDc) return;
+    POINT ptDst = { g_overlayMon.left, g_overlayMon.top };
+    POINT ptSrc = { 0, 0 };
+    SIZE size = { mw, mh };
+    BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    UpdateLayeredWindow(g_overlay, screenDc, &ptDst, &size, g_overlayMemDc, &ptSrc, 0, &bf, ULW_ALPHA);
+    ReleaseDC(nullptr, screenDc);
+}
+
+static void OverlayRequestPaint(bool force) {
+    if (!g_overlay) return;
+    DWORD now = GetTickCount();
+    if (force || now - g_overlayLastPaint >= 15) {
+        if (g_overlayPending) {
+            g_overlayPending = false;
+            KillTimer(g_overlay, 2);
+        }
+        PaintOverlayNow();
+    } else if (!g_overlayPending) {
+        g_overlayPending = true;
+        SetTimer(g_overlay, 2, 10, nullptr);
+    }
+}
+
+static LRESULT CALLBACK RegionOverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE) {
+            CloseOverlay(false, L"");
+            return 0;
+        }
+        if (wp == VK_RETURN) {
+            if (g_overlayTool == OT_BRUSH) CommitOverlayBrush();
+            else if (g_overlayTool == OT_POLYGON) CloseOverlayPolygon();
+            return 0;
+        }
+        if (wp == VK_SPACE) {
+            if (g_overlayTool == OT_BRUSH) CommitOverlayBrush();
+            return 0;
+        }
+        if (wp == 'Z' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            if (g_overlayTool == OT_BRUSH && !g_overlayBrushUndo.empty()) {
+                g_overlayBrush = std::move(g_overlayBrushUndo.back());
+                g_overlayBrushUndo.pop_back();
+                OverlayRequestPaint(true);
+            } else if (g_overlayTool == OT_POLYGON && !g_overlayPts.empty()) {
+                g_overlayPts.pop_back();
+                OverlayRequestPaint(true);
+            }
+            return 0;
+        }
+        return 0;
+
+    case WM_TIMER:
+        if (wp == 2) {
+            KillTimer(hwnd, 2);
+            g_overlayPending = false;
+            PaintOverlayNow();
+        }
+        return 0;
+
+    case WM_MOUSEMOVE: {
+        POINT p = OverlayPtFromLParam(lp);
+        g_overlayMouse = p;
+        g_overlayMouseValid = true;
+        if (g_overlayTool == OT_BRUSH) {
+            if (g_overlayPainting) OverlayBrushStampTo(p, true);
+            OverlayRequestPaint(false);
+        } else if (g_overlayTool == OT_POLYGON) {
+            OverlayRequestPaint(false);
+        } else if (g_overlayDrag) {
+            if (p.x != g_overlayCur.x || p.y != g_overlayCur.y) {
+                g_overlayCur = p;
+                OverlayRequestPaint(false);
+            }
+        }
+        return 0;
+    }
+
+    case WM_LBUTTONDOWN: {
+        POINT p = OverlayPtFromLParam(lp);
+        g_overlayMouse = p;
+        g_overlayMouseValid = true;
+        if (g_overlayTool == OT_BRUSH) {
+            // Check floating top toolbar clicks first so toolbar never paints onto the mask
+            if (OverlayPtInRect(g_overlayToolbarBox, p)) {
+                if (OverlayPtInRect(g_overlayBarBtns[0], p)) { g_overlayBrushMode = 0; g_brushMode = 0; g_regionTool = TOOL_BRUSH_HDR; OverlayRequestPaint(true); return 0; }
+                if (OverlayPtInRect(g_overlayBarBtns[1], p)) { g_overlayBrushMode = 1; g_brushMode = 1; g_regionTool = TOOL_BRUSH_SDR; OverlayRequestPaint(true); return 0; }
+                if (OverlayPtInRect(g_overlayBarBtns[2], p)) { g_overlayBrushMode = 2; g_brushMode = 2; g_regionTool = TOOL_BRUSH_ERASE; OverlayRequestPaint(true); return 0; }
+                if (OverlayPtInRect(g_overlayBarBtns[3], p) && !g_overlayBrushUndo.empty()) {
+                    g_overlayBrush = std::move(g_overlayBrushUndo.back());
+                    g_overlayBrushUndo.pop_back();
+                    OverlayRequestPaint(true);
+                    return 0;
+                }
+                if (OverlayPtInRect(g_overlayBarBtns[4], p)) {
+                    if (g_overlayBrushUndo.size() >= 16) g_overlayBrushUndo.erase(g_overlayBrushUndo.begin());
+                    g_overlayBrushUndo.push_back(g_overlayBrush);
+                    g_overlayBrush.assign(kMaskPixels, 0);
+                    OverlayRequestPaint(true);
+                    return 0;
+                }
+                if (OverlayPtInRect(g_overlayBarBtns[5], p)) { CommitOverlayBrush(); return 0; }
+                if (OverlayPtInRect(g_overlayBarBtns[6], p)) { CloseOverlay(false, L""); return 0; }
+                return 0;
+            }
+            if (g_overlayPainting) return 0;
+            if (g_overlayBrushUndo.size() >= 16) g_overlayBrushUndo.erase(g_overlayBrushUndo.begin());
+            g_overlayBrushUndo.push_back(g_overlayBrush);
+            g_overlayPainting = true;
+            g_overlayPaintButton = 1;
+            OverlayBrushStampTo(p, false);
+            SetCapture(hwnd);
+            OverlayRequestPaint(true);
+            return 0;
+        }
+        if (g_overlayTool == OT_POLYGON) {
+            if (OverlayPtInRect(g_overlayToolbarBox, p)) {
+                if (OverlayPtInRect(g_overlayPolyBtns[0], p) && !g_overlayPts.empty()) { g_overlayPts.pop_back(); OverlayRequestPaint(true); return 0; }
+                if (OverlayPtInRect(g_overlayPolyBtns[1], p)) { CloseOverlayPolygon(); return 0; }
+                if (OverlayPtInRect(g_overlayPolyBtns[2], p)) { CloseOverlay(false, L""); return 0; }
+                return 0;
+            }
+            if (OverlayPolygonNearFirst(p)) {
+                CloseOverlayPolygon();
+                return 0;
+            }
+            OverlayPolygonAdd(p);
+            OverlayRequestPaint(true);
+            return 0;
+        }
+        if (!g_overlayDrag) {
+            g_overlayDrag = true;
+            g_overlayDragButton = 1;
+            g_overlayStart = p;
+            g_overlayCur = p;
+            SetCapture(hwnd);
+            OverlayRequestPaint(true);
+        }
+        return 0;
+    }
+
+    case WM_LBUTTONDBLCLK:
+        if (g_overlayTool == OT_POLYGON) CloseOverlayPolygon();
+        return 0;
+
+    case WM_LBUTTONUP: {
+        POINT p = OverlayPtFromLParam(lp);
+        g_overlayMouse = p;
+        g_overlayMouseValid = true;
+        if (g_overlayTool == OT_BRUSH) {
+            if (g_overlayPainting && g_overlayPaintButton == 1) {
+                OverlayBrushStampTo(p, true);
+                OverlayReleaseCapture();
+                g_overlayPainting = false;
+                g_overlayPaintButton = 0;
+                OverlayRequestPaint(false);
+            }
+            return 0;
+        }
+        if (g_overlayDrag && g_overlayDragButton == 1) {
+            g_overlayCur = p;
+            bool ok = (g_overlayTool == OT_GRADIENT) ? ApplyOverlayGradient() : ApplyOverlayRectEllipse();
+            if (ok) return 0; // overlay closed + panel restored
+            OverlayReleaseCapture();
+            g_overlayDrag = false;
+            g_overlayDragButton = 0;
+            g_overlayStart = p;
+            g_overlayCur = p;
+            OverlayRequestPaint(true);
+        }
+        return 0;
+    }
+
+    case WM_RBUTTONDOWN: {
+        POINT p = OverlayPtFromLParam(lp);
+        g_overlayMouse = p;
+        g_overlayMouseValid = true;
+        if (g_overlayTool == OT_BRUSH) {
+            if (OverlayPtInRect(g_overlayToolbarBox, p)) return 0;
+            if (g_overlayPainting) return 0;
+            if (g_overlayBrushUndo.size() >= 16) g_overlayBrushUndo.erase(g_overlayBrushUndo.begin());
+            g_overlayBrushUndo.push_back(g_overlayBrush);
+            g_overlayPainting = true;
+            g_overlayPaintButton = 2; // right button = temporary eraser
+            OverlayBrushStampTo(p, false);
+            SetCapture(hwnd);
+            OverlayRequestPaint(true);
+            return 0;
+        }
+        if (g_overlayTool == OT_POLYGON) {
+            if (!g_overlayPts.empty()) {
+                g_overlayPts.pop_back();
+                OverlayRequestPaint(true);
+            }
+            return 0;
+        }
+        CloseOverlay(false, L"");
+        return 0;
+    }
+
+    case WM_RBUTTONUP: {
+        POINT p = OverlayPtFromLParam(lp);
+        if (g_overlayTool == OT_BRUSH && g_overlayPainting && g_overlayPaintButton == 2) {
+            OverlayBrushStampTo(p, true);
+            OverlayReleaseCapture();
+            g_overlayPainting = false;
+            g_overlayPaintButton = 0;
+            OverlayRequestPaint(false);
+        }
+        return 0;
+    }
+
+    case WM_MOUSEWHEEL:
+        if (g_overlayTool == OT_BRUSH) {
+            int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            if (delta != 0) {
+                float step = (std::max)(1.0f, g_overlayBrushRadius * 0.12f);
+                if (delta > 0) g_overlayBrushRadius = (std::min)(120.0f, g_overlayBrushRadius + step);
+                else g_overlayBrushRadius = (std::max)(4.0f, g_overlayBrushRadius - step);
+                g_brushRadius = ClampI((int)std::lround(g_overlayBrushRadius), 4, 120);
+                OverlayRequestPaint(true);
+            }
+            return 0;
+        }
+        return 0;
+
+    case WM_CAPTURECHANGED:
+        if ((HWND)lp != hwnd && !g_overlaySuppressCaptureChange) {
+            g_overlayPainting = false;
+            g_overlayPaintButton = 0;
+            g_overlayDrag = false;
+            g_overlayDragButton = 0;
+            OverlayRequestPaint(true);
+        }
+        return 0;
+
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT) {
+            SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+            return TRUE;
+        }
+        break;
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_CLOSE:
+        CloseOverlay(false, L"");
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static bool StartRegionOverlay(HWND panel, int tool) {
+    if (g_overlay) return true;
+    tool = ClampI(tool, (int)OT_RECT, (int)OT_BRUSH);
+    NormalizeRegions(g_cfg.regions);
+    ClampActiveRegion();
+    if (tool == OT_BRUSH) {
+        EnsureBrushLoaded();
+        if (g_brushMask.size() != kMaskPixels) g_brushMask.assign(kMaskPixels, 0);
+    }
+
+    // Primary monitor. rcMonitor is in physical pixels: the UI thread is Per-Monitor DPI v2 aware,
+    // so layered-window pixels, mouse client coordinates and this rect share one coordinate space.
+    HMONITOR hmon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!hmon || !GetMonitorInfoW(hmon, &mi)) return false;
+    g_overlayMon = mi.rcMonitor;
+    const int mw = g_overlayMon.right - g_overlayMon.left;
+    const int mh = g_overlayMon.bottom - g_overlayMon.top;
+    if (mw <= 0 || mh <= 0) return false;
+
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    if (!g_overlayClassRegistered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_DBLCLKS; // needed for polygon double-click to close
+        wc.lpfnWndProc = RegionOverlayProc;
+        wc.hInstance = inst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_CROSS);
+        wc.lpszClassName = kOverlayClass;
+        if (!RegisterClassExW(&wc)) return false;
+        g_overlayClassRegistered = true;
+    }
+
+    // Create the 32-bit top-down ARGB DIB surface first; bail out cleanly before hiding the panel.
+    HDC screenDc = GetDC(nullptr);
+    if (!screenDc) { UnregisterOverlayClass(); return false; }
+    HDC memDc = CreateCompatibleDC(screenDc);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = mw;
+    bi.bmiHeader.biHeight = -mh; // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(screenDc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, screenDc);
+    if (!memDc || !bmp || !bits) {
+        if (memDc) DeleteDC(memDc);
+        if (bmp) DeleteObject(bmp);
+        UnregisterOverlayClass();
+        return false;
+    }
+    HGDIOBJ oldBmp = SelectObject(memDc, bmp);
+
+    HWND ov = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kOverlayClass, L"RTX HDR 屏幕绘制",
+                              WS_POPUP, g_overlayMon.left, g_overlayMon.top, mw, mh,
+                              nullptr, nullptr, inst, nullptr);
+    if (!ov) {
+        SelectObject(memDc, oldBmp);
+        DeleteObject(bmp);
+        DeleteDC(memDc);
+        UnregisterOverlayClass();
+        return false;
+    }
+
+    g_overlay = ov;
+    g_overlayPanel = panel;
+    g_overlayW = mw;
+    g_overlayH = mh;
+    g_overlayMemDc = memDc;
+    g_overlayBmp = bmp;
+    g_overlayOldBmp = oldBmp;
+    g_overlayBits = bits;
+    g_overlayTool = tool;
+    g_overlayDrag = false;
+    g_overlayDragButton = 0;
+    g_overlayPainting = false;
+    g_overlayPaintButton = 0;
+    g_overlayStart = POINT{ 0, 0 };
+    g_overlayCur = POINT{ 0, 0 };
+    g_overlayMouse = POINT{ 0, 0 };
+    g_overlayMouseValid = false;
+    g_overlayLastPaint = 0;
+    g_overlayPending = false;
+    g_overlaySuppressCaptureChange = false;
+    g_overlayPts.clear();
+    g_overlayBrush.clear();
+    g_overlayBrushUndo.clear();
+    g_overlayDoneRect = RECT{ 0, 0, 0, 0 };
+    g_overlayToolbarBox = RECT{ 0, 0, 0, 0 };
+    memset(g_overlayBarBtns, 0, sizeof(g_overlayBarBtns));
+    memset(g_overlayPolyBtns, 0, sizeof(g_overlayPolyBtns));
+    g_overlayError.clear();
+    g_overlayErrorUntil = 0;
+    if (tool == OT_BRUSH) {
+        g_overlayBrush = g_brushMask;
+        g_overlayBrushMode = g_brushMode;
+        g_overlayBrushRadius = (float)g_brushRadius;
+        g_overlayBrushFeather = (float)g_brushFeather / 100.0f;
+        g_overlayBrushLastX = 0.0f;
+        g_overlayBrushLastY = 0.0f;
+    }
+
+    // Overlay fonts/buttons follow the primary monitor's DPI.
+    g_overlayDpi = g_dpi;
+    if (HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
+        typedef UINT(WINAPI* PFN_GetDpiForWindow)(HWND);
+        auto fn = (PFN_GetDpiForWindow)GetProcAddress(u32, "GetDpiForWindow");
+        if (fn) {
+            UINT d = fn(ov);
+            if (d >= 96) g_overlayDpi = d;
+        }
+    }
+
+    if (panel) ShowWindow(panel, SW_HIDE); // temporarily hide panel while drawing
+    ShowWindow(ov, SW_SHOW);
+    SetForegroundWindow(ov);
+    SetFocus(ov);
+    PaintOverlayNow();
+    return true;
 }
 
 static void ApplyWindowStyle(HWND hwnd) {
@@ -1419,6 +5136,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_TIMER:
         if (wp == 1) {
+            if (g_overlay) return 0; // avoid reloading a profile under the modal-ish screen overlay
             std::string prevId = g_wpId;
             bool prevOn = g_wpHdrOn;
             bool prevOk = g_installOk;
@@ -1450,6 +5168,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_SETCURSOR:
         if (LOWORD(lp) == HTCLIENT) {
+            if (g_activeTab == 2 && g_drag == CTL_NONE) {
+                POINT pt;
+                if (GetCursorPos(&pt) && ScreenToClient(hwnd, &pt)) {
+                    float clx = U(pt.x), cly = U(pt.y);
+                    if (g_R.regionCanvas.Contains(clx, cly)) {
+                        SetCursor(LoadCursorW(nullptr, CanvasCursorId(clx, cly)));
+                        return TRUE;
+                    }
+                }
+            }
             SetCursor(LoadCursorW(nullptr, (g_hover != CTL_NONE || g_drag != CTL_NONE) ? IDC_HAND : IDC_ARROW));
             return TRUE;
         }
@@ -1457,20 +5185,28 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_MOUSEMOVE: {
         if (!g_trackingMouse) {
-            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+            TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
             TrackMouseEvent(&tme);
             g_trackingMouse = true;
         }
         float lx = U((short)LOWORD(lp));
         float ly = U((short)HIWORD(lp));
+        g_canvasMouseLx = lx;
+        g_canvasMouseLy = ly;
+        bool wasIn = g_canvasMouseIn;
+        g_canvasMouseIn = (g_activeTab == 2 && g_R.regionCanvas.Contains(lx, ly));
         if (g_drag != CTL_NONE) {
-            UpdateSliderFromX(g_drag, lx, true);
+            if (g_drag == CTL_CANVAS) CanvasMouseMove(lx, ly);
+            else UpdateSliderFromX(g_drag, SliderInputX(g_drag, lx), true);
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
         ControlId h = HitTest(lx, ly);
-        if (h != g_hover) {
+        int hoverCode = -1;
+        if (g_activeTab == 2 && h == CTL_CANVAS) hoverCode = CanvasHoverCode(lx, ly);
+        if (h != g_hover || hoverCode != g_canvasHoverCode || (IsBrushTool() && (g_canvasMouseIn || wasIn))) {
             g_hover = h;
+            g_canvasHoverCode = hoverCode;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
@@ -1478,8 +5214,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_MOUSELEAVE:
         g_trackingMouse = false;
-        if (g_hover != CTL_NONE) {
+        if (g_hover != CTL_NONE || g_canvasHoverCode != -1 || g_canvasMouseIn) {
             g_hover = CTL_NONE;
+            g_canvasHoverCode = -1;
+            g_canvasMouseIn = false;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
@@ -1490,13 +5228,28 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ControlId hit = HitTest(lx, ly);
         switch (hit) {
         case CTL_TAB_HDR:
-            if (g_activeTab != 0) { g_activeTab = 0; g_hover = CTL_NONE; InvalidateRect(hwnd, nullptr, FALSE); }
+            if (g_activeTab != 0) {
+                g_activeTab = 0; g_hover = CTL_NONE; g_canvasHoverCode = -1; g_canvasMouseIn = false;
+                ResizePanelForTab(hwnd);
+            }
             break;
         case CTL_TAB_POST:
-            if (g_activeTab != 1) { g_activeTab = 1; g_hover = CTL_NONE; InvalidateRect(hwnd, nullptr, FALSE); }
+            if (g_activeTab != 1) {
+                g_activeTab = 1; g_hover = CTL_NONE; g_canvasHoverCode = -1; g_canvasMouseIn = false;
+                ResizePanelForTab(hwnd);
+            }
+            break;
+        case CTL_TAB_REGION:
+            if (g_activeTab != 2) {
+                g_activeTab = 2; g_hover = CTL_NONE; g_canvasHoverCode = -1; g_canvasMouseIn = false;
+                EnsureRegions();
+                EnsureBrushLoaded();
+                EnsureWallpaperBackdrop();
+                ResizePanelForTab(hwnd);
+            }
             break;
 
-        // Tab 0
+        // Tab 0: HDR Basic (unchanged behaviour)
         case CTL_TOGGLE_HDR:
             g_cfg.hdrEnabled = !g_cfg.hdrEnabled;
             SaveCurrentSettings();
@@ -1521,7 +5274,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case CTL_SLIDER_LUT_STR:
             g_drag = hit;
             SetCapture(hwnd);
-            UpdateSliderFromX(hit, lx, true);
+            UpdateSliderFromX(hit, SliderInputX(hit, lx), true);
             InvalidateRect(hwnd, nullptr, FALSE);
             break;
         case CTL_AUTO_MG:
@@ -1561,7 +5314,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             break;
 
-        // Tab 1: Post-Processing
+        // Tab 1: Post-Processing (unchanged behaviour)
         case CTL_TOGGLE_POST:
             g_cfg.postEnabled = !g_cfg.postEnabled;
             SaveCurrentSettings();
@@ -1591,13 +5344,335 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ShowToast(hwnd, L"✓ 已清除 3D LUT");
             break;
 
+        // ================= Tab 2: Region HDR Studio =================
+        case CTL_REG_BASE_SDR:
+            if (g_cfg.regionBaseHdr) {
+                g_cfg.regionBaseHdr = false;
+                g_cfg.regionEnabled = true;
+                SaveCurrentSettings();
+                ShowToast(hwnd, L"✓ 未选中区域：保持原生 SDR");
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            break;
+        case CTL_REG_BASE_HDR:
+            if (!g_cfg.regionBaseHdr) {
+                g_cfg.regionBaseHdr = true;
+                g_cfg.regionEnabled = true;
+                SaveCurrentSettings();
+                ShowToast(hwnd, L"✓ 未选中区域：全屏开启 HDR");
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            break;
+        case CTL_REG_BORDER:
+            g_cfg.regionShowBorder = !g_cfg.regionShowBorder;
+            SaveCurrentSettings();
+            ShowToast(hwnd, g_cfg.regionShowBorder ? L"✓ 已在壁纸上显示分色轮廓线" : L"已隐藏壁纸轮廓线");
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        case CTL_CHIP_SHOW_BG:
+            g_showCanvasBg = !g_showCanvasBg;
+            if (g_showCanvasBg) EnsureWallpaperBackdrop();
+            ShowToast(hwnd, g_showCanvasBg ? L"✓ 已显示壁纸画布底图" : L"已切换为纯网格画布");
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        case CTL_BTN_GRAB_DESKTOP:
+            if (CaptureDesktopBackdrop(hwnd)) {
+                ShowToast(hwnd, L"✓ 已抓取当前桌面作为 1:1 画布底图");
+            } else {
+                ShowToast(hwnd, L"抓取桌面底图失败");
+            }
+            break;
+        case CTL_TOGGLE_REGION:
+            g_cfg.regionEnabled = !g_cfg.regionEnabled;
+            SaveCurrentSettings();
+            ShowToast(hwnd, g_cfg.regionEnabled ? L"✓ 已启用自定义区域 HDR" : L"已关闭自定义区域 HDR");
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        case CTL_TOOL_0: // 选择
+            g_regionTool = TOOL_SELECT;
+            g_inspTab = 0;
+            g_canvasHoverCode = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        case CTL_TOOL_1: // 矩形
+        case CTL_TOOL_2: // 椭圆
+        case CTL_TOOL_3: // 渐变
+        case CTL_TOOL_4: { // 多边形
+            int sh = (int)hit - (int)CTL_TOOL_1;
+            g_regionTool = TOOL_RECT + sh;
+            g_inspTab = 0;
+            EnsureRegions();
+            if (g_cfg.regions[g_activeRegion].shape != sh) {
+                SetActiveRegionShape(sh);
+                g_cfg.regionEnabled = true;
+                SaveCurrentSettings();
+                ShowToast(hwnd, std::wstring(L"✓ 当前层已切换为：") + ShapeName(sh));
+            }
+            g_canvasHoverCode = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        }
+        case CTL_TOOL_5: // 点亮笔
+        case CTL_TOOL_6: // 排除笔
+        case CTL_TOOL_7: { // 橡皮
+            int bm = (int)hit - (int)CTL_TOOL_5;
+            g_regionTool = TOOL_BRUSH_HDR + bm;
+            g_brushMode = bm;
+            g_inspTab = 3;
+            g_canvasHoverCode = -1;
+            EnsureBrushLoaded();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        }
+        case CTL_BTN_SCREEN_DRAW: {
+            EnsureRegions();
+            int tool = OT_RECT;
+            if (IsBrushTool()) {
+                tool = OT_BRUSH;
+            } else {
+                int sh = g_cfg.regions[g_activeRegion].shape;
+                tool = sh == 1 ? OT_ELLIPSE : (sh == 2 ? OT_GRADIENT : (sh == 3 ? OT_POLYGON : OT_RECT));
+            }
+            if (!StartRegionOverlay(hwnd, tool)) ShowToast(hwnd, L"无法启动屏幕绘制");
+            break;
+        }
+        case CTL_BTN_RESET_REGION:
+            ResetRegionLayers();
+            g_regionTool = TOOL_SELECT;
+            g_inspTab = 0;
+            g_canvasHoverCode = -1;
+            SaveCurrentSettings();
+            ShowToast(hwnd, L"✓ 已重置为默认单层左半屏选区");
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        case CTL_LAYER_0:
+        case CTL_LAYER_1:
+        case CTL_LAYER_2:
+        case CTL_LAYER_3:
+        case CTL_LAYER_4:
+        case CTL_LAYER_5:
+        case CTL_LAYER_6:
+        case CTL_LAYER_7: {
+            int idx = (int)hit - (int)CTL_LAYER_0;
+            if (idx >= 0 && idx < RegionCount() && idx < (int)g_cfg.regions.size()) {
+                g_activeRegion = idx;
+                if (IsBrushTool()) { g_regionTool = TOOL_SELECT; g_inspTab = 0; }
+                g_canvasHoverCode = -1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            break;
+        }
+        case CTL_LAYER_DEL_0:
+        case CTL_LAYER_DEL_1:
+        case CTL_LAYER_DEL_2:
+        case CTL_LAYER_DEL_3:
+        case CTL_LAYER_DEL_4:
+        case CTL_LAYER_DEL_5:
+        case CTL_LAYER_DEL_6:
+        case CTL_LAYER_DEL_7: {
+            int idx = (int)hit - (int)CTL_LAYER_DEL_0;
+            if (DeleteRegionAt(idx)) {
+                g_canvasHoverCode = -1;
+                SaveCurrentSettings();
+                ShowToast(hwnd, L"✓ 已删除图层");
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            break;
+        }
+        case CTL_BTN_ADD_LAYER:
+            if (AddRegionLayer()) {
+                if (IsBrushTool()) { g_regionTool = TOOL_SELECT; g_inspTab = 0; }
+                SaveCurrentSettings();
+                ShowToast(hwnd, L"✓ 已添加新区域图层并置顶");
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else {
+                ShowToast(hwnd, L"最多支持 8 个共存图层");
+            }
+            break;
+        case CTL_BTN_DUP_LAYER:
+            if (DuplicateActiveRegion()) {
+                if (IsBrushTool()) { g_regionTool = TOOL_SELECT; g_inspTab = 0; }
+                SaveCurrentSettings();
+                ShowToast(hwnd, L"✓ 已复制当前图层");
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else {
+                ShowToast(hwnd, L"最多支持 8 个共存图层");
+            }
+            break;
+        case CTL_BTN_DEL_LAYER:
+            if (DeleteActiveRegion()) {
+                g_canvasHoverCode = -1;
+                SaveCurrentSettings();
+                ShowToast(hwnd, L"✓ 已删除当前选中图层");
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else {
+                ShowToast(hwnd, L"至少保留 1 个图层");
+            }
+            break;
+        case CTL_BTN_LAYER_UP:
+            if (MoveActiveLayer(1)) {
+                g_canvasHoverCode = -1;
+                SaveCurrentSettings();
+                ShowToast(hwnd, L"✓ 图层已上移（优先覆盖下层）");
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            break;
+        case CTL_BTN_LAYER_DOWN:
+            if (MoveActiveLayer(-1)) {
+                g_canvasHoverCode = -1;
+                SaveCurrentSettings();
+                ShowToast(hwnd, L"✓ 图层已下移");
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            break;
+        case CTL_CANVAS:
+            CanvasMouseDown(hwnd, lx, ly, false);
+            break;
+        case CTL_TPL_SPLIT:
+        case CTL_TPL_GLOW:
+        case CTL_TPL_SKY:
+        case CTL_TPL_EYE: {
+            const int t = (int)hit - (int)CTL_TPL_SPLIT;
+            ApplySceneTemplate(t);
+            if (IsBrushTool()) { g_regionTool = TOOL_SELECT; g_inspTab = 0; }
+            g_canvasHoverCode = -1;
+            SaveCurrentSettings();
+            static const wchar_t* kTplToast[4] = {
+                L"✓ 已应用：左右对比模板", L"✓ 已应用：仅亮部发光（高光自发光）",
+                L"✓ 已应用：顶部天空渐变", L"✓ 已应用：护眼避让桌面图标"
+            };
+            ShowToast(hwnd, kTplToast[ClampI(t, 0, 3)]);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        }
+        case CTL_MODE_0:
+        case CTL_MODE_1:
+        case CTL_MODE_2: {
+            int m = (int)hit - (int)CTL_MODE_0;
+            SetActiveLayerMode(m);
+            g_cfg.regionEnabled = true;
+            SaveCurrentSettings();
+            ShowToast(hwnd, std::wstring(L"✓ 当前层效果：") + ModeNameLong(m));
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        }
+        case CTL_GRAD_UP:
+        case CTL_GRAD_DOWN:
+        case CTL_GRAD_RIGHT:
+        case CTL_GRAD_DIAG: {
+            EnsureRegions();
+            if (g_cfg.regions[g_activeRegion].shape == 2) {
+                int d = (int)hit - (int)CTL_GRAD_UP;
+                SetActiveGradientDir(d);
+                g_cfg.regionEnabled = true;
+                SaveCurrentSettings();
+                static const wchar_t* kDirToast[4] = {
+                    L"✓ 渐变方向：上 → 下", L"✓ 渐变方向：下 → 上",
+                    L"✓ 渐变方向：左 → 右", L"✓ 渐变方向：斜向 45°"
+                };
+                ShowToast(hwnd, kDirToast[ClampI(d, 0, 3)]);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            break;
+        }
+        case CTL_GRAD_INVERT:
+            EnsureRegions();
+            if (g_cfg.regions[g_activeRegion].shape == 2) {
+                InvertActiveGradient();
+                g_cfg.regionEnabled = true;
+                SaveCurrentSettings();
+                ShowToast(hwnd, L"✓ 已反转渐变方向（起点 ↔ 终点）");
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            break;
+        case CTL_POLY_TRI:
+        case CTL_POLY_DIAMOND:
+        case CTL_POLY_HEX: {
+            int k = (int)hit - (int)CTL_POLY_TRI;
+            EnsureRegions();
+            SetActivePolygonPreset(k);
+            g_cfg.regionEnabled = true;
+            g_canvasHoverCode = -1;
+            SaveCurrentSettings();
+            ShowToast(hwnd, k == 0 ? L"✓ 已生成三角形" : (k == 1 ? L"✓ 已生成菱形" : L"✓ 已生成六边形"));
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        }
+        case CTL_BTN_POLY_PICK:
+            if (!StartRegionOverlay(hwnd, OT_POLYGON)) ShowToast(hwnd, L"无法启动屏幕打点");
+            break;
+        case CTL_TOGGLE_HUE: {
+            EnsureRegions();
+            HdrRegion& a = g_cfg.regions[g_activeRegion];
+            a.hueEnabled = !a.hueEnabled;
+            g_cfg.regionEnabled = true;
+            SaveCurrentSettings();
+            ShowToast(hwnd, a.hueEnabled ? L"✓ 已开启色相锁定" : L"已关闭色相锁定");
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        }
+        case CTL_TOGGLE_BRUSH_ENABLED: {
+            if (!g_cfg.regionBrushEnabled) {
+                EnsureBrushLoaded();
+                if (!WriteMaskAndCommit(g_brushMask, false)) {
+                    ShowToast(hwnd, L"写入画笔蒙版失败，请检查磁盘/权限后重试");
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    break;
+                }
+                g_cfg.regionBrushEnabled = true;
+                g_cfg.regionEnabled = true;
+            } else {
+                g_cfg.regionBrushEnabled = false;
+            }
+            SaveCurrentSettings();
+            ShowToast(hwnd, g_cfg.regionBrushEnabled ? L"✓ 已启用画笔蒙版" : L"已关闭画笔蒙版");
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        }
+        case CTL_BTN_FULLSCREEN_BRUSH:
+            EnsureBrushLoaded();
+            if (!StartRegionOverlay(hwnd, OT_BRUSH)) ShowToast(hwnd, L"无法启动全屏涂抹");
+            break;
+        case CTL_BTN_CLEAR_BRUSH: {
+            bool ok = ClearBrushMask();
+            ShowToast(hwnd, ok ? L"✓ 已清空所有画笔笔迹" : L"写入画笔蒙版失败");
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        }
+        case CTL_BRUSH_MODE_0:
+        case CTL_BRUSH_MODE_1:
+        case CTL_BRUSH_MODE_2:
+            g_brushMode = (int)hit - (int)CTL_BRUSH_MODE_0;
+            g_regionTool = TOOL_BRUSH_HDR + g_brushMode;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        case CTL_SLIDER_STRENGTH:
+        case CTL_SLIDER_FEATHER:
+        case CTL_SLIDER_RADIUS:
+        case CTL_SLIDER_ANGLE:
+        case CTL_SLIDER_LUMA:
+        case CTL_SLIDER_HUE_CENTER:
+        case CTL_SLIDER_HUE_RANGE:
+        case CTL_SLIDER_BRUSH_SIZE:
+        case CTL_SLIDER_BRUSH_FEATHER:
+        case CTL_SLIDER_BRUSH_STRENGTH:
+        case CTL_SLIDER_BRUSH_LUMA:
+            if (g_cfg.regions.empty()) { NormalizeRegions(g_cfg.regions); ClampActiveRegion(); }
+            g_drag = hit;
+            SetCapture(hwnd);
+            UpdateSliderFromX(hit, lx, true);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+
         // Footer
         case CTL_BTN_REPAIR:
             RunRepair(hwnd);
             break;
         case CTL_BTN_SAVE:
+            EnsureRegions();
             SaveCurrentSettings();
             ShowToast(hwnd, g_wpHasProfile ? L"✓ 已保存（当前壁纸独立配置）" : L"✓ 已保存并即时生效");
+            InvalidateRect(hwnd, nullptr, FALSE);
             break;
         case CTL_BTN_CLOSE:
             DestroyWindow(hwnd);
@@ -1609,7 +5684,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_LBUTTONUP:
-        if (g_drag != CTL_NONE) {
+        if (g_drag == CTL_CANVAS) {
+            CanvasMouseUp(hwnd);
+        } else if (g_drag != CTL_NONE) {
             ReleaseCapture();
             SaveCurrentSettings();
             g_drag = CTL_NONE;
@@ -1617,14 +5694,65 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
 
+    case WM_RBUTTONDOWN: {
+        float lx = U((short)LOWORD(lp));
+        float ly = U((short)HIWORD(lp));
+        if (g_activeTab == 2 && g_drag == CTL_NONE) {
+            ControlId hit = HitTest(lx, ly);
+            if (hit == CTL_CANVAS) CanvasMouseDown(hwnd, lx, ly, true);
+        }
+        return 0;
+    }
+
+    case WM_RBUTTONUP:
+        if (g_drag == CTL_CANVAS) CanvasMouseUp(hwnd);
+        return 0;
+
+    case WM_MOUSEWHEEL:
+        if (g_activeTab == 2 && IsBrushTool() && g_drag == CTL_NONE) {
+            POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+            ScreenToClient(hwnd, &pt);
+            float clx = U(pt.x), cly = U(pt.y);
+            if (g_R.regionCanvas.Contains(clx, cly)) {
+                int delta = GET_WHEEL_DELTA_WPARAM(wp);
+                if (delta != 0) {
+                    int step = (std::max)(1, g_brushRadius / 10);
+                    g_brushRadius = ClampI(g_brushRadius + (delta > 0 ? step : -step), 4, 120);
+                    ShowToast(hwnd, L"笔刷大小 " + std::to_wstring(g_brushRadius) + L" px");
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                return 0;
+            }
+        }
+        break;
+
+    case WM_KEYDOWN:
+        if (g_activeTab == 2 && !IsBrushTool() && wp == VK_DELETE && g_drag == CTL_NONE) {
+            if (DeleteActiveRegion()) {
+                g_canvasHoverCode = -1;
+                SaveCurrentSettings();
+                ShowToast(hwnd, L"✓ 已删除当前选中图层");
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else {
+                ShowToast(hwnd, L"至少保留 1 个图层");
+            }
+            return 0;
+        }
+        break;
+
     case WM_DESTROY:
         KillTimer(hwnd, 1);
+        if (g_overlay) {
+            CloseOverlay(false, L"", false);
+        }
+        ReleaseWallpaperBackdrop();
         PostQuitMessage(0);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+#ifndef RTX_PANEL_TEST
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     typedef BOOL(WINAPI* PFN_SetDpiCtx)(DPI_AWARENESS_CONTEXT);
     if (HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
@@ -1679,3 +5807,4 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     CoUninitialize();
     return 0;
 }
+#endif

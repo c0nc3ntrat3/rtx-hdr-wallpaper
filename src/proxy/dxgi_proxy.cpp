@@ -21,9 +21,15 @@
 #include <cstdarg>
 #include <cmath>
 #include <cstring>
+#include <cctype>
+#include <cerrno>
+#include <cfloat>
+#include <cstddef>
+#include <cstdlib>
 #include <string>
 #include <vector>
 #include <mutex>
+#include <algorithm>
 #include "sc_wrapper.h"
 #include "ngx_hdr.h"
 
@@ -45,6 +51,7 @@ static bool g_enabled = true;
 static bool g_hdr10 = false;
 static bool g_factoryHooked = false;
 static double g_windowsSdrWhiteNits = 200.0;
+static bool g_windowsHdrEnabled = true;
 
 typedef HRESULT(STDMETHODCALLTYPE* PFN_CreateSwapChain)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
 typedef HRESULT(STDMETHODCALLTYPE* PFN_CreateSwapChainForHwnd)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
@@ -107,28 +114,76 @@ static std::string ReadFileA(const std::wstring& path) {
     return out;
 }
 
-static void QueryWindowsSdrWhite() {
+static void QueryWindowsDisplayState(bool logChanges) {
     UINT32 pathCount = 0, modeCount = 0;
-    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS) return;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS || pathCount == 0) return;
     std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
     std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
     if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) != ERROR_SUCCESS) return;
-    double bestWhite = 0.0;
+
+    // Prefer the primary monitor (source position 0,0) so a secondary monitor's HDR state doesn't skew the primary wallpaper.
+    UINT32 chosen = 0;
     for (UINT32 i = 0; i < pathCount; i++) {
+        UINT32 smIdx = paths[i].sourceInfo.modeInfoIdx;
+        if (smIdx < modeCount && modes[smIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+            const POINTL& pos = modes[smIdx].sourceMode.position;
+            if (pos.x == 0 && pos.y == 0) { chosen = i; break; }
+        }
+    }
+
+    bool hdrOn = g_windowsHdrEnabled;
+    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO adv{};
+    adv.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+    adv.header.size = sizeof(adv);
+    adv.header.adapterId = paths[chosen].targetInfo.adapterId;
+    adv.header.id = paths[chosen].targetInfo.id;
+    if (DisplayConfigGetDeviceInfo(&adv.header) == ERROR_SUCCESS) {
+        hdrOn = (adv.advancedColorEnabled != 0);
+    }
+
+    double sdrWhite = hdrOn ? g_windowsSdrWhiteNits : 80.0;
+    if (hdrOn) {
         DISPLAYCONFIG_SDR_WHITE_LEVEL w{};
         w.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
         w.header.size = sizeof(w);
-        w.header.adapterId = paths[i].targetInfo.adapterId;
-        w.header.id = paths[i].targetInfo.id;
+        w.header.adapterId = paths[chosen].targetInfo.adapterId;
+        w.header.id = paths[chosen].targetInfo.id;
         if (DisplayConfigGetDeviceInfo(&w.header) == ERROR_SUCCESS && w.SDRWhiteLevel) {
-            double nits = w.SDRWhiteLevel * 80.0 / 1000.0;
-            if (nits > bestWhite) bestWhite = nits;
+            sdrWhite = w.SDRWhiteLevel * 80.0 / 1000.0;
         }
+        if (sdrWhite < 80.0) sdrWhite = 80.0;
+    } else {
+        // In Windows SDR mode, scRGB 1.0 == 100% SDR white (80 nits reference).
+        sdrWhite = 80.0;
     }
-    if (bestWhite > 0.0) g_windowsSdrWhiteNits = bestWhite;
+
+    bool changed = (hdrOn != g_windowsHdrEnabled) || (fabs(sdrWhite - g_windowsSdrWhiteNits) > 0.5);
+    g_windowsHdrEnabled = hdrOn;
+    g_windowsSdrWhiteNits = sdrWhite;
+    if (logChanges && changed) {
+        HdrLog("display state changed: winHdr=%d sdrWhite=%.1f nits", g_windowsHdrEnabled ? 1 : 0, g_windowsSdrWhiteNits);
+    }
 }
 
 // ---------------------------------------------------------------- Config hot-reload
+struct HdrRegion {
+    float x = 0.0f, y = 0.0f, w = 0.5f, h = 1.0f;
+    // v2 layer fields. All *Pct values are in config percent units and are
+    // converted to cbuffer units when RegionP is packed.
+    int mode = 0;          // 0 = HDR enhance, 1 = SDR exclude, 2 = eye-care dim
+    int shape = 0;         // 0 = rounded/rotated rect, 1 = ellipse, 2 = linear gradient, 3 = polygon
+    float angle = 0.0f;    // degrees [-180, 180]
+    float radius = 0.0f;   // percent [0, 100] (100 = capsule)
+    float feather = 0.0f;  // percent [0, 20]
+    bool featherInherit = true; // true => inherit top-level legacy regionFeather
+    float strength = 100.0f; // percent; range depends on mode (150 / 100 / 80)
+    float lumaMin = 0.0f;  // percent [0, 95]
+    int hueEnabled = 0;
+    float hueCenter = 180.0f; // degrees [0, 360]
+    float hueRange = 35.0f;   // degrees [5, 90]
+    std::vector<float> pts; // flat x,y pairs in normalized UV, 3..12 points
+};
+
 struct Params {
     int hdrEnabled = 1;
     int wpHdrEnabled = 1;
@@ -145,7 +200,46 @@ struct Params {
     int skinProtect = 1;           // 0 or 1
     std::string lutPath;           // UTF-8 path to .cube 3D LUT
     double lutStrength = 100.0;    // 0..100
+
+    // Custom region HDR parameters (shared schema with config.json / wallpaper-profiles.json)
+    // v2 layered engine. regionInvert / regionFeather are legacy v1 fields that
+    // are only used for config migration and as the default per-layer feather.
+    int regionEnabled = 0;
+    int regionBaseHdr = 0;         // 0 = native SDR base, 1 = global HDR base
+    int regionInvert = 0;          // legacy v1 flag (migration only)
+    double regionFeather = 3.0;    // legacy top-level default feather, 0..20 (% of screen height)
+    int regionShowBorder = 0;
+    int regionBrushEnabled = 0;
+    double regionBrushStrength = 100.0; // 0..150 (%)
+    double regionBrushLumaMin = 0.0;    // 0..95 (%) 0 = gate off
+    std::string regionMaskFile;    // safe basename under DataDir\masks
+    int regionMaskRev = 0;         // bumped by the panel to trigger a mask reload
+    std::vector<HdrRegion> regions; // 1..8 layers bottom->top; empty => default left half (v1 fallback)
 };
+
+// RegionP constant buffer: exactly 83 float4 = 1,328 bytes in the HLSL order.
+struct alignas(16) RegionCB {
+    float meta[4];        // float4 slot 0
+    float screen[4];      // slot 1
+    float brush[4];       // slot 2
+    float rects[8][4];    // slots 3..10
+    float style[8][4];    // slots 11..18
+    float effect[8][4];   // slots 19..26
+    float hue[8][4];      // slots 27..34
+    float polyPts[48][4]; // slots 35..82 (96 vertex slots, 2 per float4)
+};
+static_assert(sizeof(RegionCB) == 1328, "RegionP must be 1328 bytes");
+static_assert(sizeof(RegionCB) == 83 * 16, "RegionP must be 83 float4");
+static_assert(offsetof(RegionCB, meta) == 0 * 16, "g_regMeta slot");
+static_assert(offsetof(RegionCB, screen) == 1 * 16, "g_regScreen slot");
+static_assert(offsetof(RegionCB, brush) == 2 * 16, "g_regBrush slot");
+static_assert(offsetof(RegionCB, rects) == 3 * 16, "g_regRects base slot");
+static_assert(offsetof(RegionCB, style) == 11 * 16, "g_regStyle base slot");
+static_assert(offsetof(RegionCB, effect) == 19 * 16, "g_regEffect base slot");
+static_assert(offsetof(RegionCB, hue) == 27 * 16, "g_regHue base slot");
+static_assert(offsetof(RegionCB, polyPts) == 35 * 16, "g_regPolyPts base slot");
+static_assert(sizeof(RegionCB::rects) == 8 * 16, "8 region rects");
+static_assert(sizeof(RegionCB::polyPts) == 48 * 16, "96 packed vertices");
 
 static Params g_params;
 static ULONGLONG g_paramsStamp = 0;
@@ -157,55 +251,281 @@ static std::string CurrentWallpaperId(const wchar_t* weDir);
 static int LookupWallpaper(const std::string& id);
 static std::string ExtractBraceBlock(const std::string& s, size_t openBrace);
 
-static bool ReadJsonBool(const std::string& s, const char* key, int& out) {
+static bool IsJsonWs(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+// Returns the index right after the ':' that follows "key", or npos. Verifies
+// that the key token is followed by optional whitespace and a colon, so e.g.
+// "regionBaseHdrFoo" or a key inside a string value is not mistaken for "key".
+static size_t FindJsonKeyColon(const std::string& s, const char* key) {
     std::string k = std::string("\"") + key + "\"";
-    size_t i = s.find(k);
+    size_t pos = 0;
+    while ((pos = s.find(k, pos)) != std::string::npos) {
+        size_t i = pos + k.size();
+        while (i < s.size() && IsJsonWs(s[i])) i++;
+        if (i < s.size() && s[i] == ':') return i + 1;
+        pos = i;
+    }
+    return std::string::npos;
+}
+
+static bool HasJsonKey(const std::string& s, const char* key) {
+    return FindJsonKeyColon(s, key) != std::string::npos;
+}
+
+static bool ReadJsonBool(const std::string& s, const char* key, int& out) {
+    size_t i = FindJsonKeyColon(s, key);
     if (i == std::string::npos) return false;
-    i = s.find(':', i + k.size());
-    if (i == std::string::npos) return false;
-    i++;
-    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
-    if (i < s.size()) {
-        if (s[i] == 't' || s[i] == 'T' || s[i] == '1') { out = 1; return true; }
-        if (s[i] == 'f' || s[i] == 'F' || s[i] == '0') { out = 0; return true; }
+    while (i < s.size() && IsJsonWs(s[i])) i++;
+    if (i >= s.size()) return false;
+    auto wordAt = [&](const char* word) -> bool {
+        size_t n = strlen(word);
+        if (i + n > s.size()) return false;
+        for (size_t q = 0; q < n; q++)
+            if (tolower((unsigned char)s[i + q]) != (unsigned char)word[q]) return false;
+        return (i + n >= s.size()) || !isalnum((unsigned char)s[i + n]);
+    };
+    if (wordAt("true")) { out = 1; return true; }
+    if (wordAt("false")) { out = 0; return true; }
+    if (s[i] == '1' || s[i] == '0') {
+        const char next = (i + 1 < s.size()) ? s[i + 1] : '\0';
+        if (next == '\0' || !isalnum((unsigned char)next) && next != '.') { out = (s[i] == '1') ? 1 : 0; return true; }
     }
     return false;
 }
 
+// Strict number read: finite only, must be a complete numeric token. A missing
+// or non-finite value returns false so the caller keeps its sanitized default.
 static bool ReadJsonNumber(const std::string& s, const char* key, double& out) {
-    std::string k = std::string("\"") + key + "\"";
-    size_t p = s.find(k);
+    size_t p = FindJsonKeyColon(s, key);
     if (p == std::string::npos) return false;
-    p = s.find(':', p + k.size());
-    if (p == std::string::npos) return false;
-    out = atof(s.c_str() + p + 1);
+    while (p < s.size() && IsJsonWs(s[p])) p++;
+    if (p >= s.size()) return false;
+    const char* start = s.c_str() + p;
+    char* end = nullptr;
+    errno = 0;
+    const double v = strtod(start, &end);
+    if (end == start || errno == ERANGE || !std::isfinite(v)) return false;
+    if (*end != '\0' && *end != ',' && *end != '}' && *end != ']' && !IsJsonWs(*end)) return false;
+    out = v;
     return true;
 }
 
 static bool ReadJsonString(const std::string& s, const char* key, std::string& out) {
-    std::string k = std::string("\"") + key + "\"";
-    size_t i = s.find(k);
+    size_t i = FindJsonKeyColon(s, key);
     if (i == std::string::npos) return false;
-    i = s.find(':', i + k.size());
-    if (i == std::string::npos) return false;
-    size_t q1 = s.find('"', i + 1);
-    if (q1 == std::string::npos) return false;
+    while (i < s.size() && IsJsonWs(s[i])) i++;
+    if (i >= s.size() || s[i] != '"') return false;
     std::string res;
-    for (size_t p = q1 + 1; p < s.size(); p++) {
-        if (s[p] == '\\' && p + 1 < s.size()) {
+    for (size_t p = i + 1; p < s.size(); p++) {
+        char c = s[p];
+        if (c == '\\' && p + 1 < s.size()) {
             char nxt = s[++p];
-            if (nxt == 'n') res.push_back('\n');
-            else if (nxt == 'r') res.push_back('\r');
-            else if (nxt == 't') res.push_back('\t');
-            else res.push_back(nxt);
-        } else if (s[p] == '"') {
+            switch (nxt) {
+            case 'n': res.push_back('\n'); break;
+            case 'r': res.push_back('\r'); break;
+            case 't': res.push_back('\t'); break;
+            case 'b': res.push_back('\b'); break;
+            case 'f': res.push_back('\f'); break;
+            case '"': res.push_back('"'); break;
+            case '\\': res.push_back('\\'); break;
+            case '/': res.push_back('/'); break;
+            default: res.push_back(nxt); break;
+            }
+        } else if (c == '"') {
             out = res;
             return true;
         } else {
-            res.push_back(s[p]);
+            res.push_back(c);
         }
     }
     return false;
+}
+
+// Double -> float with saturation to the finite float range (so a huge finite
+// JSON number is clamped by the sanitizer instead of turning into +inf).
+static float ClampToFloat(double v, float fallback) {
+    if (!std::isfinite(v)) return fallback;
+    if (v > (double)FLT_MAX) return FLT_MAX;
+    if (v < -(double)FLT_MAX) return -FLT_MAX;
+    return (float)v;
+}
+
+// Round-to-nearest and clamp in the double domain *before* any integer cast, so
+// huge finite JSON numbers (e.g. 1e100) can never trigger float->int UB.
+static int ClampRoundToInt(double v, int lo, int hi) {
+    if (!std::isfinite(v) || v <= (double)lo) return lo;
+    if (v >= (double)hi) return hi;
+    return (int)std::floor(v + 0.5); // safe: lo < v < hi and hi is small
+}
+
+// Clamp a parsed region into the valid v2 ranges. Non-finite numeric values fall
+// back to neutral defaults; finite out-of-range values are clamped.
+//   shape 0/1/3: w,h in [0.02,1] and x+w<=1, y+h<=1 (shape 3 keeps the bbox but
+//                geometry comes from pts)
+//   shape 2 (gradient): (x,y)=p0, (w,h)=p1; all four only clamped to [0,1]
+//                (direction is free, x+w<=1 is NOT enforced)
+static HdrRegion SanitizeHdrRegion(const HdrRegion& in) {
+    auto fin = [](float v, float fb) { return std::isfinite(v) ? v : fb; };
+    auto cl = [](float v, float lo, float hi) { return (std::max)(lo, (std::min)(hi, v)); };
+    HdrRegion r = in;
+
+    r.mode = (std::max)(0, (std::min)(2, r.mode));
+    r.shape = (std::max)(0, (std::min)(3, r.shape));
+
+    r.x = cl(fin(r.x, 0.0f), 0.0f, 1.0f);
+    r.y = cl(fin(r.y, 0.0f), 0.0f, 1.0f);
+    if (r.shape == 2) {
+        r.w = cl(fin(r.w, 0.5f), 0.0f, 1.0f);
+        r.h = cl(fin(r.h, 1.0f), 0.0f, 1.0f);
+    } else {
+        r.w = cl(fin(r.w, 0.5f), 0.02f, 1.0f);
+        r.h = cl(fin(r.h, 1.0f), 0.02f, 1.0f);
+        r.x = (std::max)(0.0f, (std::min)(r.x, 1.0f - r.w));
+        r.y = (std::max)(0.0f, (std::min)(r.y, 1.0f - r.h));
+    }
+
+    r.angle = cl(fin(r.angle, 0.0f), -180.0f, 180.0f);
+    r.radius = cl(fin(r.radius, 0.0f), 0.0f, 100.0f);
+    if (r.featherInherit || !std::isfinite(r.feather)) {
+        r.featherInherit = true;
+        r.feather = 0.0f;
+    } else {
+        r.feather = cl(r.feather, 0.0f, 20.0f);
+    }
+    const float maxStrength = (r.mode == 0) ? 150.0f : (r.mode == 1) ? 100.0f : 80.0f;
+    r.strength = cl(fin(r.strength, 100.0f), 0.0f, maxStrength);
+    r.lumaMin = cl(fin(r.lumaMin, 0.0f), 0.0f, 95.0f);
+    r.hueEnabled = r.hueEnabled ? 1 : 0;
+    r.hueCenter = cl(fin(r.hueCenter, 180.0f), 0.0f, 360.0f);
+    r.hueRange = cl(fin(r.hueRange, 35.0f), 5.0f, 90.0f);
+
+    // Polygon vertices: flat x,y UV pairs; drop non-finite pairs, clamp to [0,1],
+    // truncate to 12. A polygon with fewer than 3 valid points falls back to a
+    // 4-point diamond inscribed in the (already sanitized) bounding box.
+    std::vector<float> pts;
+    pts.reserve(24);
+    for (size_t i = 0; i + 1 < r.pts.size() && pts.size() < 24; i += 2) {
+        const float px = r.pts[i], py = r.pts[i + 1];
+        if (!std::isfinite(px) || !std::isfinite(py)) continue;
+        pts.push_back(cl(px, 0.0f, 1.0f));
+        pts.push_back(cl(py, 0.0f, 1.0f));
+    }
+    if (r.shape == 3 && pts.size() < 6) {
+        pts.clear();
+        const float dx[4] = { 0.5f, 1.0f, 0.5f, 0.0f };
+        const float dy[4] = { 0.0f, 0.5f, 1.0f, 0.5f };
+        for (int i = 0; i < 4; i++) {
+            pts.push_back(cl(r.x + r.w * dx[i], 0.0f, 1.0f));
+            pts.push_back(cl(r.y + r.h * dy[i], 0.0f, 1.0f));
+        }
+    }
+    r.pts.swap(pts);
+    return r;
+}
+
+static size_t FindMatchingBracket(const std::string& s, size_t openPos) {
+    if (openPos >= s.size() || s[openPos] != '[') return std::string::npos;
+    int depth = 0;
+    bool inStr = false;
+    for (size_t i = openPos; i < s.size(); i++) {
+        char c = s[i];
+        if (inStr) {
+            if (c == '\\' && i + 1 < s.size()) { i++; continue; }
+            if (c == '"') inStr = false;
+        } else {
+            if (c == '"') inStr = true;
+            else if (c == '[') depth++;
+            else if (c == ']') {
+                depth--;
+                if (depth == 0) return i;
+            }
+        }
+    }
+    return std::string::npos;
+}
+
+// Parse a region's "pts" array. Accepts [[x,y],...], a flat [x0,y0,x1,y1,...]
+// list, and {"x":..,"y":..} objects: all numbers are collected in order and
+// consumed as x,y pairs. At most 12 points (24 floats) are kept.
+static bool ParsePtsArray(const std::string& block, std::vector<float>& out) {
+    out.clear();
+    size_t p = FindJsonKeyColon(block, "pts");
+    if (p == std::string::npos) return false;
+    while (p < block.size() && IsJsonWs(block[p])) p++;
+    if (p >= block.size() || block[p] != '[') return false;
+    const size_t close = FindMatchingBracket(block, p);
+    if (close == std::string::npos) return false;
+    size_t i = p + 1;
+    while (i < close && out.size() < 24) {
+        const char c = block[i];
+        if (IsJsonWs(c) || c == ',' || c == '[' || c == ']' || c == '{' || c == '}') { i++; continue; }
+        if (c == '"') { // skip object key strings
+            size_t q = block.find('"', i + 1);
+            if (q == std::string::npos || q >= close) break;
+            i = q + 1;
+            continue;
+        }
+        const char* start = block.c_str() + i;
+        char* end = nullptr;
+        errno = 0;
+        const double v = strtod(start, &end);
+        if (end == start) { i++; continue; }
+        if (std::isfinite(v)) out.push_back(ClampToFloat(v, 0.0f));
+        i = (size_t)(end - block.c_str());
+    }
+    return true;
+}
+
+// Locate "regions" -> '[' ... matching ']' and parse each inner {...} block independently.
+// Returns true when a regions array was found (out may be empty for an empty array).
+// legacyMode1 forces mode=1 for all parsed layers (v1 regionInvert=true migration).
+static bool ParseRegionsArray(const std::string& json, std::vector<HdrRegion>& out, bool legacyMode1) {
+    out.clear();
+    size_t colon = FindJsonKeyColon(json, "regions");
+    if (colon == std::string::npos) return false;
+    size_t open = colon;
+    while (open < json.size() && IsJsonWs(json[open])) open++;
+    if (open >= json.size() || json[open] != '[') return false;
+    size_t close = FindMatchingBracket(json, open);
+    if (close == std::string::npos) return false;
+
+    size_t p = open + 1;
+    while (p < close && out.size() < 8) {
+        size_t brace = json.find('{', p);
+        if (brace == std::string::npos || brace >= close) break;
+        std::string block = ExtractBraceBlock(json, brace);
+        if (block.empty() || brace + block.size() > close + 1) break;
+        HdrRegion r; // fresh defaults: no field leaks from previous layers/configs
+        double v = 0.0;
+        int b = 0;
+        bool any = false;
+        if (ReadJsonNumber(block, "x", v)) { r.x = ClampToFloat(v, r.x); any = true; }
+        if (ReadJsonNumber(block, "y", v)) { r.y = ClampToFloat(v, r.y); any = true; }
+        if (ReadJsonNumber(block, "w", v)) { r.w = ClampToFloat(v, r.w); any = true; }
+        if (ReadJsonNumber(block, "h", v)) { r.h = ClampToFloat(v, r.h); any = true; }
+        if (ReadJsonNumber(block, "mode", v)) { r.mode = ClampRoundToInt(v, 0, 2); any = true; }
+        if (ReadJsonNumber(block, "shape", v)) { r.shape = ClampRoundToInt(v, 0, 3); any = true; }
+        if (ReadJsonNumber(block, "angle", v)) { r.angle = ClampToFloat(v, 0.0f); any = true; }
+        if (ReadJsonNumber(block, "radius", v)) { r.radius = ClampToFloat(v, 0.0f); any = true; }
+        if (ReadJsonNumber(block, "feather", v)) {
+            r.feather = ClampToFloat(v, 0.0f);
+            r.featherInherit = false;
+            any = true;
+        }
+        if (ReadJsonNumber(block, "strength", v)) { r.strength = ClampToFloat(v, 100.0f); any = true; }
+        if (ReadJsonNumber(block, "lumaMin", v)) { r.lumaMin = ClampToFloat(v, 0.0f); any = true; }
+        if (ReadJsonBool(block, "hueEnabled", b)) { r.hueEnabled = b; any = true; }
+        if (ReadJsonNumber(block, "hueCenter", v)) { r.hueCenter = ClampToFloat(v, 180.0f); any = true; }
+        if (ReadJsonNumber(block, "hueRange", v)) { r.hueRange = ClampToFloat(v, 35.0f); any = true; }
+        std::vector<float> rawPts;
+        if (ParsePtsArray(block, rawPts)) { r.pts.swap(rawPts); any = true; }
+        if (legacyMode1) r.mode = 1;
+        if (any) out.push_back(SanitizeHdrRegion(r));
+        p = brace + block.size();
+    }
+    return true;
 }
 
 static void ApplyParamsFromJson(const std::string& json, Params& p, bool includeGlobalMaster) {
@@ -225,6 +545,54 @@ static void ApplyParamsFromJson(const std::string& json, Params& p, bool include
     if (ReadJsonBool(json, "skinProtect", b)) p.skinProtect = b;
     if (ReadJsonString(json, "lutPath", str)) p.lutPath = str;
     if (ReadJsonNumber(json, "lutStrength", v)) p.lutStrength = v;
+
+    // ---- region v2 top-level fields ----
+    if (ReadJsonNumber(json, "regionFeather", v)) { // legacy top-level default feather
+        p.regionFeather = (std::max)(0.0, (std::min)(20.0, v));
+    }
+    if (ReadJsonBool(json, "regionShowBorder", b)) p.regionShowBorder = b;
+    if (ReadJsonBool(json, "regionBrushEnabled", b)) p.regionBrushEnabled = b;
+    if (ReadJsonNumber(json, "regionBrushStrength", v)) {
+        p.regionBrushStrength = (std::max)(0.0, (std::min)(150.0, v));
+    }
+    if (ReadJsonNumber(json, "regionBrushLumaMin", v)) {
+        p.regionBrushLumaMin = (std::max)(0.0, (std::min)(95.0, v));
+    }
+    if (ReadJsonString(json, "regionMaskFile", str)) p.regionMaskFile = str;
+    if (ReadJsonNumber(json, "regionMaskRev", v)) {
+        const double rv = (std::max)(0.0, (std::min)(2147483647.0, std::floor(v + 0.5)));
+        p.regionMaskRev = (int)rv;
+    }
+    if (ReadJsonBool(json, "regionEnabled", b)) p.regionEnabled = b;
+
+    // v1 -> v2 migration, decided per JSON object so wallpaper profiles migrate
+    // exactly like config.json. A block that carries regionInvert but no
+    // regionBaseHdr holds v1 semantics: invert=true == global HDR everywhere
+    // except the regions; invert=false == SDR base with HDR inside the regions.
+    const bool hasBaseKey = HasJsonKey(json, "regionBaseHdr");
+    int inv = 0;
+    const bool hasInvert = ReadJsonBool(json, "regionInvert", inv);
+    if (hasInvert) p.regionInvert = inv;
+    bool legacyInvertTrue = false;
+    if (hasBaseKey) {
+        if (ReadJsonBool(json, "regionBaseHdr", b)) p.regionBaseHdr = b;
+    } else if (hasInvert) {
+        p.regionBaseHdr = inv ? 1 : 0;
+        legacyInvertTrue = (inv != 0);
+    }
+
+    std::vector<HdrRegion> regs;
+    if (ParseRegionsArray(json, regs, legacyInvertTrue)) {
+        // Freshly parsed layers replace the whole list: no stale layer fields
+        // from config.json survive a profile override (and vice versa).
+        // Missing/empty regions fall back to the renderer's default left-half region.
+        p.regions = regs;
+    }
+    if (legacyInvertTrue) {
+        // v1 "invert" excluded the regions. If this block had no regions of its
+        // own, the inherited (global) regions must still become SDR exclusions.
+        for (HdrRegion& r : p.regions) r.mode = 1;
+    }
 }
 
 static ULONGLONG GetFileStamp(const std::wstring& path) {
@@ -235,9 +603,17 @@ static ULONGLONG GetFileStamp(const std::wstring& path) {
 
 static void ReloadParams() {
     static DWORD last = 0;
+    static DWORD lastDisp = 0;
     DWORD now = GetTickCount();
-    if (last && now - last < 500) return;
+    if (last && now - last < 250) return;
     last = now;
+
+    // Refresh Windows HDR on/off state & SDR content brightness slider every 1 second
+    // so Win+Alt+B or SDR brightness changes never overexpose or dim the wallpaper.
+    if (!lastDisp || now - lastDisp >= 1000) {
+        lastDisp = now;
+        QueryWindowsDisplayState(true);
+    }
 
     wchar_t exe[MAX_PATH] = {0};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -442,9 +818,11 @@ static int LookupWallpaper(const std::string& id) {
 }
 
 // ---------------------------------------------------------------- HLSL Shaders
-static const char* kShadersHlsl = R"(
+static const char* kShadersHlslPartA = R"(
 Texture2D src : register(t0);
 Texture3D lutTex : register(t1);
+Texture2D sdrSrc : register(t2);
+Texture2D brushMaskTex : register(t3);
 SamplerState smp : register(s0);
 cbuffer P : register(b0) {
     float g_white;
@@ -461,6 +839,25 @@ cbuffer PostP : register(b1) {
     float g_ppSkinProtect;
     float g_ppLutStrength;
     float g_ppLutSize;
+};
+// Layered region HDR v2 engine. RegionP is exactly 83 float4 = 1,328 bytes:
+//   slot 0      g_regMeta      x: regionEnabled(0/1), y: count(0..8), z: baseHdr(0/1), w: showBorder(0/1)
+//   slot 1      g_regScreen    x: aspect(w/h), y: invHeight(1.0/H px), z: postActive(0/1), w: brushEnabled(0/1)
+//   slot 2      g_regBrush     x: brushStrength(0..1.5), y: brushLumaMin(0..0.95), z: hasBrushTex(0/1), w: reserved
+//   slots 3..10 g_regRects[8]  rect/ellipse:(x,y,w,h); gradient:(p0.x,p0.y,p1.x,p1.y)
+//   slots 11..18 g_regStyle[8] x: mode(0/1/2), y: shape(0/1/2/3), z: angleRad, w: cornerRadiusNorm(0..1)
+//   slots 19..26 g_regEffect[8] x: feather(0..0.20), y: strength(0..1.5), z: lumaMin(0..0.95), w: hueEnabled(0/1)
+//   slots 27..34 g_regHue[8]   x: hueCenterDeg, y: hueRangeDeg, z: polyOffset(vertex slots, 0..96), w: polyCount(0..12)
+//   slots 35..82 g_regPolyPts[48] two vertices per float4 (x0,y0,x1,y1), up to 96 vertices
+cbuffer RegionP : register(b2) {
+    float4 g_regMeta;
+    float4 g_regScreen;
+    float4 g_regBrush;
+    float4 g_regRects[8];
+    float4 g_regStyle[8];
+    float4 g_regEffect[8];
+    float4 g_regHue[8];
+    float4 g_regPolyPts[48];
 };
 struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 
@@ -480,6 +877,264 @@ float3 srgbToLinear(float3 c) {
 float3 linearToSrgb(float3 c) {
     c = max(c, 0.0);
     return (c <= 0.0031308) ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+// ================= Layered region HDR v2 =================
+// All geometry is evaluated in "aspect space": p = (uv.x * aspect, uv.y). Both
+// axes are measured in screen heights, so SDF distances, feather widths and the
+// pixel-based border are uniform horizontally and vertically on any aspect ratio.
+
+float2 RegionRotateMinus(float2 dp, float angleRad) {
+    float s = sin(angleRad), c = cos(angleRad);
+    // R(-angle) applied to the query offset: local->screen rotation is R(+angle),
+    // i.e. positive angle is visually clockwise with y pointing down.
+    return float2(dp.x * c + dp.y * s, -dp.x * s + dp.y * c);
+}
+
+// Rounded, rotated rectangle: exact rounded-box SDF in aspect space.
+float RegionRoundedBoxSdf(float2 p, float4 rect, float angleRad, float radiusNorm) {
+    float aspect = max(g_regScreen.x, 1e-3);
+    float2 c = (rect.xy + rect.zw * 0.5) * float2(aspect, 1.0);
+    float2 ha = max(rect.zw * 0.5 * float2(aspect, 1.0), 1e-4);
+    float2 dp = RegionRotateMinus(p - c, angleRad);
+    float rad = saturate(radiusNorm) * min(ha.x, ha.y);
+    float2 q = abs(dp) - (ha - rad);
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad;
+}
+
+// Rotated ellipse with a gradient-normalized (approximate distance) SDF.
+float RegionEllipseSdf(float2 p, float4 rect, float angleRad) {
+    float aspect = max(g_regScreen.x, 1e-3);
+    float2 c = (rect.xy + rect.zw * 0.5) * float2(aspect, 1.0);
+    float2 ha = max(rect.zw * 0.5 * float2(aspect, 1.0), 1e-4);
+    float2 dp = RegionRotateMinus(p - c, angleRad);
+    float2 invHa = 1.0 / ha;
+    float2 e = dp * invHa;
+    float k0 = length(e);
+    float k1 = length(e * invHa);
+    return (k1 > 1e-6) ? (k0 - 1.0) / k1 : -min(ha.x, ha.y);
+}
+
+// g_regPolyPts packs two vertices per float4; polyOffset is a vertex slot index.
+float2 RegionPolyVertex(int idx) {
+    float4 v = g_regPolyPts[idx >> 1];
+    float2 q = ((idx & 1) != 0) ? v.zw : v.xy;
+    // Config vertices are normalized UV; like all other geometry, convert them to
+    // aspect space so polygon SDF distances, feather and border are uniform.
+    return q * float2(max(g_regScreen.x, 1e-3), 1.0);
+}
+
+// Exact 2D polygon SDF: works for concave and convex polygons and either winding.
+float RegionPolygonSdf(float2 p, int polyOffset, int polyCount) {
+    float2 v0 = RegionPolyVertex(polyOffset);
+    float2 d0 = p - v0;
+    float dist2 = dot(d0, d0);
+    float sgn = 1.0;
+    int j = polyCount - 1;
+    [loop] for (int i = 0; i < polyCount; i++) {
+        float2 vi = RegionPolyVertex(polyOffset + i);
+        float2 vj = RegionPolyVertex(polyOffset + j);
+        float2 e = vj - vi;
+        float2 w = p - vi;
+        float2 b = w - e * clamp(dot(w, e) / max(dot(e, e), 1e-9), 0.0, 1.0);
+        dist2 = min(dist2, dot(b, b));
+        bool c1 = p.y >= vi.y;
+        bool c2 = p.y < vj.y;
+        bool c3 = e.x * w.y > e.y * w.x;
+        if ((c1 && c2 && c3) || (!c1 && !c2 && !c3)) sgn = -sgn;
+        j = i;
+    }
+    return sgn * sqrt(max(dist2, 0.0));
+}
+
+int RegionLayerMode(int k) {
+    return (int)clamp(floor(g_regStyle[k].x + 0.5), 0.0, 2.0);
+}
+
+int RegionLayerShape(int k) {
+    return (int)clamp(floor(g_regStyle[k].y + 0.5), 0.0, 3.0);
+}
+
+float RegionLayerSdf(float2 uv, int k, float aspect) {
+    float2 p = uv * float2(aspect, 1.0);
+    float4 rect = g_regRects[k];
+    float4 style = g_regStyle[k];
+    int shape = RegionLayerShape(k);
+    float sdf;
+    if (shape == 1) {
+        sdf = RegionEllipseSdf(p, rect, style.z);
+    } else if (shape == 3) {
+        int polyOffset = (int)clamp(floor(g_regHue[k].z + 0.5), 0.0, 96.0);
+        int polyCount = (int)clamp(floor(g_regHue[k].w + 0.5), 0.0, 12.0);
+        if (polyCount >= 3 && polyOffset + polyCount <= 96) {
+            sdf = RegionPolygonSdf(p, polyOffset, polyCount);
+        } else {
+            // Defensive fallback: config sanitization already supplies a 4-point diamond.
+            sdf = RegionRoundedBoxSdf(p, rect, 0.0, style.w);
+        }
+    } else {
+        sdf = RegionRoundedBoxSdf(p, rect, style.z, style.w);
+    }
+    return sdf;
+}
+
+// Gradient parameter: p0 = 100% effect, p1 = 0% effect, both in aspect space.
+float RegionGradientT(float2 p, float4 rect) {
+    float aspect = max(g_regScreen.x, 1e-3);
+    float2 p0 = rect.xy * float2(aspect, 1.0);
+    float2 p1 = rect.zw * float2(aspect, 1.0);
+    float2 v = p1 - p0;
+    return saturate(dot(p - p0, v) / max(dot(v, v), 1e-6));
+}
+
+float RegionLayerSpatialMask(float2 uv, int k, float aspect) {
+    float mask = 1.0;
+    int shape = RegionLayerShape(k);
+    if (shape == 2) {
+        float t = RegionGradientT(uv * float2(aspect, 1.0), g_regRects[k]);
+        mask = 1.0 - smoothstep(0.0, 1.0, t);
+    } else {
+        float feather = clamp(g_regEffect[k].x, 0.0, 0.20);
+        float sdf = RegionLayerSdf(uv, k, aspect);
+        if (feather <= 1e-4) mask = (sdf <= 0.0) ? 1.0 : 0.0; // hard edge at 0%
+        else mask = 1.0 - smoothstep(-feather * 0.5, feather * 0.5, sdf);
+    }
+    return mask;
+}
+
+float3 RegionRgbToHsv(float3 c) {
+    float4 K = float4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+    float4 p = lerp(float4(c.bg, K.wz), float4(c.gb, K.xy), step(c.b, c.g));
+    float4 q = lerp(float4(p.xyw, c.r), float4(c.r, p.yzx), step(p.x, c.r));
+    float d = q.x - min(q.w, q.y);
+    float e = 1.0e-10;
+    return float3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
+}
+
+// Per-layer content gate: lumaMin and optional hue window (computed on the SDR
+// source). gate == 1 when neither is enabled, so modes 0/1/2 are unaffected.
+float RegionLayerGate(float3 sdrSrgb, int k) {
+    float gate = 1.0;
+    float lumaMin = clamp(g_regEffect[k].z, 0.0, 0.95);
+    if (lumaMin > 0.005) {
+        float luma = dot(sdrSrgb, float3(0.2126, 0.7152, 0.0722));
+        gate *= smoothstep(lumaMin - 0.08, lumaMin + 0.08, luma);
+    }
+    if (g_regEffect[k].w > 0.5) {
+        float3 hsv = RegionRgbToHsv(sdrSrgb);
+        float hueDeg = hsv.x * 360.0;
+        float dh = abs(hueDeg - g_regHue[k].x);
+        dh = min(dh, 360.0 - dh);
+        float hueRange = clamp(g_regHue[k].y, 5.0, 90.0);
+        gate *= (1.0 - smoothstep(hueRange * 0.7, hueRange, dh)) * smoothstep(0.08, 0.22, hsv.y);
+    }
+    return gate;
+}
+
+float RegionBrushLumaGate(float3 sdrSrgb) {
+    float lumaMin = clamp(g_regBrush.y, 0.0, 0.95);
+    if (lumaMin <= 0.005) return 1.0;
+    float luma = dot(sdrSrgb, float3(0.2126, 0.7152, 0.0722));
+    return smoothstep(lumaMin - 0.08, lumaMin + 0.08, luma);
+}
+
+float3 EvalHdrStrength(float3 sdrLin, float3 hdrCol, float strength, float peakW) {
+    float s = max(strength, 0.0);
+    if (s <= 1.0) return lerp(sdrLin, hdrCol, s);
+    return min(hdrCol + max(hdrCol - sdrLin, 0.0) * ((s - 1.0) * 1.4), peakW);
+}
+
+)";
+static const char* kShadersHlslPartB = R"(
+// Mode colors (sRGB -> linear scRGB, scaled to the active SDR white level):
+// HDR enhance = #76B900 green, SDR exclude = #F59E0B amber, eye-care dim = #60A5FA blue.
+float3 RegionBorderColor(int mode, float sdrW) {
+    if (mode == 1) return srgbToLinear(float3(245.0, 158.0, 11.0) / 255.0) * sdrW;
+    if (mode == 2) return srgbToLinear(float3(96.0, 165.0, 250.0) / 255.0) * sdrW;
+    return srgbToLinear(float3(118.0, 185.0, 0.0) / 255.0) * sdrW;
+}
+
+// ~2px core plus anti-aliased falloff (strictly proportional to 1/H pixel units).
+float RegionStrokeAlpha(float dist, float invHeight) {
+    float hwOuter = 2.2 * invHeight;
+    float hwInner = min(1.0 * invHeight, hwOuter);
+    return saturate((hwOuter - dist) / max(hwOuter - hwInner, 1e-9));
+}
+
+// Gradient preview: t=0.5 middle line plus ring markers at p0 / p1.
+float RegionGradientBorderAlpha(float2 uv, int k, float invHeight) {
+    float aspect = max(g_regScreen.x, 1e-3);
+    float2 p = uv * float2(aspect, 1.0);
+    float4 rect = g_regRects[k];
+    float2 p0 = rect.xy * float2(aspect, 1.0);
+    float2 p1 = rect.zw * float2(aspect, 1.0);
+    float2 v = p1 - p0;
+    float len = length(v);
+    float a = 0.0;
+    if (len > 1e-4) {
+        float2 dir = v / len;
+        float2 mid = (p0 + p1) * 0.5;
+        a = RegionStrokeAlpha(abs(dot(p - mid, dir)), invHeight);
+    }
+    float ringR = 6.0 * invHeight;
+    a = max(a, RegionStrokeAlpha(abs(length(p - p0) - ringR), invHeight));
+    a = max(a, RegionStrokeAlpha(abs(length(p - p1) - ringR), invHeight));
+    return a;
+}
+
+float RegionLayerBorderAlpha(float2 uv, int k, float aspect, float invHeight) {
+    float a;
+    if (RegionLayerShape(k) == 2) a = RegionGradientBorderAlpha(uv, k, invHeight);
+    else a = RegionStrokeAlpha(abs(RegionLayerSdf(uv, k, aspect)), invHeight);
+    return a;
+}
+
+// Shared region + brush + border compositor, used by both PSPostProcess and
+// PSHdrFallback. sdrSrgb is saturate(sdrSrc.Sample); hdrCol is the HDR candidate
+// (post-graded in the PS path). Called only when g_regMeta.x > 0.5.
+float3 ComposeRegions(float2 uv, float3 sdrSrgb, float3 hdrCol, float sdrW, float peakW) {
+    float aspect = max(g_regScreen.x, 1e-3);
+    float invHeight = max(g_regScreen.y, 1e-9);
+    float3 sdrLin = srgbToLinear(sdrSrgb) * sdrW;
+    int count = (int)clamp(floor(g_regMeta.y + 0.5), 0.0, 8.0);
+    float3 cur = (g_regMeta.z > 0.5) ? hdrCol : sdrLin; // baseHdr selects the starting point
+
+    // Layers are composited in array order: index 0 (bottom) -> count-1 (top).
+    [loop] for (int k = 0; k < 8; k++) {
+        if (k >= count) break;
+        float spatialMask = RegionLayerSpatialMask(uv, k, aspect);
+        float gate = RegionLayerGate(sdrSrgb, k); // 1 when lumaMin == 0 && hue disabled
+        float w = spatialMask * gate;
+        int mode = RegionLayerMode(k);
+        float strength = g_regEffect[k].y;
+        if (mode == 0) {
+            cur = lerp(cur, EvalHdrStrength(sdrLin, hdrCol, strength, peakW), w);
+        } else if (mode == 1) {
+            cur = lerp(cur, sdrLin, w * saturate(strength));
+        } else {
+            cur = lerp(cur, sdrLin * (1.0 - clamp(strength, 0.0, 0.85)), w);
+        }
+    }
+
+    // Freehand RG8 mask: R = HDR enhance weight (subject to brushLumaMin),
+    // G = SDR exclude weight (direct). Both are sampled in normalized screen UV.
+    if (g_regScreen.w > 0.5 && g_regBrush.z > 0.5) {
+        float2 b = brushMaskTex.Sample(smp, uv).rg;
+        float rWeight = saturate(b.r * RegionBrushLumaGate(sdrSrgb));
+        float3 hdrBrush = EvalHdrStrength(sdrLin, hdrCol, g_regBrush.x, peakW);
+        cur = lerp(cur, hdrBrush, rWeight);
+        cur = lerp(cur, sdrLin, saturate(b.g));
+    }
+
+    // Borders are drawn last (after all layers and the brush), colored by mode.
+    if (g_regMeta.w > 0.5) {
+        [loop] for (int kb = 0; kb < 8; kb++) {
+            if (kb >= count) break;
+            float a = RegionLayerBorderAlpha(uv, kb, aspect, invHeight);
+            if (a > 0.0) cur = lerp(cur, RegionBorderColor(RegionLayerMode(kb), sdrW), a);
+        }
+    }
+    return max(cur, 0.0);
 }
 
 // Format conversion copy (e.g. BGRA8 -> RGBA8)
@@ -504,6 +1159,15 @@ float4 PSHdrFallback(VSOut i) : SV_Target {
     hdr = lerp(float3(y, y, y), hdr, 1.0 + (g_saturation - 0.5) * 1.25);
     float mx = max(max(hdr.r, hdr.g), hdr.b);
     if (mx > g_peak) hdr *= g_peak / mx;
+    hdr = max(hdr, 0.0);
+
+    if (g_regMeta.x > 0.5) {
+        // Same region/brush/border compositor as PSPostProcess. In the fallback
+        // pass t0 and t2 are both bound to the SDR shadow buffer.
+        float sdrW = max(g_ppSdrWhite, 0.5);
+        float peakW = max(g_ppPeak, sdrW * 1.2);
+        hdr = ComposeRegions(i.uv, s, hdr, sdrW, peakW);
+    }
     return float4(max(hdr, 0.0), 1.0);
 }
 
@@ -513,6 +1177,9 @@ float4 PSPostProcess(VSOut i) : SV_Target {
     float sdrW = max(g_ppSdrWhite, 0.5);
     float peakW = max(g_ppPeak, sdrW * 1.2);
 
+    // g_regScreen.z = postActive: run grading only when post is enabled AND has effective parameters.
+    // (When post is inactive but region HDR is on, hdr stays untouched TrueHDR output here.)
+    if (g_regScreen.z > 0.5) {
     // 1. Shadow Lift / Black Level (dark toe only, preserves pure black & midtones)
     if (abs(g_ppShadowLift) > 0.001) {
         float y = dot(hdr, float3(0.2126, 0.7152, 0.0722));
@@ -575,10 +1242,24 @@ float4 PSPostProcess(VSOut i) : SV_Target {
         float3 gradedHdr = srgbToLinear(gradedSrgb) * scale;
         hdr = lerp(hdr, gradedHdr, g_ppLutStrength);
     }
+    }
 
+    // Region compositing runs after post-processing so hdrCol is the graded HDR
+    // candidate. When regionEnabled is off this branch is skipped entirely: no
+    // sdrSrc sample, no luma/hue gate and no region/brush work (v1 behavior).
+    if (g_regMeta.x > 0.5) {
+        float3 sdrSrgb = saturate(sdrSrc.Sample(smp, i.uv).rgb);
+        hdr = ComposeRegions(i.uv, sdrSrgb, hdr, sdrW, peakW);
+    }
     return float4(max(hdr, 0.0), 1.0);
 }
 )";
+
+// Split into two literals: MSVC's per-literal length limit is smaller than the
+// full v2 shader source. The parts are concatenated once per resource rebuild.
+static std::string ShaderSource() {
+    return std::string(kShadersHlslPartA) + kShadersHlslPartB;
+}
 
 // ---------------------------------------------------------------- Full D3D11 State Guard
 struct D3D11StateGuard {
@@ -751,6 +1432,7 @@ struct ScState {
     ID3D11PixelShader* psPost = nullptr;
     ID3D11Buffer* cb = nullptr;
     ID3D11Buffer* postCb = nullptr;
+    ID3D11Buffer* regionCb = nullptr; // 1328-byte DYNAMIC constant buffer (RegionP, b2)
     ID3D11SamplerState* smp = nullptr;
     ID3D11RasterizerState* rsNoCull = nullptr;
 
@@ -765,6 +1447,14 @@ struct ScState {
     ID3D11ShaderResourceView* lutSrv = nullptr;
     UINT lutSize = 0;
     std::string loadedLutPath;
+
+    // Freehand brush mask (.rhm -> 512x288 R8G8_UNORM, t3). Owned per swapchain
+    // and only touched on the Present thread under g_statesMtx.
+    ID3D11Texture2D* brushTex = nullptr;
+    ID3D11ShaderResourceView* brushSrv = nullptr;
+    std::string maskKeyFile;   // last regionMaskFile we attempted to load
+    int maskKeyRev = 0;        // last regionMaskRev we attempted to load
+    bool maskKeyValid = false;
 
     UINT w = 0, h = 0;
     DXGI_FORMAT realFmt = DXGI_FORMAT_UNKNOWN;
@@ -785,14 +1475,25 @@ static void ReleaseLut3D(ScState* s) {
     s->loadedLutPath.clear();
 }
 
+static void ReleaseBrushMask(ScState* s) {
+    if (!s) return;
+    if (s->brushSrv) { s->brushSrv->Release(); s->brushSrv = nullptr; }
+    if (s->brushTex) { s->brushTex->Release(); s->brushTex = nullptr; }
+}
+
 static void ReleaseProcessingResources(ScState* s) {
     if (!s) return;
     NgxHdrDestroy(s->ngx); s->ngx = nullptr;
     ReleaseLut3D(s);
+    ReleaseBrushMask(s);
+    s->maskKeyValid = false;
+    s->maskKeyRev = 0;
+    s->maskKeyFile.clear();
     if (s->outSrv) { s->outSrv->Release(); s->outSrv = nullptr; }
     if (s->rtvIn) { s->rtvIn->Release(); s->rtvIn = nullptr; }
     if (s->inTex) { s->inTex->Release(); s->inTex = nullptr; }
     if (s->outTex) { s->outTex->Release(); s->outTex = nullptr; }
+    if (s->regionCb) { s->regionCb->Release(); s->regionCb = nullptr; }
     if (s->postCb) { s->postCb->Release(); s->postCb = nullptr; }
     if (s->cb) { s->cb->Release(); s->cb = nullptr; }
     if (s->rsNoCull) { s->rsNoCull->Release(); s->rsNoCull = nullptr; }
@@ -966,9 +1667,10 @@ static bool EnsureProcessingResources(ScState* s, UINT w, UINT h, DXGI_FORMAT re
     s->h = h;
     s->realFmt = realFmt;
 
+    const std::string shaderSrc = ShaderSource();
     auto compile = [&](const char* entry, const char* target, ID3DBlob** blob) -> bool {
         ID3DBlob* err = nullptr;
-        HRESULT hr = D3DCompile(kShadersHlsl, strlen(kShadersHlsl), "rtxhdr", nullptr, nullptr, entry, target, 0, 0, blob, &err);
+        HRESULT hr = D3DCompile(shaderSrc.data(), shaderSrc.size(), "rtxhdr", nullptr, nullptr, entry, target, 0, 0, blob, &err);
         if (FAILED(hr) || !*blob) {
             HdrLog("shader %s compile failed: %s", entry, err ? (const char*)err->GetBufferPointer() : "?");
             if (err) err->Release();
@@ -1010,6 +1712,10 @@ static bool EnsureProcessingResources(ScState* s, UINT w, UINT h, DXGI_FORMAT re
     pcbd.ByteWidth = 32; // 8 floats
     s->dev->CreateBuffer(&pcbd, nullptr, &s->postCb);
 
+    D3D11_BUFFER_DESC rcbd = cbd;
+    rcbd.ByteWidth = sizeof(RegionCB); // RegionP: 83 float4 = 1328 bytes (16-byte aligned)
+    if (FAILED(s->dev->CreateBuffer(&rcbd, nullptr, &s->regionCb))) s->regionCb = nullptr;
+
     D3D11_SAMPLER_DESC sd{};
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -1046,7 +1752,8 @@ static bool EnsureProcessingResources(ScState* s, UINT w, UINT h, DXGI_FORMAT re
     }
     HdrLog("resources ready %ux%u realFmt=%d ngx=%p", w, h, (int)realFmt, (void*)s->ngx);
 
-    s->ready = s->vs && s->psCopy && s->psNeutral && s->psHdrFallback && s->psPost && s->cb && s->postCb && s->smp;
+    s->ready = s->vs && s->psCopy && s->psNeutral && s->psHdrFallback && s->psPost && s->cb && s->postCb &&
+               s->regionCb && s->smp;
     return s->ready;
 }
 
@@ -1184,7 +1891,7 @@ static void EnsureLut3D(ScState* s, const std::string& utf8Path) {
         memcpy(lineBuf, s0, copyLen);
         lineBuf[copyLen] = '\0';
         float r = 0, g = 0, b = 0;
-        if (sscanf(lineBuf, "%f %f %f", &r, &g, &b) == 3) {
+        if (sscanf_s(lineBuf, "%f %f %f", &r, &g, &b) == 3) {
             rgba.push_back(r);
             rgba.push_back(g);
             rgba.push_back(b);
@@ -1228,14 +1935,158 @@ static void EnsureLut3D(ScState* s, const std::string& utf8Path) {
     HdrLog("LUT loaded %ux%ux%u: %s", lutN, lutN, lutN, utf8Path.c_str());
 }
 
-static bool RunPostProcessToRealBack(ScState* s, ID3D11Texture2D* realBack, D3D11StateGuard& guard) {
-    if (!s->outSrv || !s->psPost || !s->postCb || !realBack) return false;
-    ID3D11RenderTargetView* rtv = nullptr;
-    if (FAILED(s->dev->CreateRenderTargetView(realBack, nullptr, &rtv)) || !rtv) {
-        HdrLog("CreateRTV(realBack post) failed");
-        return false;
+// ---------------------------------------------------------------- Brush mask (.rhm)
+// Layout: 16-byte header { char magic[4] = "RHM1"; uint32_t width=512, height=288, channels=2; }
+// followed by 512*288*2 = 294,912 bytes of RG8 pixels, (y*512+x)*2: [0]=R, [1]=G.
+struct RhmHeader {
+    char magic[4];
+    uint32_t width;
+    uint32_t height;
+    uint32_t channels;
+};
+static_assert(sizeof(RhmHeader) == 16, "RHM1 header must be 16 bytes");
+
+static const UINT kBrushMaskW = 512;
+static const UINT kBrushMaskH = 288;
+static const UINT kBrushMaskChannels = 2;
+static const size_t kBrushMaskDataBytes = (size_t)kBrushMaskW * kBrushMaskH * 2;
+static const size_t kBrushMaskFileBytes = 16 + kBrushMaskDataBytes;
+static_assert(kBrushMaskFileBytes == 294928, "RHM1 file must be 16 + 294,912 bytes");
+
+// Only a single safe ASCII basename is accepted: no separators, no ':' (ADS),
+// no wildcards/control chars, no leading/trailing dot or space, no DOS reserved
+// device names (CON, PRN, AUX, NUL, COM1..9, LPT1..9). This makes any path join
+// with DataDir()\masks\ a direct child lookup and rejects traversal attempts.
+static bool IsSafeMaskFileName(const std::string& name) {
+    // Keep this in sync with the panel's safe basename limit (150 chars). Longer
+    // names would be accepted and written by the panel but silently ignored here.
+    if (name.empty() || name.size() > 150) return false;
+    if (name.front() == '.' || name.front() == ' ' || name.back() == ' ' || name.back() == '.') return false;
+    for (unsigned char c : name) {
+        if (c < 0x20 || c >= 0x7F) return false;
+        switch (c) {
+        case '<': case '>': case ':': case '"': case '/': case '\\': case '|': case '?': case '*':
+            return false;
+        default:
+            break;
+        }
+    }
+    std::string base = name.substr(0, name.find('.'));
+    for (char& c : base) c = (char)tolower((unsigned char)c);
+    while (!base.empty() && base.back() == ' ') base.pop_back();
+    static const char* kReserved[] = {
+        "con", "prn", "aux", "nul",
+        "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+        "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"
+    };
+    for (const char* r : kReserved) {
+        if (base == r) return false;
+    }
+    return true;
+}
+
+// Load / reload the RG8 brush mask on the Present thread when regionMaskFile or
+// regionMaskRev changes (called every frame; the key comparison is cheap).
+// Any failure leaves brushSrv == nullptr (hasBrushTex = 0) and is only retried
+// on the next key change. The caller releases old resources via ReleaseBrushMask.
+static void EnsureBrushMask(ScState* s) {
+    if (!s || !s->dev) return;
+    const std::string& file = g_params.regionMaskFile;
+    const int rev = g_params.regionMaskRev;
+    if (s->maskKeyValid && s->maskKeyFile == file && s->maskKeyRev == rev) return;
+
+    s->maskKeyValid = true;
+    s->maskKeyFile = file;
+    s->maskKeyRev = rev;
+    ReleaseBrushMask(s);
+    if (file.empty()) return;
+    if (!IsSafeMaskFileName(file)) {
+        HdrLog("brush mask rejected unsafe file name (%zu chars)", file.size());
+        return;
+    }
+    const std::wstring dir = DataDir() + L"\\masks";
+    CreateDirectoryW(dir.c_str(), nullptr); // already exists is fine
+    const std::wstring wname = Utf8ToWideLocal(file);
+    if (wname.empty()) { HdrLog("brush mask file name conversion failed"); return; }
+    const std::wstring path = dir + L"\\" + wname;
+    const DWORD attr = GetFileAttributesW(path.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        HdrLog("brush mask open failed (attr=0x%08lX): %s", (unsigned long)attr, file.c_str());
+        return;
+    }
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        HdrLog("brush mask CreateFile failed err=%lu: %s", (unsigned long)GetLastError(), file.c_str());
+        return;
+    }
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart != (LONGLONG)kBrushMaskFileBytes) {
+        HdrLog("brush mask invalid size (%lld, need %zu): %s", sz.QuadPart, kBrushMaskFileBytes, file.c_str());
+        CloseHandle(h);
+        return;
+    }
+    std::vector<unsigned char> raw(kBrushMaskFileBytes);
+    DWORD rd = 0;
+    const BOOL readOk = ReadFile(h, raw.data(), (DWORD)kBrushMaskFileBytes, &rd, nullptr);
+    CloseHandle(h);
+    if (!readOk || rd != (DWORD)kBrushMaskFileBytes) {
+        HdrLog("brush mask read failed (%lu bytes): %s", (unsigned long)rd, file.c_str());
+        return;
+    }
+    RhmHeader hdr{};
+    memcpy(&hdr, raw.data(), sizeof(hdr));
+    if (memcmp(hdr.magic, "RHM1", 4) != 0 || hdr.width != kBrushMaskW ||
+        hdr.height != kBrushMaskH || hdr.channels != kBrushMaskChannels) {
+        HdrLog("brush mask bad header (magic=%02X%02X%02X%02X %ux%u ch=%u): %s",
+               (unsigned char)hdr.magic[0], (unsigned char)hdr.magic[1], (unsigned char)hdr.magic[2],
+               (unsigned char)hdr.magic[3], hdr.width, hdr.height, hdr.channels, file.c_str());
+        return;
     }
 
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = kBrushMaskW;
+    td.Height = kBrushMaskH;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8_UNORM;
+    td.SampleDesc = {1, 0};
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem = raw.data() + sizeof(RhmHeader);
+    init.SysMemPitch = kBrushMaskW * 2;
+    ID3D11Texture2D* tex = nullptr;
+    HRESULT hr = s->dev->CreateTexture2D(&td, &init, &tex);
+    if (FAILED(hr) || !tex) {
+        HdrLog("brush mask CreateTexture2D failed hr=0x%08lX", (unsigned long)hr);
+        if (tex) tex->Release();
+        return;
+    }
+    ID3D11ShaderResourceView* srv = nullptr;
+    hr = s->dev->CreateShaderResourceView(tex, nullptr, &srv);
+    if (FAILED(hr) || !srv) {
+        HdrLog("brush mask CreateSRV failed hr=0x%08lX", (unsigned long)hr);
+        if (srv) srv->Release();
+        tex->Release();
+        return;
+    }
+    s->brushTex = tex;
+    s->brushSrv = srv;
+    HdrLog("brush mask loaded rev=%d: %s", rev, file.c_str());
+}
+
+static bool WriteDynamicBuffer(ID3D11DeviceContext* ctx, ID3D11Buffer* buf, const void* src, size_t bytes) {
+    if (!ctx || !buf || !src) return false;
+    D3D11_MAPPED_SUBRESOURCE map{};
+    if (FAILED(ctx->Map(buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &map)) || !map.pData) return false;
+    memcpy(map.pData, src, bytes);
+    ctx->Unmap(buf, 0);
+    return true;
+}
+
+static void FillPostCb(ScState* s) {
+    if (!s || !s->postCb || !s->ctx) return;
     float data[8] = {
         (float)(g_windowsSdrWhiteNits / 80.0),
         (float)(g_params.peak / 80.0),
@@ -1246,25 +2097,124 @@ static bool RunPostProcessToRealBack(ScState* s, ID3D11Texture2D* realBack, D3D1
         (float)(g_params.lutStrength / 100.0),
         (s->lutSrv && s->lutSize > 1) ? (float)s->lutSize : 0.0f
     };
-    D3D11_MAPPED_SUBRESOURCE map{};
-    if (SUCCEEDED(s->ctx->Map(s->postCb, 0, D3D11_MAP_WRITE_DISCARD, 0, &map))) {
-        memcpy(map.pData, data, sizeof(data));
-        s->ctx->Unmap(s->postCb, 0);
+    WriteDynamicBuffer(s->ctx, s->postCb, data, sizeof(data));
+}
+
+// b0 values for the post pass (PSPostProcess only declares P for interface
+// compatibility; it always binds all three constant buffers).
+static void FillBaseCb(ScState* s) {
+    if (!s || !s->cb || !s->ctx) return;
+    float data[4] = {
+        (float)(g_windowsSdrWhiteNits / 80.0),
+        (float)(g_params.peak / 80.0),
+        (float)g_params.contrast,
+        (float)g_params.saturation
+    };
+    WriteDynamicBuffer(s->ctx, s->cb, data, sizeof(data));
+}
+
+// Pack RegionP (1328 bytes = 83 float4), slots exactly as declared in HLSL:
+//   0 g_regMeta, 1 g_regScreen, 2 g_regBrush, 3..10 g_regRects[8],
+//   11..18 g_regStyle[8], 19..26 g_regEffect[8], 27..34 g_regHue[8],
+//   35..82 g_regPolyPts[48].
+static void FillRegionCb(ScState* s, bool postActive) {
+    if (!s || !s->regionCb || !s->ctx) return;
+    RegionCB cb{}; // zero-initializes every slot (unused layers / vertices stay zero)
+    std::vector<HdrRegion> regs = g_params.regions;
+    if (regs.empty()) regs.push_back(HdrRegion{}); // v1 fallback: default left half of the screen
+    if (regs.size() > 8) regs.resize(8);
+
+    double topFeather = g_params.regionFeather;
+    if (!std::isfinite(topFeather)) topFeather = 3.0;
+    topFeather = (std::max)(0.0, (std::min)(20.0, topFeather));
+    const bool regionOn = (g_params.regionEnabled != 0) && s->w > 0 && s->h > 0;
+    const float aspect = (s->h > 0) ? (float)s->w / (float)s->h : 1.0f;
+    const float kPi = 3.14159265358979323846f;
+
+    cb.meta[0] = regionOn ? 1.0f : 0.0f;                    // regionEnabled
+    cb.meta[1] = (float)regs.size();                        // count (0..8)
+    cb.meta[2] = g_params.regionBaseHdr ? 1.0f : 0.0f;      // baseHdr
+    cb.meta[3] = g_params.regionShowBorder ? 1.0f : 0.0f;   // showBorder
+
+    cb.screen[0] = aspect;
+    cb.screen[1] = (s->h > 0) ? 1.0f / (float)s->h : 0.0f;  // invHeight (pixel height units)
+    cb.screen[2] = postActive ? 1.0f : 0.0f;                // postActive
+    cb.screen[3] = g_params.regionBrushEnabled ? 1.0f : 0.0f; // brushEnabled
+
+    double bs = std::isfinite(g_params.regionBrushStrength) ? g_params.regionBrushStrength : 100.0;
+    bs = (std::max)(0.0, (std::min)(1.5, bs / 100.0));
+    double bl = std::isfinite(g_params.regionBrushLumaMin) ? g_params.regionBrushLumaMin : 0.0;
+    bl = (std::max)(0.0, (std::min)(0.95, bl / 100.0));
+    cb.brush[0] = (float)bs;                                // brushStrength (0..1.5)
+    cb.brush[1] = (float)bl;                                // brushLumaMin (0..0.95)
+    cb.brush[2] = (s->brushSrv != nullptr) ? 1.0f : 0.0f;   // hasBrushTex
+    cb.brush[3] = 0.0f;                                     // reserved
+
+    for (size_t i = 0; i < regs.size(); i++) {
+        HdrRegion r = SanitizeHdrRegion(regs[i]);
+        if (r.featherInherit) r.feather = (float)topFeather; // missing layer feather => legacy top-level
+        cb.rects[i][0] = r.x; cb.rects[i][1] = r.y; cb.rects[i][2] = r.w; cb.rects[i][3] = r.h;
+        cb.style[i][0] = (float)r.mode;
+        cb.style[i][1] = (float)r.shape;
+        cb.style[i][2] = r.angle * kPi / 180.0f;            // degrees -> radians
+        cb.style[i][3] = r.radius / 100.0f;                 // percent -> 0..1
+        cb.effect[i][0] = r.feather / 100.0f;               // 0..0.20
+        cb.effect[i][1] = r.strength / 100.0f;              // mode-dependent 0..1.5/1.0/0.8
+        cb.effect[i][2] = r.lumaMin / 100.0f;               // 0..0.95
+        cb.effect[i][3] = r.hueEnabled ? 1.0f : 0.0f;
+        int polyCount = 0;
+        const int vertexOffset = (int)i * 12;               // vertex slot offset (0,12,...,84)
+        if (r.shape == 3) {
+            polyCount = (std::min)(12, (int)r.pts.size() / 2);
+            for (int j = 0; j < polyCount; j++) {
+                const int slot = vertexOffset + j;
+                cb.polyPts[slot >> 1][(slot & 1) ? 2 : 0] = r.pts[(size_t)j * 2 + 0];
+                cb.polyPts[slot >> 1][(slot & 1) ? 3 : 1] = r.pts[(size_t)j * 2 + 1];
+            }
+        }
+        cb.hue[i][0] = r.hueCenter;
+        cb.hue[i][1] = r.hueRange;
+        cb.hue[i][2] = (float)vertexOffset;                 // polyOffset in vertex slots
+        cb.hue[i][3] = (float)polyCount;
     }
+    if (!WriteDynamicBuffer(s->ctx, s->regionCb, &cb, sizeof(cb))) {
+        static int warned = 0;
+        if (warned++ < 5) HdrLog("regionCb Map(WRITE_DISCARD) failed");
+    }
+}
+
+static bool RunPostProcessToRealBack(ScState* s, ID3D11Texture2D* realBack, D3D11StateGuard& guard, bool postActive) {
+    if (!s->outSrv || !s->psPost || !s->cb || !s->postCb || !s->regionCb || !s->shadowSrv || !s->smp || !realBack) return false;
+    ID3D11RenderTargetView* rtv = nullptr;
+    if (FAILED(s->dev->CreateRenderTargetView(realBack, nullptr, &rtv)) || !rtv) {
+        HdrLog("CreateRTV(realBack post) failed");
+        return false;
+    }
+
+    FillBaseCb(s);
+    FillPostCb(s);
+    FillRegionCb(s, postActive);
 
     guard.SetCleanFullscreenState(s->w, s->h);
     if (s->rsNoCull) s->ctx->RSSetState(s->rsNoCull);
     s->ctx->OMSetRenderTargets(1, &rtv, nullptr);
     s->ctx->VSSetShader(s->vs, nullptr, 0);
     s->ctx->PSSetShader(s->psPost, nullptr, 0);
-    ID3D11ShaderResourceView* srvs[2] = { s->outSrv, s->lutSrv };
-    s->ctx->PSSetShaderResources(0, 2, srvs);
+    // t0 = (post-processed) TrueHDR FP16 output, t1 = optional 3D LUT,
+    // t2 = original SDR shadow buffer, t3 = optional RG8 brush mask.
+    ID3D11ShaderResourceView* srvs[4] = { s->outSrv, s->lutSrv, s->shadowSrv, s->brushSrv };
+    s->ctx->PSSetShaderResources(0, 4, srvs);
     s->ctx->PSSetSamplers(0, 1, &s->smp);
-    s->ctx->PSSetConstantBuffers(1, 1, &s->postCb);
+    // b0 = P, b1 = PostP (32 bytes), b2 = RegionP (1328 bytes)
+    ID3D11Buffer* psCbs[3] = { s->cb, s->postCb, s->regionCb };
+    s->ctx->PSSetConstantBuffers(0, 3, psCbs);
     s->ctx->Draw(3, 0);
 
-    ID3D11ShaderResourceView* nullSrvs[2] = { nullptr, nullptr };
-    s->ctx->PSSetShaderResources(0, 2, nullSrvs);
+    // Unbind t0..t3 and b0..b2 immediately after Draw to avoid D3D11 hazard warnings.
+    ID3D11ShaderResourceView* nullSrvs[4] = { nullptr, nullptr, nullptr, nullptr };
+    s->ctx->PSSetShaderResources(0, 4, nullSrvs);
+    ID3D11Buffer* nullCbs[3] = { nullptr, nullptr, nullptr };
+    s->ctx->PSSetConstantBuffers(0, 3, nullCbs);
     s->ctx->OMSetRenderTargets(0, nullptr, nullptr);
     rtv->Release();
     return true;
@@ -1273,7 +2223,7 @@ static bool RunPostProcessToRealBack(ScState* s, ID3D11Texture2D* realBack, D3D1
 static void RunShaderToRealBack(ScState* s, ID3D11Texture2D* realBack, ID3D11PixelShader* ps,
                                 float white, float peak, float contrast, float saturation,
                                 D3D11StateGuard& guard) {
-    if (!s->shadowSrv || !realBack || !ps) return;
+    if (!s->shadowSrv || !s->psPost || !s->cb || !s->postCb || !s->regionCb || !s->smp || !realBack || !ps) return;
     ID3D11RenderTargetView* rtv = nullptr;
     if (FAILED(s->dev->CreateRenderTargetView(realBack, nullptr, &rtv)) || !rtv) {
         HdrLog("CreateRTV(realBack) failed");
@@ -1281,24 +2231,33 @@ static void RunShaderToRealBack(ScState* s, ID3D11Texture2D* realBack, ID3D11Pix
     }
 
     float data[4] = {white, peak, contrast, saturation};
-    D3D11_MAPPED_SUBRESOURCE map{};
-    if (SUCCEEDED(s->ctx->Map(s->cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &map))) {
-        memcpy(map.pData, data, sizeof(data));
-        s->ctx->Unmap(s->cb, 0);
-    }
+    WriteDynamicBuffer(s->ctx, s->cb, data, sizeof(data));
+    // PSHdrFallback reads PostP (b1: g_ppSdrWhite / g_ppPeak for native-SDR
+    // passthrough, strength boost and border scaling) and RegionP (b2).
+    // Always bind valid buffers, even when regions are disabled (g_regMeta.x = 0),
+    // so the shader can never observe stale application data left in b1/b2.
+    FillPostCb(s);
+    FillRegionCb(s, false);
 
     guard.SetCleanFullscreenState(s->w, s->h);
     if (s->rsNoCull) s->ctx->RSSetState(s->rsNoCull);
     s->ctx->OMSetRenderTargets(1, &rtv, nullptr);
     s->ctx->VSSetShader(s->vs, nullptr, 0);
     s->ctx->PSSetShader(ps, nullptr, 0);
-    s->ctx->PSSetShaderResources(0, 1, &s->shadowSrv);
+    // Fallback/neutral/copy only semantically need t0, but all four slots are
+    // bound: in the fallback pass t0 and t2 are both the SDR shadow buffer.
+    ID3D11ShaderResourceView* srvs[4] = { s->shadowSrv, nullptr, s->shadowSrv, s->brushSrv };
+    s->ctx->PSSetShaderResources(0, 4, srvs);
     s->ctx->PSSetSamplers(0, 1, &s->smp);
-    s->ctx->PSSetConstantBuffers(0, 1, &s->cb);
+    ID3D11Buffer* cbs[3] = { s->cb, s->postCb, s->regionCb };
+    s->ctx->PSSetConstantBuffers(0, 3, cbs);
     s->ctx->Draw(3, 0);
 
-    ID3D11ShaderResourceView* nullSrv = nullptr;
-    s->ctx->PSSetShaderResources(0, 1, &nullSrv);
+    // Unbind t0..t3 and b0..b2 immediately after Draw.
+    ID3D11ShaderResourceView* nullSrvs[4] = { nullptr, nullptr, nullptr, nullptr };
+    s->ctx->PSSetShaderResources(0, 4, nullSrvs);
+    ID3D11Buffer* nullCbs[3] = { nullptr, nullptr, nullptr };
+    s->ctx->PSSetConstantBuffers(0, 3, nullCbs);
     s->ctx->OMSetRenderTargets(0, nullptr, nullptr);
     rtv->Release();
 }
@@ -1382,11 +2341,14 @@ void WrapperProcessFrame(IDXGISwapChain* real, DXGI_FORMAT origFmt, const char* 
     }
 
     ReloadParams();
+    // Present-thread mask reload: when regionMaskFile or regionMaskRev changes,
+    // EnsureBrushMask drops the old RG8 texture/SRV and loads the new .rhm.
+    EnsureBrushMask(s);
 
     // Save & restore full D3D11 immediate context state around all proxy & NGX work
     D3D11StateGuard guard(s->ctx);
 
-    const bool hdrActive = (g_params.hdrEnabled != 0) && (g_params.wpHdrEnabled != 0);
+    const bool hdrActive = g_windowsHdrEnabled && (g_params.hdrEnabled != 0) && (g_params.wpHdrEnabled != 0);
 
     if (hdrActive && s->ngx && rbd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
         // Copy or convert shadowTex -> inTex (R8G8B8A8_UNORM)
@@ -1423,16 +2385,22 @@ void WrapperProcessFrame(IDXGISwapChain* real, DXGI_FORMAT origFmt, const char* 
 
         bool ok = NgxHdrEvaluate(s->ngx, s->ctx, s->inTex, s->outTex, c, sat, mg, ml);
         if (ok) {
-            bool usePost = false;
+            bool postActive = false;
             if (g_params.postEnabled) {
                 EnsureLut3D(s, g_params.lutPath);
                 bool hasLut = (s->lutSrv != nullptr && s->lutSize > 1 && g_params.lutStrength > 0.5);
-                usePost = (g_params.highlightRolloff > 0.5) ||
-                          (fabs(g_params.shadowLift) > 0.5) ||
-                          (fabs(g_params.vibrance) > 0.5) ||
-                          hasLut;
+                postActive = (g_params.highlightRolloff > 0.5) ||
+                             (fabs(g_params.shadowLift) > 0.5) ||
+                             (fabs(g_params.vibrance) > 0.5) ||
+                             hasLut;
             }
-            if (!usePost || !RunPostProcessToRealBack(s, realBack, guard)) {
+            const bool useRegion = (g_params.regionEnabled != 0);
+            if (!postActive && !useRegion) {
+                // Zero-overhead path: straight GPU copy of TrueHDR output.
+                s->ctx->CopyResource(realBack, s->outTex);
+            } else if (!RunPostProcessToRealBack(s, realBack, guard, postActive)) {
+                // Degraded but still valid HDR output if the composite pass cannot be created.
+                HdrLog("post/region composite failed (post=%d region=%d), using direct copy", postActive ? 1 : 0, useRegion ? 1 : 0);
                 s->ctx->CopyResource(realBack, s->outTex);
             }
         } else {
@@ -1452,6 +2420,14 @@ void WrapperProcessFrame(IDXGISwapChain* real, DXGI_FORMAT origFmt, const char* 
         if (s->frames == 1 || s->frames == 60 || s->frames % 600 == 0) {
             HdrLog("model frames=%lld ok=%d c=%u s=%u mg=%u ml=%u (shadow=%ux%u fmt=%d)",
                    s->frames, ok ? 1 : 0, c, sat, mg, ml, s->shadowW, s->shadowH, (int)s->shadowFmt);
+            if (s->frames == 1) {
+                HdrLog("region cfg v2 enabled=%d baseHdr=%d border=%d layers=%zu featherDefault=%.2f brush=%d/%d lumaMin=%.1f mask=[%s] rev=%d hasTex=%d",
+                       g_params.regionEnabled, g_params.regionBaseHdr, g_params.regionShowBorder,
+                       g_params.regions.size(), g_params.regionFeather, g_params.regionBrushEnabled,
+                       g_params.regionMaskFile.empty() ? 0 : 1, g_params.regionBrushLumaMin,
+                       g_params.regionMaskFile.c_str(), g_params.regionMaskRev,
+                       s->brushSrv ? 1 : 0);
+            }
         }
     } else if (!hdrActive) {
         // Master switch OFF: true neutral sRGB -> linear scRGB scaled by Windows SDR white level
@@ -1616,10 +2592,10 @@ static void EnsureReal() {
 
         g_enabled = !FlagExists(L"dxgi-proxy.off");
         g_hdr10 = FlagExists(L"dxgi-proxy-hdr10");
-        QueryWindowsSdrWhite();
+        QueryWindowsDisplayState(false);
         ReloadParams();
-        HdrLog("proxy loaded (shadow-bb v2): real=%p enabled=%d hdr10=%d sdrWhite=%.1f",
-               (void*)g_realDxgi, g_enabled ? 1 : 0, g_hdr10 ? 1 : 0, g_windowsSdrWhiteNits);
+        HdrLog("proxy loaded (shadow-bb v2): real=%p enabled=%d hdr10=%d winHdr=%d sdrWhite=%.1f",
+               (void*)g_realDxgi, g_enabled ? 1 : 0, g_hdr10 ? 1 : 0, g_windowsHdrEnabled ? 1 : 0, g_windowsSdrWhiteNits);
     });
 }
 
