@@ -2,6 +2,12 @@
 
 给 Wallpaper Engine 的动态壁纸（**Scene 场景壁纸 & Video 视频壁纸**）实时接入 **NVIDIA RTX HDR（TrueHDR）**，并提供现代 Windows 11 暗色控制面板、线性 scRGB 画面后处理、**多区域分层自定义 HDR 工作室**与单壁纸独立配置。
 
+## 实拍效果对比（左：原生 SDR / 右：RTX HDR）
+
+> 以下 5 组对比为同一 HDR 显示器屏摄实拍（左侧为原版 SDR，右侧为开启本工具后的 RTX HDR 实时渲染效果）。详细功能与调参教程见 **[图文操作说明](docs/USER_GUIDE.md)**。
+
+![五组实拍效果对比：左 SDR / 右 RTX HDR](docs/images/comparison-sdr-vs-hdr.jpg)
+
 ## 核心特性（v1.2.0）
 
 - **Shadow Back Buffer 架构**：通过完整 `IDXGISwapChain4` 包装向 Wallpaper Engine 暴露原格式 SDR 背缓冲，真实交换链以 `R16G16B16A16_FLOAT + scRGB` 呈现，解决此前部分场景/视频壁纸强制 16F 导致的黑屏问题。
