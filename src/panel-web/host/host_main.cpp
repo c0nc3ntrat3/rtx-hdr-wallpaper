@@ -12,12 +12,133 @@
 #endif
 
 static constexpr UINT kTimerPoll = 1;
+static constexpr UINT kTimerSplash = 2;
+static constexpr UINT kTimerSplashFallback = 3;
 static constexpr const wchar_t* kWindowClass = L"RtxHdrPanelWebClass";
 static constexpr const wchar_t* kMutexName = L"Local\\RtxHdrPanelWeb_1_2_5";
 
 static bool g_systemDark = false;
 static std::string g_lastWpId;
 static bool g_lastInstallOk = false;
+static ULONGLONG g_splashStartTick = 0;
+
+// Flicker-free Win11 Fluent 2 startup splash (rendered via GDI+ double buffer
+// while WebView2 initializes, matching the React app's exact theme and identity).
+static void PaintWin11Splash(HWND hwnd, HDC hdc, bool dark) {
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    const int cw = rc.right - rc.left;
+    const int ch = rc.bottom - rc.top;
+    if (cw <= 0 || ch <= 0) return;
+
+    Bitmap off(cw, ch, PixelFormat32bppPARGB);
+    if (off.GetLastStatus() != Ok) return;
+    Graphics g(&off);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+
+    const float scale = (float)g_dpi / 96.0f;
+    const Color bgCol = dark ? Color(255, 24, 24, 27) : Color(255, 243, 243, 243);
+    g.Clear(bgCol);
+
+    const float cx = (float)cw * 0.5f;
+    const float cy = (float)ch * 0.5f - 14.0f * scale;
+
+    // Subtle Fluent ambient radial glow behind brand tile
+    {
+        const float glowR = 112.0f * scale;
+        GraphicsPath gp;
+        gp.AddEllipse(cx - glowR, cy - 36.0f * scale - glowR * 0.65f, glowR * 2.0f, glowR * 1.6f);
+        PathGradientBrush pgb(&gp);
+        pgb.SetCenterColor(dark ? Color(34, 96, 205, 255) : Color(24, 0, 120, 212));
+        Color surround(0, 0, 120, 212);
+        int cnt = 1;
+        pgb.SetSurroundColors(&surround, &cnt);
+        g.FillPath(&pgb, &gp);
+    }
+
+    // Win11 rounded squircle HDR brand tile (52x52 logical px)
+    const float badgeSz = 52.0f * scale;
+    const float bx = cx - badgeSz * 0.5f;
+    const float by = cy - 58.0f * scale;
+    {
+        const float r = 13.0f * scale;
+        const float d = r * 2.0f;
+        GraphicsPath path;
+        path.AddArc(bx, by, d, d, 180.0f, 90.0f);
+        path.AddArc(bx + badgeSz - d, by, d, d, 270.0f, 90.0f);
+        path.AddArc(bx + badgeSz - d, by + badgeSz - d, d, d, 0.0f, 90.0f);
+        path.AddArc(bx, by + badgeSz - d, d, d, 90.0f, 90.0f);
+        path.CloseFigure();
+        LinearGradientBrush lg(PointF(bx, by), PointF(bx + badgeSz, by + badgeSz),
+                               Color(255, 118, 185, 0), Color(255, 0, 120, 212));
+        g.FillPath(&lg, &path);
+
+        FontFamily ff(L"Segoe UI");
+        Font badgeFont(&ff, 16.5f * scale, FontStyleBold, UnitPixel);
+        SolidBrush whiteBr(Color(255, 255, 255, 255));
+        StringFormat sf;
+        sf.SetAlignment(StringAlignmentCenter);
+        sf.SetLineAlignment(StringAlignmentCenter);
+        g.DrawString(L"HDR", -1, &badgeFont, RectF(bx, by + 1.0f * scale, badgeSz, badgeSz), &sf, &whiteBr);
+    }
+
+    // App title & version
+    {
+        FontFamily ff(L"Segoe UI");
+        Font titleFont(&ff, 15.5f * scale, FontStyleBold, UnitPixel);
+        Font subFont(&ff, 11.5f * scale, FontStyleRegular, UnitPixel);
+        SolidBrush titleBr(dark ? Color(255, 244, 244, 245) : Color(255, 24, 24, 27));
+        SolidBrush subBr(dark ? Color(255, 161, 161, 170) : Color(255, 107, 114, 128));
+        StringFormat sf;
+        sf.SetAlignment(StringAlignmentCenter);
+        sf.SetLineAlignment(StringAlignmentNear);
+        g.DrawString(L"RTX HDR", -1, &titleFont,
+                     RectF(0.0f, by + badgeSz + 12.0f * scale, (float)cw, 24.0f * scale), &sf, &titleBr);
+        g.DrawString(L"v1.2.5", -1, &subFont,
+                     RectF(0.0f, by + badgeSz + 34.0f * scale, (float)cw, 18.0f * scale), &sf, &subBr);
+    }
+
+    // Authentic Win11 Fluent 2 Indeterminate ProgressRing
+    const ULONGLONG now = GetTickCount64();
+    const double tSec = (now >= g_splashStartTick) ? (double)(now - g_splashStartTick) / 1000.0 : 0.0;
+    const float ringSz = 30.0f * scale;
+    const float ringX = cx - ringSz * 0.5f;
+    const float ringY = by + badgeSz + 64.0f * scale;
+    const float strokeW = (std::max)(2.4f, 3.0f * scale);
+
+    {
+        Pen trackPen(dark ? Color(28, 255, 255, 255) : Color(22, 0, 0, 0), strokeW);
+        g.DrawEllipse(&trackPen, ringX, ringY, ringSz, ringSz);
+
+        // WinUI 3 ProgressRing kinematics: smooth rotation + sinusoidal breathing sweep
+        const double kTwoPi = 6.2831853071795864769;
+        const double rotDeg = std::fmod(tSec * 290.0, 360.0);
+        const double phase = 0.5 - 0.5 * std::cos(tSec * kTwoPi / 1.45);
+        const float sweepDeg = (float)(26.0 + phase * 214.0);
+        const float startDeg = (float)std::fmod(rotDeg - phase * 90.0 + 360.0, 360.0);
+
+        Pen arcPen(dark ? Color(255, 96, 205, 255) : Color(255, 0, 120, 212), strokeW);
+        arcPen.SetStartCap(LineCapRound);
+        arcPen.SetEndCap(LineCapRound);
+        g.DrawArc(&arcPen, ringX, ringY, ringSz, ringSz, startDeg, sweepDeg);
+    }
+
+    // Subtle status label below ring
+    {
+        FontFamily ff(L"Segoe UI");
+        Font hintFont(&ff, 12.0f * scale, FontStyleRegular, UnitPixel);
+        SolidBrush hintBr(dark ? Color(255, 156, 163, 175) : Color(255, 107, 114, 128));
+        StringFormat sf;
+        sf.SetAlignment(StringAlignmentCenter);
+        sf.SetLineAlignment(StringAlignmentNear);
+        g.DrawString(L"正在加载工作台…", -1, &hintFont,
+                     RectF(0.0f, ringY + ringSz + 14.0f * scale, (float)cw, 22.0f * scale), &sf, &hintBr);
+    }
+
+    Graphics dst(hdc);
+    dst.DrawImage(&off, 0, 0);
+}
 
 static bool ReadSystemDark() {
     HKEY key = nullptr;
@@ -137,22 +258,37 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE:
         g_hwnd = hwnd;
+        g_splashStartTick = GetTickCount64();
         HostSetWindowTheme(EffectiveDark());
         SetTimer(hwnd, kTimerPoll, 1500, nullptr);
+        SetTimer(hwnd, kTimerSplash, 16, nullptr);
+        SetTimer(hwnd, kTimerSplashFallback, 3500, nullptr);
         return 0;
 
     case WM_APP + 1:
         HostWebviewInit();
         return 0;
 
-    case WM_ERASEBKGND: {
-        HDC hdc = (HDC)wp;
-        RECT rc{};
-        GetClientRect(hwnd, &rc);
-        HBRUSH br = CreateSolidBrush(EffectiveDark() ? RGB(24, 24, 27) : RGB(243, 244, 246));
-        FillRect(hdc, &rc, br);
-        DeleteObject(br);
-        return 1;
+    case WM_ERASEBKGND:
+        if (!HostWebviewIsRevealed()) return 1;
+        {
+            HDC hdc = (HDC)wp;
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            HBRUSH br = CreateSolidBrush(EffectiveDark() ? RGB(24, 24, 27) : RGB(243, 243, 243));
+            FillRect(hdc, &rc, br);
+            DeleteObject(br);
+            return 1;
+        }
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        if (!HostWebviewIsRevealed()) {
+            PaintWin11Splash(hwnd, hdc, EffectiveDark());
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
     }
 
     case WM_GETMINMAXINFO: {
@@ -205,7 +341,13 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_TIMER:
-        if (wp == kTimerPoll) {
+        if (wp == kTimerSplash) {
+            if (!HostWebviewIsRevealed()) InvalidateRect(hwnd, nullptr, FALSE);
+            else KillTimer(hwnd, kTimerSplash);
+        } else if (wp == kTimerSplashFallback) {
+            KillTimer(hwnd, kTimerSplashFallback);
+            HostWebviewReveal();
+        } else if (wp == kTimerPoll) {
             RefreshWallpaperAndInstall(true);
             if (g_wpId != g_lastWpId || g_installOk != g_lastInstallOk) {
                 g_lastWpId = g_wpId;
@@ -231,6 +373,8 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HostSetCompareBypass(false);
         SaveWindowGeometry();
         KillTimer(hwnd, kTimerPoll);
+        KillTimer(hwnd, kTimerSplash);
+        KillTimer(hwnd, kTimerSplashFallback);
         HostWebviewShutdown();
         DestroyWindow(hwnd);
         return 0;

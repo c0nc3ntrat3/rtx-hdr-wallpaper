@@ -67,6 +67,22 @@ static CLSID PngEncoderClsid() {
 }
 
 static bool g_webviewDark = true;
+static bool g_webviewRevealed = false;
+
+bool HostWebviewIsRevealed() { return g_webviewRevealed; }
+
+void HostWebviewReveal() {
+    if (g_webviewRevealed) return;
+    g_webviewRevealed = true;
+    if (g_controller) {
+        HostWebviewResize();
+        g_controller->put_IsVisible(TRUE);
+    }
+    if (g_hwnd && IsWindow(g_hwnd)) {
+        KillTimer(g_hwnd, 2); // kTimerSplash
+        KillTimer(g_hwnd, 3); // kTimerSplashFallback
+    }
+}
 
 void HostWebviewSetTheme(bool dark) {
     g_webviewDark = dark;
@@ -249,6 +265,9 @@ public:
         CoTaskMemFree(raw);
         std::string reply = HandleBridgeMessage(msg, g_hwnd);
         if (!reply.empty()) PostJsonToWeb(reply);
+        if (!g_webviewRevealed && msg.find("\"ready\"") != std::string::npos) {
+            HostWebviewReveal();
+        }
         return S_OK;
     }
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
@@ -301,7 +320,9 @@ public:
                 RECT rc{};
                 if (g_hwnd && IsWindow(g_hwnd)) GetClientRect(g_hwnd, &rc);
                 g_controller->put_Bounds(rc);
-                g_controller->put_IsVisible(TRUE);
+                // Keep WebView2 hidden while HTML/JS boots so the native Win11
+                // GDI+ splash animates smoothly without a white/blank flash.
+                g_controller->put_IsVisible(g_webviewRevealed ? TRUE : FALSE);
                 g_webview->Navigate(url_.c_str());
             }
         } else {
@@ -395,7 +416,8 @@ static std::wstring ResolveDevUrl() {
         }
         LocalFree(argv);
     }
-    return dev.empty() ? std::wstring(kVirtualOrigin) + L"index.html" : dev;
+    if (!dev.empty()) return dev;
+    return std::wstring(kVirtualOrigin) + L"index.html?theme=" + (g_webviewDark ? L"dark" : L"light");
 }
 
 HRESULT HostWebviewInit() {
@@ -430,6 +452,7 @@ void HostWebviewResize() {
 }
 
 void HostWebviewShutdown() {
+    g_webviewRevealed = false;
     if (g_webview) {
         if (g_resToken.value) g_webview->remove_WebResourceRequested(g_resToken);
         if (g_msgToken.value) g_webview->remove_WebMessageReceived(g_msgToken);

@@ -47,6 +47,7 @@ function cloneConfig(c: Config): Config {
 
 export const App: React.FC = () => {
   const [state, setState] = useState<HostState>(() => createMockState());
+  const [hostHydrated, setHostHydrated] = useState<boolean>(() => !isWebViewHost());
   const [maskBuf, setMaskBuf] = useState<Uint8Array>(() => new Uint8Array(MASK_RAW_BYTES));
   const [maskRevision, setMaskRevision] = useState(0);
   const [parsedLut, setParsedLut] = useState<ParsedCubeLut | null>(null);
@@ -111,6 +112,7 @@ export const App: React.FC = () => {
     const unsub = subscribeBridge((ev: BridgeEvent) => {
       if (ev.type === 'state') {
         setState(ev);
+        setHostHydrated(true);
       } else if (ev.type === 'toast') {
         showToast(ev.message);
       } else if (ev.type === 'themeChanged') {
@@ -577,8 +579,21 @@ export const App: React.FC = () => {
   };
 
   return (
-    <div className="app-root" data-theme={effectiveDark ? 'dark' : 'light'}>
-      {state.uiPrefs.mode === 'compact' ? (
+    <div className={`app-root${hostHydrated ? ' app-ready' : ''}`} data-theme={effectiveDark ? 'dark' : 'light'}>
+      {!hostHydrated ? (
+        <div className="w11-boot">
+          <div className="w11-boot-badge">HDR</div>
+          <div className="w11-boot-title">
+            <span className="w11-boot-name">RTX HDR</span>
+            <span className="w11-boot-ver">v{state.version}</span>
+          </div>
+          <svg className="w11-ring" viewBox="0 0 34 34" aria-label="正在加载">
+            <circle className="w11-ring-track" cx="17" cy="17" r="14" />
+            <circle className="w11-ring-arc" cx="17" cy="17" r="14" />
+          </svg>
+          <span className="w11-boot-hint">正在加载工作台…</span>
+        </div>
+      ) : state.uiPrefs.mode === 'compact' ? (
         <CompactView
           state={state}
           comparing={compareOriginal}

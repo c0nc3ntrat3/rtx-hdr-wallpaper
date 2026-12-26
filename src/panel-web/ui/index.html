@@ -4,9 +4,134 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>RTX HDR · 壁纸增强 1.2.5</title>
+    <script>
+      (function () {
+        var m = /[?&]theme=(dark|light)/.exec(location.search);
+        var dark = m
+          ? m[1] === 'dark'
+          : window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        document.documentElement.setAttribute('data-boot-theme', dark ? 'dark' : 'light');
+      })();
+    </script>
+    <style>
+      html, body, #root {
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        padding: 0;
+        overflow: hidden;
+        font-family: 'Segoe UI Variable', 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
+      }
+      html[data-boot-theme='dark'] body { background: #18181b; color: #f4f4f5; }
+      html[data-boot-theme='light'] body { background: #f3f3f3; color: #18181b; }
+      .w11-boot {
+        width: 100%;
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 12px;
+        user-select: none;
+        position: relative;
+      }
+      .w11-boot::before {
+        content: '';
+        position: absolute;
+        width: 224px;
+        height: 180px;
+        border-radius: 50%;
+        transform: translateY(-48px);
+        pointer-events: none;
+      }
+      html[data-boot-theme='dark'] .w11-boot::before {
+        background: radial-gradient(circle, rgba(96, 205, 255, 0.14) 0%, rgba(0, 120, 212, 0) 72%);
+      }
+      html[data-boot-theme='light'] .w11-boot::before {
+        background: radial-gradient(circle, rgba(0, 120, 212, 0.1) 0%, rgba(0, 120, 212, 0) 72%);
+      }
+      .w11-boot-badge {
+        width: 52px;
+        height: 52px;
+        border-radius: 13px;
+        background: linear-gradient(135deg, #76b900 0%, #0078d4 100%);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: #fff;
+        font-weight: 800;
+        font-size: 16.5px;
+        letter-spacing: -0.02em;
+        box-shadow: 0 8px 24px rgba(0, 120, 212, 0.28);
+        position: relative;
+      }
+      .w11-boot-title {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 2px;
+      }
+      .w11-boot-name {
+        font-size: 15.5px;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+      }
+      .w11-boot-ver {
+        font-size: 11.5px;
+        opacity: 0.6;
+      }
+      .w11-ring {
+        width: 32px;
+        height: 32px;
+        margin-top: 8px;
+        animation: w11Spin 1.35s linear infinite;
+      }
+      .w11-ring-track {
+        fill: none;
+        stroke-width: 3;
+      }
+      html[data-boot-theme='dark'] .w11-ring-track { stroke: rgba(255, 255, 255, 0.11); }
+      html[data-boot-theme='light'] .w11-ring-track { stroke: rgba(0, 0, 0, 0.08); }
+      .w11-ring-arc {
+        fill: none;
+        stroke-width: 3;
+        stroke-linecap: round;
+        stroke-dasharray: 18 76;
+        animation: w11Sweep 1.45s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+      }
+      html[data-boot-theme='dark'] .w11-ring-arc { stroke: #60cdff; }
+      html[data-boot-theme='light'] .w11-ring-arc { stroke: #0078d4; }
+      .w11-boot-hint {
+        font-size: 12px;
+        opacity: 0.64;
+        margin-top: 2px;
+      }
+      @keyframes w11Spin {
+        0% { transform: rotate(0deg); }
+        100% { transform: rotate(360deg); }
+      }
+      @keyframes w11Sweep {
+        0% { stroke-dasharray: 10 84; stroke-dashoffset: 0; }
+        50% { stroke-dasharray: 56 38; stroke-dashoffset: -18; }
+        100% { stroke-dasharray: 10 84; stroke-dashoffset: -84; }
+      }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div class="w11-boot">
+        <div class="w11-boot-badge">HDR</div>
+        <div class="w11-boot-title">
+          <span class="w11-boot-name">RTX HDR</span>
+          <span class="w11-boot-ver">v1.2.5</span>
+        </div>
+        <svg class="w11-ring" viewBox="0 0 34 34" aria-label="正在加载">
+          <circle class="w11-ring-track" cx="17" cy="17" r="14" />
+          <circle class="w11-ring-arc" cx="17" cy="17" r="14" />
+        </svg>
+        <span class="w11-boot-hint">正在加载工作台…</span>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

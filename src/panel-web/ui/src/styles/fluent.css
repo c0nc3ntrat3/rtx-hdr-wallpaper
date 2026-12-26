@@ -1197,3 +1197,19 @@ body,
   border-radius: 50%;
   flex-shrink: 0;
 }
+
+/* Smooth Win11 entrance once host state hydrates */
+.app-root.app-ready > .compact-shell,
+.app-root.app-ready > .studio-shell {
+  animation: win11Enter 170ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+@keyframes win11Enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}

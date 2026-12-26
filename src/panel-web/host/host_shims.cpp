@@ -300,6 +300,8 @@ void ReleasePanelRenderCache() {}
 void PostJsonToWeb(const std::string& json) { (void)json; }
 void HostSetWindowTheme(bool systemDark) { (void)systemDark; }
 void HostWebviewSetTheme(bool dark) { (void)dark; }
+void HostWebviewReveal() {}
+bool HostWebviewIsRevealed() { return true; }
 void HostApplyWindowMode(const std::string& mode) { (void)mode; }
 void HostSetGhostAlpha(bool active, int alpha) { (void)active; (void)alpha; }
 #endif
