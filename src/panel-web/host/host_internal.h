@@ -2,11 +2,13 @@
 #pragma once
 
 #include "panel_internal.h"
+#include "live_ipc.h"
 
 constexpr const char* kPanelVersion = "1.2.5";
 constexpr UINT kResUiHtml = 101;
 constexpr size_t kMaskRawBytes = kMaskFileBytes - kMaskHeaderBytes; // 294,912
 extern HWND g_hwnd; // defined in host_shims.cpp
+extern bool g_wpBgIsLivePreview; // clean backbuffer BMP loaded into g_wpBgBmp
 
 // ---------------- Host hooks (implemented by host_webview.cpp / host_main.cpp) ----------------
 // Under RTX_WEB_BRIDGE_TEST these are provided as headless stubs in host_shims.cpp.
@@ -23,6 +25,13 @@ void HostWebviewSetTheme(bool dark);
 HRESULT HostWebviewInit();
 void HostWebviewResize();
 void HostWebviewShutdown();
+
+// ---------------- Shared live IPC (host_bridge.cpp / host_shims.cpp) ----------------
+RtxHdrIpcCtrl* HostGetLiveIpc();
+bool HostIsLiveProxyRunning();
+void HostSetCompareBypass(bool active);
+bool HostRequestBackbufferCapture(bool waitForFresh);
+std::string HostPreviewSource();
 
 // ---------------- JSON bridge (host_bridge.cpp) ----------------
 std::string BuildStateJson(bool systemDark, int previewRev);

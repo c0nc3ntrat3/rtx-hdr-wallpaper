@@ -6,6 +6,19 @@
 using rtxhdr::CurveIsIdentity;
 using rtxhdr::ClampRoundToInt;
 
+// Process-wide cached live IPC mapping. Opened once on the first Present and
+// reused for every subsequent frame (no CreateFileMappingW on the hot path).
+RtxHdrIpcCtrl* ProxyLiveIpc() {
+    static LiveIpcHandle ipc = []() {
+        LiveIpcHandle h = OpenOrCreateLiveIpc();
+        if (h.valid()) {
+            InterlockedExchange(&h.get()->proxyPid, (LONG)GetCurrentProcessId());
+        }
+        return h;
+    }();
+    return ipc.get();
+}
+
 // ---------------------------------------------------------------- Full D3D11 State Guard
 struct D3D11StateGuard {
     ID3D11DeviceContext* ctx = nullptr;
@@ -169,11 +182,21 @@ void ReleaseBloom(ScState* s) {
     s->bloomUsed = false;
 }
 
+void ReleaseCaptureResources(ScState* s) {
+    if (!s) return;
+    if (s->capRtv) { s->capRtv->Release(); s->capRtv = nullptr; }
+    if (s->capTex) { s->capTex->Release(); s->capTex = nullptr; }
+    if (s->capStaging) { s->capStaging->Release(); s->capStaging = nullptr; }
+    s->capW = s->capH = 0;
+    s->capFmt = DXGI_FORMAT_UNKNOWN;
+}
+
 void ReleaseProcessingResources(ScState* s) {
     if (!s) return;
     // Cached real-back-buffer RTVs keep their back buffers alive; drop them
     // first so callers can safely ResizeBuffers right after this call.
     ReleaseCachedRealRtvs(s);
+    ReleaseCaptureResources(s);
     NgxHdrDestroy(s->ngx); s->ngx = nullptr;
     ReleaseLut3D(s);
     ReleaseBrushMask(s);
@@ -321,6 +344,135 @@ bool EnsureProcessingResources(ScState* s, UINT w, UINT h, DXGI_FORMAT realFmt) 
                s->psBloomExtract && s->psBloomBlurH && s->psBloomBlurV &&
                s->cb && s->postCb && s->regionCb && s->smp;
     return s->ready;
+}
+
+// Fit the shadow backbuffer into at most 960x540 while preserving aspect ratio,
+// keeping even dimensions >= 16 (needed by the 24-bit BMP row padding).
+static void ComputeCaptureSize(UINT shadowW, UINT shadowH, UINT& outW, UINT& outH) {
+    double scale = (std::min)(960.0 / (double)shadowW, 540.0 / (double)shadowH);
+    if (scale > 1.0) scale = 1.0;
+    UINT w = (std::max)(16u, (UINT)(shadowW * scale + 0.5));
+    UINT h = (std::max)(16u, (UINT)(shadowH * scale + 0.5));
+    w &= ~1u;
+    h &= ~1u;
+    outW = w;
+    outH = h;
+}
+
+// Render the clean (pre-HDR) shadow backbuffer into a 24-bit BGR Windows BMP
+// and atomically replace dstPath via a temporary file + MoveFileExW.
+bool CaptureShadowBufferToBmp(ScState* s, const std::wstring& dstPath, D3D11StateGuard& guard) {
+    if (!s || !s->dev || !s->ctx || !s->shadowSrv || !s->vs || !s->psCopy || !s->smp ||
+        s->shadowW < 16 || s->shadowH < 16 || dstPath.empty()) {
+        return false;
+    }
+    UINT w = 0, h = 0;
+    ComputeCaptureSize(s->shadowW, s->shadowH, w, h);
+    const bool srgb = (s->shadowFmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                       s->shadowFmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+    const DXGI_FORMAT fmt = srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    if (s->capW != w || s->capH != h || s->capFmt != fmt ||
+        !s->capTex || !s->capRtv || !s->capStaging) {
+        ReleaseCaptureResources(s);
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = w;
+        td.Height = h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = fmt;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        if (FAILED(s->dev->CreateTexture2D(&td, nullptr, &s->capTex)) || !s->capTex) {
+            ReleaseCaptureResources(s);
+            return false;
+        }
+        if (FAILED(s->dev->CreateRenderTargetView(s->capTex, nullptr, &s->capRtv)) || !s->capRtv) {
+            ReleaseCaptureResources(s);
+            return false;
+        }
+        D3D11_TEXTURE2D_DESC sd = td;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.BindFlags = 0;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(s->dev->CreateTexture2D(&sd, nullptr, &s->capStaging)) || !s->capStaging) {
+            ReleaseCaptureResources(s);
+            return false;
+        }
+        s->capW = w;
+        s->capH = h;
+        s->capFmt = fmt;
+    }
+
+    guard.SetCleanFullscreenState(w, h);
+    if (s->rsNoCull) s->ctx->RSSetState(s->rsNoCull);
+    s->ctx->OMSetRenderTargets(1, &s->capRtv, nullptr);
+    s->ctx->VSSetShader(s->vs, nullptr, 0);
+    s->ctx->PSSetShader(s->psCopy, nullptr, 0);
+    s->ctx->PSSetShaderResources(0, 1, &s->shadowSrv);
+    s->ctx->PSSetSamplers(0, 1, &s->smp);
+    s->ctx->Draw(3, 0);
+    ID3D11ShaderResourceView* nullSrv = nullptr;
+    s->ctx->PSSetShaderResources(0, 1, &nullSrv);
+    ID3D11RenderTargetView* nullRtv = nullptr;
+    s->ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
+
+    s->ctx->CopyResource(s->capStaging, s->capTex);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(s->ctx->Map(s->capStaging, 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
+        return false;
+    }
+
+    const DWORD stride = ((w * 3u + 3u) / 4u) * 4u;
+    const DWORD imageBytes = stride * h;
+    std::vector<uint8_t> row(stride, 0);
+
+    BITMAPFILEHEADER bfh{};
+    bfh.bfType = 0x4D42; // 'BM'
+    bfh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    bfh.bfSize = bfh.bfOffBits + imageBytes;
+    BITMAPINFOHEADER bih{};
+    bih.biSize = sizeof(BITMAPINFOHEADER);
+    bih.biWidth = (LONG)w;
+    bih.biHeight = (LONG)h; // positive = bottom-up rows
+    bih.biPlanes = 1;
+    bih.biBitCount = 24;
+    bih.biCompression = BI_RGB;
+    bih.biSizeImage = imageBytes;
+
+    const std::wstring tmp = dstPath + L".tmp";
+    HANDLE file = CreateFileW(tmp.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    bool ok = (file != INVALID_HANDLE_VALUE);
+    if (ok) {
+        DWORD written = 0;
+        ok = WriteFile(file, &bfh, sizeof(bfh), &written, nullptr) != FALSE && written == sizeof(bfh) &&
+             WriteFile(file, &bih, sizeof(bih), &written, nullptr) != FALSE &&
+             written == sizeof(bih);
+        // Bottom-up DIB order: write source rows from h-1 down to 0.
+        for (UINT y = h; ok && y > 0; --y) {
+            const uint8_t* src = (const uint8_t*)mapped.pData + (size_t)(y - 1) * mapped.RowPitch;
+            for (UINT x = 0; x < w; ++x) {
+                row[x * 3 + 0] = src[x * 4 + 2]; // B
+                row[x * 3 + 1] = src[x * 4 + 1]; // G
+                row[x * 3 + 2] = src[x * 4 + 0]; // R
+            }
+            ok = WriteFile(file, row.data(), stride, &written, nullptr) != FALSE &&
+                 written == stride;
+        }
+        CloseHandle(file);
+    }
+    s->ctx->Unmap(s->capStaging, 0);
+    if (!ok) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tmp.c_str(), dstPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
 }
 
 static float HalfToFloat(unsigned short h) {
@@ -731,8 +883,30 @@ void WrapperProcessFrame(IDXGISwapChain* real, DXGI_FORMAT origFmt, const char* 
     // Save & restore full D3D11 immediate context state around all proxy & NGX work
     D3D11StateGuard guard(s->ctx);
 
+    RtxHdrIpcCtrl* ipc = ProxyLiveIpc();
+    bool compareBypass = false;
+    if (ipc) {
+        if (InterlockedCompareExchange(&ipc->compareActive, 0, 0) != 0) {
+            const LONG ownerPid = InterlockedCompareExchange(&ipc->compareOwnerPid, 0, 0);
+            if (ownerPid > 0) {
+                const DWORD checkTick = GetTickCount();
+                if (s->compareCheckTick == 0 || checkTick - s->compareCheckTick >= 1000) {
+                    s->compareCheckTick = checkTick;
+                    if (!IsLiveProcessAlive(ownerPid)) {
+                        InterlockedExchange(&ipc->compareActive, 0);
+                        InterlockedExchange(&ipc->compareOwnerPid, 0);
+                    }
+                }
+            }
+        }
+        // Zero-latency original-image bypass: force native SDR passthrough via
+        // psNeutral, without touching any config file.
+        compareBypass = (InterlockedCompareExchange(&ipc->compareActive, 0, 0) != 0);
+    }
+
     const Params& P = s->params;
-    const bool hdrActive = s->winHdrEnabled && (P.hdrEnabled != 0) && (P.wpHdrEnabled != 0);
+    const bool hdrActive = !compareBypass && s->winHdrEnabled &&
+                           (P.hdrEnabled != 0) && (P.wpHdrEnabled != 0);
 
     if (hdrActive && s->ngx && rbd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
         // Copy or convert shadowTex -> inTex (R8G8B8A8_UNORM)
@@ -846,6 +1020,47 @@ void WrapperProcessFrame(IDXGISwapChain* real, DXGI_FORMAT origFmt, const char* 
         s->frames++;
         if (s->frames == 1 || s->frames % 600 == 0) {
             HdrLog("fallback HDR frames=%lld (white=%.2f peak=%.2f)", s->frames, white, peak);
+        }
+    }
+
+    // Clean shadow-backbuffer capture (replaces desktop BitBlt screenshots).
+    // Runs inside the state guard so D3D11 state is fully restored afterwards.
+    if (ipc && s->shadowSrv && s->vs && s->psCopy && s->smp) {
+        const LONG reqSeq = InterlockedCompareExchange(&ipc->captureReqSeq, 0, 0);
+        const bool monMatch = ipc->captureMonitorKey[0] == '\0' || s->monitorKey.empty() ||
+                              _stricmp(ipc->captureMonitorKey, s->monitorKey.c_str()) == 0;
+        const bool broadcast = (ipc->captureMonitorKey[0] == '\0');
+        static LONG g_broadcastCaptureSeq = 0;
+        const bool onDemand = (reqSeq != s->lastCaptureSeq) && monMatch &&
+                              (!broadcast || reqSeq != InterlockedCompareExchange(&g_broadcastCaptureSeq, 0, 0));
+
+        if (s->wpId != s->autoCapWpId) {
+            s->autoCapFrames = 0;
+            s->autoCapWpId = s->wpId;
+        }
+        if (s->autoCapFrames < 1000000u) s->autoCapFrames++;
+        const std::string monKey = SanitizePreviewMonitorKey(s->monitorKey);
+        const std::wstring monPath = LivePreviewBmpPath(DataDir(), monKey);
+        const std::wstring genericPath = LivePreviewBmpPath(DataDir(), "");
+
+        // Frame ~25 avoids the initial black frame; capture once per wallpaper so
+        // the panel still has a clean frame even if WE pauses rendering later.
+        const bool autoCapture = (!onDemand && s->autoCapFrames == 25);
+        if (onDemand || autoCapture) {
+            const std::wstring target = (autoCapture || !monKey.empty()) ? monPath : genericPath;
+            if (CaptureShadowBufferToBmp(s, target, guard)) {
+                InterlockedExchange(&ipc->captureW, (LONG)s->capW);
+                InterlockedExchange(&ipc->captureH, (LONG)s->capH);
+                strncpy_s(ipc->captureWpId, sizeof(ipc->captureWpId),
+                          s->wpId.c_str(), _TRUNCATE);
+                // Keep the generic fallback in sync with the monitor-specific file.
+                if (target != genericPath) {
+                    CaptureShadowBufferToBmp(s, genericPath, guard);
+                }
+                s->lastCaptureSeq = reqSeq;
+                if (broadcast) InterlockedExchange(&g_broadcastCaptureSeq, reqSeq);
+                if (onDemand) InterlockedExchange(&ipc->captureAckSeq, reqSeq);
+            }
         }
     }
 

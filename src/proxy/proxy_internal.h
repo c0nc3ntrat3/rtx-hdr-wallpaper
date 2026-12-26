@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "hdr_math.h"
+#include "live_ipc.h"
 #include "ngx_hdr.h"
 
 // ---------------------------------------------------------------- Configuration model
@@ -224,6 +225,17 @@ struct ScState {
     UINT bloomW = 0, bloomH = 0;
     bool bloomUsed = false;    // bloom passes ran successfully for this frame
 
+    // Clean shadow-backbuffer preview capture (live-preview-<monKey>.bmp).
+    ID3D11Texture2D* capTex = nullptr;
+    ID3D11RenderTargetView* capRtv = nullptr;
+    ID3D11Texture2D* capStaging = nullptr;
+    UINT capW = 0, capH = 0;
+    DXGI_FORMAT capFmt = DXGI_FORMAT_UNKNOWN;
+    LONG lastCaptureSeq = 0;
+    std::string autoCapWpId;
+    UINT autoCapFrames = 0;
+    DWORD compareCheckTick = 0; // throttle stale compareOwnerPid liveness checks
+
     // Real back-buffer RTV cache (up to 4 flip-model buffers). Weak texture
     // keys + owned RTVs; cleared by ReleaseCachedRealRtvs().
     CachedRtv cachedRtvs[kMaxCachedRtvs] = {};
@@ -294,8 +306,11 @@ void ReleaseCurveLut(ScState* s);
 
 // ---------------------------------------------------------------- proxy_pipeline.cpp
 struct D3D11StateGuard;
+RtxHdrIpcCtrl* ProxyLiveIpc();
 bool EnsureProcessingResources(ScState* s, UINT w, UINT h, DXGI_FORMAT realFmt);
 void ReleaseProcessingResources(ScState* s);
+bool CaptureShadowBufferToBmp(ScState* s, const std::wstring& dstPath, D3D11StateGuard& guard);
+void ReleaseCaptureResources(ScState* s);
 bool EnsureBloom(ScState* s);
 void ReleaseBloom(ScState* s);
 bool RunBloomPasses(ScState* s, D3D11StateGuard& guard, bool postActive);

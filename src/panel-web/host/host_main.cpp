@@ -210,13 +210,22 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_wpId != g_lastWpId || g_installOk != g_lastInstallOk) {
                 g_lastWpId = g_wpId;
                 g_lastInstallOk = g_installOk;
+                ReleaseWallpaperBackdrop();
+                g_wpBgIsLivePreview = false;
+                g_wpBgIsDesktopCapture = false;
+                HostRequestBackbufferCapture(true);
                 HostBumpPreviewRev();
                 PostJsonToWeb(BuildStateJson(HostGetSystemDark(), HostGetPreviewRev()));
             }
         }
         return 0;
 
+    case WM_ACTIVATE:
+        if (LOWORD(wp) == WA_INACTIVE) HostSetCompareBypass(false);
+        return 0;
+
     case WM_CLOSE:
+        HostSetCompareBypass(false);
         SaveWindowGeometry();
         KillTimer(hwnd, kTimerPoll);
         HostWebviewShutdown();
@@ -224,6 +233,7 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_DESTROY:
+        HostSetCompareBypass(false);
         g_hwnd = nullptr;
         ReleaseWallpaperBackdrop();
         ReleasePanelRenderCache();

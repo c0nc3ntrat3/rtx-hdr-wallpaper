@@ -5,6 +5,7 @@
 #error "tests/test_panel_web_bridge.cpp must be compiled with /DRTX_WEB_BRIDGE_TEST"
 #endif
 
+#define RTX_IPC_MAPPING_NAME L"Local\\RtxHdrIpcCtrlBridgeTestV1"
 #include "../src/panel-web/host/host_internal.h"
 
 #include <tlhelp32.h>
@@ -134,6 +135,7 @@ static void ResetBridgeState() {
     g_monitors.clear();
     ReleaseWallpaperBackdrop();
     g_wpBgIsDesktopCapture = false;
+    g_wpBgIsLivePreview = false;
     g_brushMask.assign(kMaskPixels, 0);
     g_brushLoadedFile.clear();
     g_canvasMaskUndo.clear();
@@ -276,6 +278,7 @@ static void TestBuildStateJson() {
         CHECK(Bool(*wp, "hdrOn"));
         CHECK(Bool(*wp, "hasPreview"));
         CHECK(Bool(*wp, "isDesktopCapture"));
+        CHECK(Str(*wp, "previewSource") == "thumbnail");
         CHECK(Num(*wp, "previewRev") == 42.0);
     }
     const JVal* cfg = root.Get("config");
@@ -549,6 +552,192 @@ static void TestBridgeMessages() {
     CHECK(ReplyType(HandleBridgeMessage("not json", nullptr)) == "error");
 }
 
+// ============================================================ 5. setConfig hdrEnabled sync
+static void TestSetConfigHdrSync() {
+    ResetBridgeState();
+    ClearAllTestData();
+    g_wpId = "wp_hdr_sync";
+    g_activeMonKey = "Monitor0";
+    g_wpHasProfile = true;
+    g_cfg.hdrEnabled = true;
+    SaveCurrentSettings();
+
+    JVal root;
+    CHECK(ParseState(HandleBridgeMessage(
+        R"JSON({"type":"setConfig","saveToWallpaper":true,"hdrEnabled":false,"contrast":0.71})JSON",
+        nullptr), root));
+    Config globalCfg;
+    ParseConfigFields(ReadAll(ConfigPath()), globalCfg, true);
+    CHECK(!globalCfg.hdrEnabled);
+    CHECK_NEAR(globalCfg.contrast, 0.50, 1e-6); // wallpaper-specific params stay out of config.json
+    auto profs = ReadProfilesMap();
+    CHECK(profs.find("wp_hdr_sync") != profs.end());
+    if (profs.find("wp_hdr_sync") != profs.end()) {
+        Config profCfg;
+        ParseConfigFields(profs["wp_hdr_sync"], profCfg, true);
+        CHECK_NEAR(profCfg.contrast, 0.71, 1e-6);
+    }
+    CHECK(g_wpHasProfile);
+    CHECK(!g_cfg.hdrEnabled);
+
+    CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"setConfig","hdrEnabled":true})JSON", nullptr), root));
+    ParseConfigFields(ReadAll(ConfigPath()), globalCfg, true);
+    CHECK(globalCfg.hdrEnabled);
+    profs = ReadProfilesMap();
+    CHECK(profs.find("wp_hdr_sync") != profs.end());
+    CHECK(g_cfg.hdrEnabled);
+}
+
+// ============================================================ 6. setCompare IPC + fallback
+static void TestSetCompare() {
+    ResetBridgeState();
+    ClearAllTestData();
+    g_wpId = "wp_compare";
+    g_activeMonKey = "Monitor0";
+    g_cfg.hdrEnabled = true;
+    SaveCurrentSettings();
+    const std::string cfgBefore = ReadAll(ConfigPath());
+
+    RtxHdrIpcCtrl* ipc = HostGetLiveIpc();
+    CHECK(ipc != nullptr);
+    if (!ipc) return;
+    InterlockedExchange(&ipc->compareActive, 0);
+    InterlockedExchange(&ipc->compareOwnerPid, 0);
+    InterlockedExchange(&ipc->proxyPid, (LONG)GetCurrentProcessId()); // simulate live proxy
+
+    JVal root;
+    CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"setCompare","active":true})JSON", nullptr), root));
+    CHECK(Bool(root, "compareActive"));
+    CHECK(InterlockedCompareExchange(&ipc->compareActive, 0, 0) == 1);
+    CHECK(InterlockedCompareExchange(&ipc->compareOwnerPid, 0, 0) == (LONG)GetCurrentProcessId());
+    CHECK(g_cfg.hdrEnabled);
+    CHECK(ReadAll(ConfigPath()) == cfgBefore); // zero disk writes with live IPC
+
+    CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"setCompare","active":false})JSON", nullptr), root));
+    CHECK(!Bool(root, "compareActive"));
+    CHECK(InterlockedCompareExchange(&ipc->compareActive, 0, 0) == 0);
+    CHECK(ReadAll(ConfigPath()) == cfgBefore);
+
+    // Legacy fallback: no live proxy -> temporary hdrEnabled toggle + precise restore
+    InterlockedExchange(&ipc->proxyPid, 0);
+    CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"setCompare","active":true})JSON", nullptr), root));
+    CHECK(!g_cfg.hdrEnabled);
+    Config c;
+    ParseConfigFields(ReadAll(ConfigPath()), c, true);
+    CHECK(!c.hdrEnabled);
+    CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"setCompare","active":false})JSON", nullptr), root));
+    CHECK(g_cfg.hdrEnabled);
+    ParseConfigFields(ReadAll(ConfigPath()), c, true);
+    CHECK(c.hdrEnabled);
+    CHECK(ReadAll(ConfigPath()) == cfgBefore);
+}
+
+// ============================================================ 7. saveWallpaperProfile
+static void TestSaveWallpaperProfile() {
+    ResetBridgeState();
+    ClearAllTestData();
+    g_wpId = "wp_profile_save";
+    g_activeMonKey = "Monitor0";
+    g_cfg.hdrEnabled = false;
+    g_cfg.contrast = 0.81;
+    g_cfg.vibrance = 19;
+    g_wpHasProfile = false;
+    g_brushMask[0] = 200; // brush has ink
+    g_cfg.regionMaskFile.clear();
+
+    JVal root;
+    CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"saveWallpaperProfile"})JSON", nullptr), root));
+    CHECK(g_wpHasProfile);
+    CHECK(!g_cfg.regionMaskFile.empty());
+    CHECK(FileExistsW(MaskDir() + L"\\" + Utf8ToWide(g_cfg.regionMaskFile)));
+    auto profs = ReadProfilesMap();
+    CHECK(profs.find("wp_profile_save") != profs.end());
+    if (profs.find("wp_profile_save") != profs.end()) {
+        Config pc;
+        ParseConfigFields(profs["wp_profile_save"], pc, true);
+        CHECK_NEAR(pc.contrast, 0.81, 1e-6);
+        CHECK(pc.vibrance == 19);
+    }
+    Config gc;
+    ParseConfigFields(ReadAll(ConfigPath()), gc, true);
+    CHECK(!gc.hdrEnabled);
+    CHECK(g_toastText == L"✓ 已保存当前预设为该壁纸的独立预设");
+}
+
+// ============================================================ 8. captureBackbuffer
+static bool WriteTestBmp24(const std::wstring& path, int w, int h, uint8_t b, uint8_t g, uint8_t r) {
+    const DWORD stride = ((DWORD)w * 3u + 3u) / 4u * 4u;
+    const DWORD image = stride * (DWORD)h;
+    BITMAPFILEHEADER bfh{};
+    bfh.bfType = 0x4D42;
+    bfh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    bfh.bfSize = bfh.bfOffBits + image;
+    BITMAPINFOHEADER bih{};
+    bih.biSize = sizeof(BITMAPINFOHEADER);
+    bih.biWidth = w;
+    bih.biHeight = h;
+    bih.biPlanes = 1;
+    bih.biBitCount = 24;
+    bih.biSizeImage = image;
+    std::string bytes((size_t)bfh.bfSize, '\0');
+    memcpy(&bytes[0], &bfh, sizeof(bfh));
+    memcpy(&bytes[sizeof(bfh)], &bih, sizeof(bih));
+    std::vector<uint8_t> row(stride, 0);
+    for (int x = 0; x < w; ++x) {
+        row[(size_t)x * 3 + 0] = b;
+        row[(size_t)x * 3 + 1] = g;
+        row[(size_t)x * 3 + 2] = r;
+    }
+    for (int y = 0; y < h; ++y) {
+        memcpy(&bytes[(size_t)bfh.bfOffBits + (size_t)y * stride], row.data(), stride);
+    }
+    WriteAll(path, bytes);
+    return FileExistsW(path);
+}
+
+static void TestCaptureBackbuffer() {
+    ResetBridgeState();
+    ClearAllTestData();
+    g_wpId = "wp_cap";
+    g_activeMonKey = "Monitor0";
+    g_wpPreviewPath = DataDir() + L"\\preview.jpg";
+    WriteAll(g_wpPreviewPath, "not an image"); // thumbnail fallback must not be used when live BMP exists
+    RtxHdrIpcCtrl* ipc = HostGetLiveIpc();
+    if (ipc) {
+        ipc->captureWpId[0] = '\0';
+        ipc->captureMonitorKey[0] = '\0';
+    }
+    const std::wstring livePath = LivePreviewBmpPath(DataDir(), "Monitor0");
+    CHECK(WriteTestBmp24(livePath, 16, 16, 40, 120, 220));
+
+    JVal root;
+    CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"captureBackbuffer"})JSON", nullptr), root));
+    CHECK(g_wpBgBmp != nullptr);
+    CHECK(!g_wpBgIsDesktopCapture);
+    CHECK(g_wpBgIsLivePreview);
+    const JVal* wp = root.Get("wallpaper");
+    CHECK(wp && Bool(*wp, "hasPreview"));
+    CHECK(wp && Str(*wp, "previewSource") == "backbuffer");
+    uint8_t rr = 0, gg = 0, bb = 0;
+    CHECK(SampleBitmapAvgRgb(g_wpBgBmp, 0.5, 0.5, rr, gg, bb));
+    CHECK_NEAR(rr, 220, 8); CHECK_NEAR(gg, 120, 8); CHECK_NEAR(bb, 40, 8);
+
+    // captureDesktop is a compatibility alias forwarding to backbuffer capture.
+    CHECK(WriteTestBmp24(livePath, 16, 16, 200, 30, 10));
+    CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"captureDesktop"})JSON", nullptr), root));
+    CHECK(!g_wpBgIsDesktopCapture && g_wpBgIsLivePreview);
+    CHECK(SampleBitmapAvgRgb(g_wpBgBmp, 0.5, 0.5, rr, gg, bb));
+    CHECK_NEAR(rr, 10, 8); CHECK_NEAR(gg, 30, 8); CHECK_NEAR(bb, 200, 8);
+
+    // No live BMP -> thumbnail fallback, never a desktop BitBlt capture.
+    DeleteFileW(livePath.c_str());
+    DeleteFileW(LivePreviewBmpPath(DataDir(), "").c_str());
+    CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"captureBackbuffer"})JSON", nullptr), root));
+    CHECK(!g_wpBgIsDesktopCapture && !g_wpBgIsLivePreview);
+    wp = root.Get("wallpaper");
+    CHECK(wp && Str(*wp, "previewSource") == "thumbnail");
+}
+
 int main() {
     std::printf("RTX HDR WebView2 bridge tests (headless, isolated data dir)\n");
     if (!SetupIsolatedDataDir()) {
@@ -561,14 +750,22 @@ int main() {
     CHECK(gdipStatus == Ok);
     HostInitShims();
     if (gdipStatus == Ok) {
-        std::printf("[1/4] BuildStateJson completeness\n");
+        std::printf("[1/8] BuildStateJson completeness\n");
         TestBuildStateJson();
-        std::printf("[2/4] ApplyConfigPatchJson partial/full/empty-regions/curve\n");
+        std::printf("[2/8] ApplyConfigPatchJson partial/full/empty-regions/curve\n");
         TestApplyConfigPatchJson();
-        std::printf("[3/4] Base64 mask codec strict length\n");
+        std::printf("[3/8] Base64 mask codec strict length\n");
         TestBase64Mask();
-        std::printf("[4/4] bridge dispatch + uiPrefs/windowMode persistence\n");
+        std::printf("[4/8] bridge dispatch + uiPrefs/windowMode persistence\n");
         TestBridgeMessages();
+        std::printf("[5/8] setConfig hdrEnabled sync with independent profile\n");
+        TestSetConfigHdrSync();
+        std::printf("[6/8] setCompare IPC fast path and legacy fallback\n");
+        TestSetCompare();
+        std::printf("[7/8] saveWallpaperProfile independent preset\n");
+        TestSaveWallpaperProfile();
+        std::printf("[8/8] captureBackbuffer clean preview (no desktop BitBlt)\n");
+        TestCaptureBackbuffer();
     }
     if (gdipStatus == Ok) GdiplusShutdown(gdipToken);
     RestoreEnv();

@@ -40,6 +40,56 @@ static bool GetStrField(const JVal& root, const char* key, std::string* out) {
     return p->GetStr(key, out) || root.GetStr(key, out);
 }
 
+// ---------------- Shared live IPC (compare bypass + proxy liveness) ----------------
+RtxHdrIpcCtrl* HostGetLiveIpc() {
+    static LiveIpcHandle ipc = OpenOrCreateLiveIpc();
+    if (!ipc.valid()) ipc = OpenOrCreateLiveIpc();
+    return ipc.get();
+}
+
+bool HostIsLiveProxyRunning() {
+    RtxHdrIpcCtrl* ipc = HostGetLiveIpc();
+    return ipc && IsLiveProcessAlive(InterlockedCompareExchange(&ipc->proxyPid, 0, 0));
+}
+
+static bool g_compareFallbackActive = false;
+static int g_compareFallbackHdrEnabled = 1;
+
+void HostSetCompareBypass(bool active) {
+    RtxHdrIpcCtrl* ipc = HostGetLiveIpc();
+    const bool ipcLive = HostIsLiveProxyRunning();
+    if (ipcLive && ipc) {
+        // Zero disk IO when the new dxgi.dll is loaded: the proxy switches to
+        // psNeutral on its very next Present frame.
+        if (active) {
+            InterlockedExchange(&ipc->compareOwnerPid, (LONG)GetCurrentProcessId());
+            InterlockedExchange(&ipc->compareActive, 1);
+        } else {
+            InterlockedExchange(&ipc->compareActive, 0);
+            InterlockedExchange(&ipc->compareOwnerPid, 0);
+        }
+    }
+    // Legacy dxgi.dll (or no proxy yet): temporarily flip g_cfg.hdrEnabled and
+    // persist it, then restore the exact original value on release.
+    if (active && !g_compareFallbackActive && !ipcLive) {
+        g_compareFallbackHdrEnabled = g_cfg.hdrEnabled;
+        g_compareFallbackActive = true;
+        g_cfg.hdrEnabled = 0;
+        SaveCurrentSettings();
+    } else if (!active && g_compareFallbackActive) {
+        g_compareFallbackActive = false;
+        g_cfg.hdrEnabled = g_compareFallbackHdrEnabled;
+        SaveCurrentSettings();
+    }
+}
+
+std::string HostPreviewSource() {
+    const bool hasThumb = !g_wpPreviewPath.empty() && FileExistsW(g_wpPreviewPath);
+    if (g_wpBgIsLivePreview && g_wpBgBmp) return "backbuffer";
+    if (hasThumb) return "thumbnail";
+    return "none";
+}
+
 // ---------------- Base64 mask codec (strict 294,912-byte payload) ----------------
 static int Base64Val(unsigned char c) {
     if (c >= 'A' && c <= 'Z') return c - 'A';
@@ -153,8 +203,9 @@ std::string BuildStateJson(bool systemDark, int previewRev) {
     Append(out, "title", JWStr(g_wpTitle));
     Append(out, "hasProfile", JBool(g_wpHasProfile));
     Append(out, "hdrOn", JBool(g_wpHdrOn));
-    Append(out, "hasPreview", JBool(!g_wpPreviewPath.empty() && FileExistsW(g_wpPreviewPath)));
+    Append(out, "hasPreview", JBool(HostPreviewSource() != "none"));
     Append(out, "isDesktopCapture", JBool(g_wpBgIsDesktopCapture));
+    Append(out, "previewSource", JStr(HostPreviewSource()));
     Append(out, "previewRev", JInt(previewRev), false);
     out += "},\n";
 
@@ -280,6 +331,8 @@ std::string HandleBridgeMessage(const std::string& rawJson, HWND hwnd) {
     if (!root.GetStr("type", &type)) return ErrorReply("missing message type");
 
     if (type == "ready") {
+        HostRequestBackbufferCapture(true);
+        HostBumpPreviewRev();
         return PushState();
     }
 
@@ -287,8 +340,10 @@ std::string HandleBridgeMessage(const std::string& rawJson, HWND hwnd) {
         bool saveToWallpaper = false;
         std::string err;
         if (!ApplyConfigPatchJson(rawJson, saveToWallpaper, err)) return ErrorReply(err);
-        if (saveToWallpaper && !g_wpId.empty()) SaveAsWallpaperProfile();
-        else SaveCurrentSettings();
+        if (saveToWallpaper && !g_wpId.empty()) g_wpHasProfile = true;
+        // SaveCurrentSettings syncs hdrEnabled to config.json AND writes the
+        // per-wallpaper profile when g_wpHasProfile is set.
+        SaveCurrentSettings();
         return PushState();
     }
 
@@ -315,6 +370,7 @@ std::string HandleBridgeMessage(const std::string& rawJson, HWND hwnd) {
             LoadConfigForCurrentWallpaper();
             EnsureRegions();
             EnsureBrushLoaded();
+            HostRequestBackbufferCapture(true);
             HostBumpPreviewRev();
             ShowToast(hwnd, (m.primary ? L"✓ 已切换到主屏" : L"✓ 已切换到副屏"));
         }
@@ -330,8 +386,15 @@ std::string HandleBridgeMessage(const std::string& rawJson, HWND hwnd) {
     }
 
     if (type == "saveWallpaperProfile") {
-        SaveAsWallpaperProfile();
-        ShowToast(hwnd, L"✓ 已保存当前壁纸的独立配置");
+        if (!g_wpId.empty()) {
+            if (MaskHasInk(g_brushMask) && g_cfg.regionMaskFile.empty()) {
+                WriteMaskFileAtomic(MaskDir() + L"\\" + EnsureMaskFileNameW(), g_brushMask);
+            }
+            g_wpHasProfile = true;
+            SaveAsWallpaperProfile();
+            SaveCurrentSettings();
+        }
+        ShowToast(hwnd, L"✓ 已保存当前预设为该壁纸的独立预设");
         return PushState();
     }
 
@@ -371,18 +434,9 @@ std::string HandleBridgeMessage(const std::string& rawJson, HWND hwnd) {
         GetBoolField(root, "contiguous", &contiguous);
 
         if (!g_wpBgBmp) {
-            EnsureWallpaperBackdrop();
-            if (!g_wpBgBmp) {
-                Bitmap* cap = CapturePrimaryDesktopToBitmap(640, 360);
-                if (cap) {
-                    ReleaseWallpaperBackdrop();
-                    g_wpBgBmp = cap;
-                    g_wpBgLoadedPath.clear();
-                    g_wpBgIsDesktopCapture = true;
-                }
-            }
+            if (!HostRequestBackbufferCapture(false)) EnsureWallpaperBackdrop();
         }
-        if (!g_wpBgBmp) return ErrorReply("no preview or desktop image available");
+        if (!g_wpBgBmp) return ErrorReply("no preview image available");
         EnsureBrushLoaded();
         PushCanvasMaskUndo();
         const int changed = ApplyMagicWandOnBitmap(g_wpBgBmp, g_brushMask, nx, ny,
@@ -394,10 +448,26 @@ std::string HandleBridgeMessage(const std::string& rawJson, HWND hwnd) {
         return StateWithChangedPixels(changed);
     }
 
-    if (type == "captureDesktop") {
-        if (!CaptureDesktopBackdrop(hwnd)) return ErrorReply("desktop capture failed");
+    if (type == "captureBackbuffer" || type == "captureDesktop") {
+        const bool ok = HostRequestBackbufferCapture(true);
+        if (!ok && !HostIsLiveProxyRunning()) {
+            ShowToast(hwnd, L"未检测到运行中的新版 dxgi.dll，当前使用壁纸缩略图预览");
+        }
+        (void)hwnd;
         HostBumpPreviewRev();
         return PushState();
+    }
+
+    if (type == "setCompare") {
+        bool active = false;
+        if (!GetBoolField(root, "active", &active)) return ErrorReply("missing active");
+        HostSetCompareBypass(active);
+        std::string state = PushState();
+        const size_t open = state.find('{');
+        if (open != std::string::npos) {
+            state.insert(open + 1, std::string("\"compareActive\": ") + JBool(active) + ",");
+        }
+        return state;
     }
 
     if (type == "openOverlay") {
@@ -487,6 +557,10 @@ std::string HandleBridgeMessage(const std::string& rawJson, HWND hwnd) {
         SanitizePanelUiPrefs(g_uiPrefs);
         SavePanelUiPrefs();
         HostApplyWindowMode(mode);
+        if (mode == "studio") {
+            HostRequestBackbufferCapture(true);
+            HostBumpPreviewRev();
+        }
         return PushState();
     }
 

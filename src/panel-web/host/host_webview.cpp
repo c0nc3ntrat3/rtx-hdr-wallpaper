@@ -85,9 +85,14 @@ static std::string EncodePreviewPng() {
     Bitmap* loaded = nullptr;
     if (g_wpBgBmp) {
         src = g_wpBgBmp;
-    } else if (!g_wpPreviewPath.empty() && FileExistsW(g_wpPreviewPath)) {
-        loaded = new Bitmap(g_wpPreviewPath.c_str());
-        if (loaded->GetLastStatus() == Ok) {
+    } else {
+        std::wstring livePath = LivePreviewBmpPath(DataDir(), SanitizePreviewMonitorKey(g_activeMonKey));
+        if (!FileExistsW(livePath)) livePath = LivePreviewBmpPath(DataDir(), "");
+        std::wstring chosen = FileExistsW(livePath) ? livePath : g_wpPreviewPath;
+        if (!chosen.empty() && FileExistsW(chosen)) {
+            loaded = new Bitmap(chosen.c_str());
+        }
+        if (loaded && loaded->GetLastStatus() == Ok) {
             src = loaded;
         } else {
             delete loaded;

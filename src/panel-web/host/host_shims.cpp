@@ -9,8 +9,10 @@
 HWND g_hwnd = nullptr;
 std::wstring g_toastText;
 DWORD g_toastExpire = 0;
+bool g_wpBgIsLivePreview = false;
 static bool g_hostSystemDark = false;
 static int g_hostPreviewRev = 0;
+static std::string g_livePreviewWpId;
 
 // UI globals referenced by the reused panel modules.
 int g_activeTab = 0;
@@ -85,6 +87,103 @@ static void OnOverlayClosed(bool applied, const std::wstring& msg) {
 void HostInitShims() {
     SetOverlayClosedHook(OnOverlayClosed);
 }
+
+// Load a clean backbuffer BMP (or thumbnail) into the 640x360 canvas backdrop.
+// g_wpBgLoadedPath is kept in sync with g_wpPreviewPath so EnsureWallpaperBackdrop()
+// from the reused panel modules never replaces the live preview with a stale JPEG.
+static bool LoadLivePreviewBitmap(const std::wstring& path) {
+    if (!FileExistsW(path)) return false;
+    Image img(path.c_str());
+    if (img.GetLastStatus() != Ok) return false;
+    const UINT iw = img.GetWidth(), ih = img.GetHeight();
+    if (iw == 0 || ih == 0) return false;
+
+    const int dstW = 640, dstH = 360;
+    Bitmap* bmp = new Bitmap(dstW, dstH, PixelFormat32bppPARGB);
+    if (bmp->GetLastStatus() != Ok) { delete bmp; return false; }
+    Graphics bg(bmp);
+    bg.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+    const double srcAsp = (double)iw / (double)ih;
+    const double dstAsp = (double)dstW / (double)dstH;
+    double sx = 0, sy = 0, sw = (double)iw, sh = (double)ih;
+    if (srcAsp > dstAsp) {
+        sw = (double)ih * dstAsp;
+        sx = ((double)iw - sw) * 0.5;
+    } else if (srcAsp < dstAsp) {
+        sh = (double)iw / dstAsp;
+        sy = ((double)ih - sh) * 0.5;
+    }
+    bg.DrawImage(&img, RectF(0, 0, (REAL)dstW, (REAL)dstH),
+                 (REAL)sx, (REAL)sy, (REAL)sw, (REAL)sh, UnitPixel);
+    ReleaseWallpaperBackdrop();
+    g_wpBgBmp = bmp;
+    g_wpBgLoadedPath = g_wpPreviewPath;
+    g_wpBgIsDesktopCapture = false;
+    g_wpBgIsLivePreview = true;
+    g_livePreviewWpId = g_wpId;
+    g_showCanvasBg = true;
+    return true;
+}
+
+static bool LivePreviewWpMatches(RtxHdrIpcCtrl* ipc) {
+    const char* capWp = ipc ? ipc->captureWpId : "";
+    return capWp[0] == '\0' || g_wpId.empty() || _stricmp(capWp, g_wpId.c_str()) == 0;
+}
+
+#ifndef RTX_WEB_BRIDGE_TEST
+// Ask the live proxy for a clean shadow-backbuffer frame and load it as the
+// canvas/preview backdrop. Never hides the window or BitBlt-captures the desktop.
+bool HostRequestBackbufferCapture(bool waitForFresh) {
+    if (g_wpBgIsLivePreview && g_livePreviewWpId != g_wpId) {
+        ReleaseWallpaperBackdrop();
+        g_wpBgIsLivePreview = false;
+    }
+    RtxHdrIpcCtrl* ipc = HostGetLiveIpc();
+    const bool liveProxy = HostIsLiveProxyRunning();
+    const std::string monKey = SanitizePreviewMonitorKey(g_activeMonKey);
+    const std::wstring monPath = LivePreviewBmpPath(DataDir(), monKey);
+    const std::wstring genericPath = LivePreviewBmpPath(DataDir(), "");
+
+    if (ipc && (liveProxy || waitForFresh)) {
+        strncpy_s(ipc->captureMonitorKey, sizeof(ipc->captureMonitorKey),
+                  monKey.c_str(), _TRUNCATE);
+        const LONG req = InterlockedIncrement(&ipc->captureReqSeq);
+        for (int i = 0; i < 13; ++i) {
+            if (InterlockedCompareExchange(&ipc->captureAckSeq, 0, 0) == req) break;
+            Sleep(20);
+        }
+    }
+    if (LivePreviewWpMatches(ipc) && LoadLivePreviewBitmap(monPath)) return true;
+    if (LivePreviewWpMatches(ipc) && LoadLivePreviewBitmap(genericPath)) return true;
+    // Silent fallback to the wallpaper's own thumbnail; no desktop screenshot.
+    g_wpBgIsLivePreview = false;
+    g_wpBgLoadedPath.clear();
+    g_wpBgIsDesktopCapture = false;
+    EnsureWallpaperBackdrop();
+    return false;
+}
+#else
+// Headless test stub: loads a pre-seeded live-preview BMP from the isolated
+// data dir without requiring a running proxy or any desktop capture.
+bool HostRequestBackbufferCapture(bool waitForFresh) {
+    (void)waitForFresh;
+    if (g_wpBgIsLivePreview && g_livePreviewWpId != g_wpId) {
+        ReleaseWallpaperBackdrop();
+        g_wpBgIsLivePreview = false;
+    }
+    RtxHdrIpcCtrl* ipc = HostGetLiveIpc();
+    const std::string monKey = SanitizePreviewMonitorKey(g_activeMonKey);
+    const std::wstring monPath = LivePreviewBmpPath(DataDir(), monKey);
+    const std::wstring genericPath = LivePreviewBmpPath(DataDir(), "");
+    if (LivePreviewWpMatches(ipc) && LoadLivePreviewBitmap(monPath)) return true;
+    if (LivePreviewWpMatches(ipc) && LoadLivePreviewBitmap(genericPath)) return true;
+    g_wpBgIsLivePreview = false;
+    g_wpBgLoadedPath.clear();
+    g_wpBgIsDesktopCapture = false;
+    EnsureWallpaperBackdrop();
+    return false;
+}
+#endif
 
 // Minimal system UI glue expected by panel_canvas.cpp / panel_overlay.cpp.
 void EnterMaskEditView(int target) {

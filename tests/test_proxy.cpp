@@ -16,7 +16,10 @@
 //                                    per-layer local colour grade, brush
 //                                    exclusion strength, cached RTV lifecycle
 //   5. ReloadParamsForState          file-change reload + throttles
+//   6. Shared live IPC               layout, compareActive bypass, clean
+//                                    shadow-backbuffer BMP capture
 
+#define RTX_IPC_MAPPING_NAME L"Local\\RtxHdrIpcCtrlProxyTestV1"
 #include "hdr_math.h"
 #include "proxy_internal.h"
 #include "proxy_shaders.h"
@@ -1855,17 +1858,359 @@ static void TestReloadParams() {
 }
 
 // ============================================================ main
+// ============================================================ 6. shared live IPC
+static void TestLiveIpcLayout() {
+    static_assert(sizeof(RtxHdrIpcCtrl) == 132, "RtxHdrIpcCtrl POD size");
+    static_assert(offsetof(RtxHdrIpcCtrl, magic) == 0, "magic");
+    static_assert(offsetof(RtxHdrIpcCtrl, version) == 4, "version");
+    static_assert(offsetof(RtxHdrIpcCtrl, proxyPid) == 8, "proxyPid");
+    static_assert(offsetof(RtxHdrIpcCtrl, compareActive) == 12, "compareActive");
+    static_assert(offsetof(RtxHdrIpcCtrl, compareOwnerPid) == 16, "compareOwnerPid");
+    static_assert(offsetof(RtxHdrIpcCtrl, captureReqSeq) == 20, "captureReqSeq");
+    static_assert(offsetof(RtxHdrIpcCtrl, captureAckSeq) == 24, "captureAckSeq");
+    static_assert(offsetof(RtxHdrIpcCtrl, captureW) == 28, "captureW");
+    static_assert(offsetof(RtxHdrIpcCtrl, captureH) == 32, "captureH");
+    static_assert(offsetof(RtxHdrIpcCtrl, captureMonitorKey) == 36, "captureMonitorKey");
+    static_assert(offsetof(RtxHdrIpcCtrl, captureWpId) == 68, "captureWpId");
+    volatile uint32_t magic = kRtxHdrIpcMagic;
+    volatile uint32_t version = kRtxHdrIpcVersion;
+    CHECK(magic == 0x52545849u);
+    CHECK(version == 1u);
+    CHECK(SanitizePreviewMonitorKey("Monitor0") == "Monitor0");
+    CHECK(SanitizePreviewMonitorKey("Monitor-1_A") == "Monitor-1_A");
+    CHECK(SanitizePreviewMonitorKey("bad/..\\key!") == "badkey");
+    CHECK(SanitizePreviewMonitorKey(std::string(64, 'M')).size() == 24);
+    CHECK(LivePreviewBmpPath(L"C:\\data", "Monitor7") == L"C:\\data\\live-preview-Monitor7.bmp");
+    CHECK(LivePreviewBmpPath(L"C:\\data", "") == L"C:\\data\\live-preview.bmp");
+    CHECK(LivePreviewBmpPath(L"C:\\data", "!!!") == L"C:\\data\\live-preview.bmp");
+
+    LiveIpcHandle ipc = OpenOrCreateLiveIpc();
+    CHECK(ipc.valid());
+    if (ipc.valid()) {
+        CHECK(ipc.get()->magic == kRtxHdrIpcMagic);
+        CHECK(ipc.get()->version == kRtxHdrIpcVersion);
+        InterlockedExchange(&ipc.get()->compareActive, 1);
+        LiveIpcHandle second = OpenOrCreateLiveIpc();
+        CHECK(second.valid());
+        if (second.valid()) {
+            CHECK(InterlockedCompareExchange(&second.get()->compareActive, 0, 0) == 1);
+        }
+        InterlockedExchange(&ipc.get()->compareActive, 0);
+        CHECK(!IsLiveProcessAlive(0x7FFFFFFF));
+        CHECK(IsLiveProcessAlive((LONG)GetCurrentProcessId()));
+    }
+}
+
+// Minimal IDXGISwapChain4 stand-in so WrapperProcessFrame can be exercised
+// end-to-end on WARP without a real DWM swapchain.
+class FakeSwapChain final : public IDXGISwapChain4 {
+public:
+    FakeSwapChain(ID3D11Device* dev, ID3D11Texture2D* back) : dev_(dev), back_(back) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IDXGIObject) ||
+            riid == __uuidof(IDXGIDeviceSubObject) || riid == __uuidof(IDXGISwapChain) ||
+            riid == __uuidof(IDXGISwapChain1) || riid == __uuidof(IDXGISwapChain2) ||
+            riid == __uuidof(IDXGISwapChain3) || riid == __uuidof(IDXGISwapChain4)) {
+            AddRef();
+            *ppv = static_cast<IDXGISwapChain4*>(this);
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_); }
+    ULONG STDMETHODCALLTYPE Release() override { return InterlockedDecrement(&ref_); }
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void** d) override {
+        return dev_ ? dev_->QueryInterface(riid, d) : E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetParent(REFIID, void**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetBuffer(UINT idx, REFIID riid, void** surf) override {
+        if (!surf) return E_POINTER;
+        *surf = nullptr;
+        if (idx != 0 || !back_) return E_INVALIDARG;
+        return back_->QueryInterface(riid, surf);
+    }
+    HRESULT STDMETHODCALLTYPE Present(UINT, UINT) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL, IDXGIOutput*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetFullscreenState(BOOL*, IDXGIOutput**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT, UINT, UINT, DXGI_FORMAT, UINT) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetContainingOutput(IDXGIOutput**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetDesc1(DXGI_SWAP_CHAIN_DESC1*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetFullscreenDesc(DXGI_SWAP_CHAIN_FULLSCREEN_DESC*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetHwnd(HWND*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetCoreWindow(REFIID, void**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Present1(UINT, UINT, const DXGI_PRESENT_PARAMETERS*) override { return E_NOTIMPL; }
+    BOOL STDMETHODCALLTYPE IsTemporaryMonoSupported() override { return FALSE; }
+    HRESULT STDMETHODCALLTYPE GetRestrictToOutput(IDXGIOutput**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetBackgroundColor(const DXGI_RGBA*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetBackgroundColor(DXGI_RGBA*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetRotation(DXGI_MODE_ROTATION) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetRotation(DXGI_MODE_ROTATION*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetSourceSize(UINT, UINT) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetSourceSize(UINT*, UINT*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT*) override { return E_NOTIMPL; }
+    HANDLE STDMETHODCALLTYPE GetFrameLatencyWaitableObject() override { return nullptr; }
+    HRESULT STDMETHODCALLTYPE SetMatrixTransform(const DXGI_MATRIX_3X2_F*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetMatrixTransform(DXGI_MATRIX_3X2_F*) override { return E_NOTIMPL; }
+    UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() override { return 0; }
+    HRESULT STDMETHODCALLTYPE CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE, UINT*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT, UINT, UINT, DXGI_FORMAT, UINT,
+                                             const UINT*, IUnknown* const*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE, UINT, void*) override { return E_NOTIMPL; }
+
+private:
+    ID3D11Device* dev_ = nullptr;
+    ID3D11Texture2D* back_ = nullptr;
+    ULONG ref_ = 1;
+};
+
+static bool ReadBmp24Center(const std::wstring& path, LONG& w, LONG& h,
+                            uint8_t& bOut, uint8_t& gOut, uint8_t& rOut) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(file, &sz) || sz.QuadPart < 54 || sz.QuadPart > 16 * 1024 * 1024) {
+        CloseHandle(file);
+        return false;
+    }
+    std::string bytes((size_t)sz.QuadPart, '\0');
+    DWORD got = 0;
+    const bool readOk = ReadFile(file, &bytes[0], (DWORD)bytes.size(), &got, nullptr) != FALSE &&
+                        got == bytes.size();
+    CloseHandle(file);
+    if (!readOk) return false;
+
+    BITMAPFILEHEADER bfh{};
+    BITMAPINFOHEADER bih{};
+    memcpy(&bfh, bytes.data(), sizeof(bfh));
+    memcpy(&bih, bytes.data() + sizeof(bfh), sizeof(bih));
+    if (bfh.bfType != 0x4D42 || bih.biBitCount != 24 || bih.biCompression != BI_RGB ||
+        bih.biPlanes != 1 || bfh.bfSize != bytes.size()) return false;
+    w = bih.biWidth;
+    h = bih.biHeight;
+    if (w < 1 || h < 1) return false;
+    const size_t stride = (((size_t)w * 3 + 3) / 4) * 4;
+    if (bytes.size() < sizeof(bfh) + sizeof(bih) + stride * (size_t)h) return false;
+    const size_t off = sizeof(bfh) + sizeof(bih) +
+                       (size_t)(h - 1 - h / 2) * stride + (size_t)(w / 2) * 3;
+    bOut = (uint8_t)bytes[off];
+    gOut = (uint8_t)bytes[off + 1];
+    rOut = (uint8_t)bytes[off + 2];
+    return true;
+}
+
+static void TestCaptureShadowBufferToBmp() {
+    PipeFixture f;
+    CHECK(f.Init(64, 64));
+    if (!f.s.ready) return;
+    ScState& s = f.s;
+    const std::wstring dir = DataDir();
+    CreateDirectoryW(dir.c_str(), nullptr);
+    const std::wstring unormPath = dir + L"\\test_cap_unorm.bmp";
+    const std::wstring srgbPath = dir + L"\\test_cap_srgb.bmp";
+
+    // UNORM shadow buffer: sampled/written 1:1, BMP must hold exact BGR bytes.
+    UploadRgba8(s.ctx, s.shadowTex, 64, 64, 210, 90, 45);
+    {
+        D3D11StateGuard guard(s.ctx);
+        CHECK(CaptureShadowBufferToBmp(&s, unormPath, guard));
+    }
+    CHECK(s.capTex != nullptr && s.capRtv != nullptr && s.capStaging != nullptr);
+    CHECK(s.capW == 64 && s.capH == 64 && s.capFmt == DXGI_FORMAT_R8G8B8A8_UNORM);
+    LONG bw = 0, bh = 0;
+    uint8_t b = 0, g = 0, r = 0;
+    CHECK(ReadBmp24Center(unormPath, bw, bh, b, g, r));
+    CHECK(bw == 64 && bh == 64);
+    CHECK_NEAR(b, 45, 1.0); CHECK_NEAR(g, 90, 1.0); CHECK_NEAR(r, 210, 1.0);
+
+    // SRGB shadow buffer: shader decodes sRGB on sample and re-encodes on RTV
+    // write, so the 24-bit BMP preserves the original encoded colour.
+    ReleaseShadowBuffer(&s);
+    s.shadowTex = CreateTex2D(s.dev, 64, 64, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                              D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
+    CHECK(s.shadowTex != nullptr);
+    if (s.shadowTex) {
+        CHECK(SUCCEEDED(s.dev->CreateShaderResourceView(s.shadowTex, nullptr, &s.shadowSrv)));
+        s.shadowW = s.shadowH = 64;
+        s.shadowFmt = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        UploadRgba8(s.ctx, s.shadowTex, 64, 64, 60, 180, 230);
+        {
+            D3D11StateGuard guard(s.ctx);
+            CHECK(CaptureShadowBufferToBmp(&s, srgbPath, guard));
+        }
+        CHECK(s.capFmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+        bw = bh = 0; b = g = r = 0;
+        CHECK(ReadBmp24Center(srgbPath, bw, bh, b, g, r));
+        CHECK(bw == 64 && bh == 64);
+        CHECK_NEAR(b, 230, 2.0); CHECK_NEAR(g, 180, 2.0); CHECK_NEAR(r, 60, 2.0);
+    }
+
+    // ReleaseProcessingResources must release capRtv/capTex/capStaging with no leaks.
+    ID3D11Texture2D* texProbe = s.capTex;
+    ID3D11Texture2D* stgProbe = s.capStaging;
+    CHECK(texProbe != nullptr && stgProbe != nullptr);
+    if (texProbe && stgProbe) {
+        texProbe->AddRef();
+        stgProbe->AddRef();
+        ReleaseProcessingResources(&s);
+        CHECK(s.capRtv == nullptr && s.capTex == nullptr && s.capStaging == nullptr);
+        CHECK(s.capW == 0 && s.capH == 0 && s.capFmt == DXGI_FORMAT_UNKNOWN);
+        CHECK(texProbe->AddRef() == 2);
+        CHECK(texProbe->Release() == 1);
+        CHECK(texProbe->Release() == 0);
+        CHECK(stgProbe->AddRef() == 2);
+        CHECK(stgProbe->Release() == 1);
+        CHECK(stgProbe->Release() == 0);
+    }
+    DeleteFileW(unormPath.c_str());
+    DeleteFileW(srgbPath.c_str());
+}
+
+static void TestLiveFramePipeline(Gpu& gpu) {
+    const std::wstring cfg = DataDir() + L"\\config.json";
+    CreateDirectoryW(DataDir().c_str(), nullptr);
+    const std::wstring wp = DataDir() + L"\\wallpapers.json";
+    const std::wstring prof = DataDir() + L"\\wallpaper-profiles.json";
+    DeleteFileW(cfg.c_str());
+    DeleteFileW(wp.c_str());
+    DeleteFileW(prof.c_str());
+
+    ID3D11Texture2D* realBack = CreateTex2D(gpu.dev, 64, 64, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                            D3D11_BIND_RENDER_TARGET);
+    CHECK(realBack != nullptr);
+    if (!realBack) return;
+    FakeSwapChain fake(gpu.dev, realBack);
+    {
+        std::lock_guard<std::mutex> lk(g_statesMtx);
+        ScState* s = GetStateLocked(&fake);
+        s->shadowTex = CreateTex2D(gpu.dev, 64, 64, DXGI_FORMAT_R8G8B8A8_UNORM,
+                                   D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
+        CHECK(s->shadowTex != nullptr);
+        CHECK(SUCCEEDED(gpu.dev->CreateShaderResourceView(s->shadowTex, nullptr, &s->shadowSrv)));
+        s->shadowW = s->shadowH = 64;
+        s->shadowFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        s->winHdrEnabled = true;
+        s->winSdrWhiteNits = 80.0;
+        s->params = Params();
+        s->monitorKey = "Monitor0";
+        s->wpId = "wp_live_test";
+        s->paramsTick = GetTickCount(); // keep the injected monitor/wallpaper ids stable during this test
+    }
+    RtxHdrIpcCtrl* ipc = ProxyLiveIpc();
+    CHECK(ipc != nullptr);
+    if (!ipc) { SafeRelease(realBack); WrapperReleaseChain(&fake); return; }
+
+    ScState* s = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_statesMtx);
+        s = GetStateLocked(&fake);
+    }
+    UploadRgba8(s->ctx, s->shadowTex, 64, 64, 128, 128, 128);
+
+    // (a) compareActive = 1 -> psNeutral native SDR passthrough, zero config writes
+    InterlockedExchange(&ipc->compareOwnerPid, (LONG)GetCurrentProcessId());
+    InterlockedExchange(&ipc->compareActive, 1);
+    s->compareCheckTick = 0;
+    WrapperProcessFrame(&fake, DXGI_FORMAT_R8G8B8A8_UNORM, "test", nullptr);
+    std::vector<float> img;
+    CHECK(Readback16f(gpu.dev, gpu.ctx, realBack, img));
+    const float neutral = SrgbToLinearF(128.0f / 255.0f);
+    if (!img.empty()) {
+        CheckPixelNear("compare bypass psNeutral", PixelAt(img, 64, 32, 32),
+                       neutral, neutral, neutral, 5e-3f);
+    }
+    CHECK(GetFileAttributesW(cfg.c_str()) == INVALID_FILE_ATTRIBUTES);
+
+    // (b) stale compareOwnerPid -> proxy auto-clears bypass and restores HDR pipeline
+    InterlockedExchange(&ipc->compareOwnerPid, 0x7FFFFFFF);
+    s->compareCheckTick = 0;
+    WrapperProcessFrame(&fake, DXGI_FORMAT_R8G8B8A8_UNORM, "test", nullptr);
+    CHECK(InterlockedCompareExchange(&ipc->compareActive, 0, 0) == 0);
+    CHECK(Readback16f(gpu.dev, gpu.ctx, realBack, img));
+    if (!img.empty()) {
+        const float* px = PixelAt(img, 64, 32, 32);
+        CHECK(px[0] > neutral + 0.2f); // analytical HDR fallback, not neutral SDR
+    }
+
+    // (c) on-demand clean backbuffer capture via IPC seq
+    const std::wstring monPath = LivePreviewBmpPath(DataDir(), "Monitor0");
+    const std::wstring genericPath = LivePreviewBmpPath(DataDir(), "");
+    DeleteFileW(monPath.c_str());
+    DeleteFileW(genericPath.c_str());
+    s->monitorKey = "Monitor0";
+    s->wpId = "wp_live_test";
+    s->paramsTick = GetTickCount();
+    UploadRgba8(s->ctx, s->shadowTex, 64, 64, 210, 90, 45);
+    strncpy_s(ipc->captureMonitorKey, sizeof(ipc->captureMonitorKey), "Monitor0", _TRUNCATE);
+    InterlockedExchange(&ipc->captureAckSeq, 0);
+    const LONG req = InterlockedIncrement(&ipc->captureReqSeq);
+    WrapperProcessFrame(&fake, DXGI_FORMAT_R8G8B8A8_UNORM, "test", nullptr);
+    CHECK(InterlockedCompareExchange(&ipc->captureAckSeq, 0, 0) == req);
+    CHECK(InterlockedCompareExchange(&ipc->captureW, 0, 0) == 64);
+    CHECK(InterlockedCompareExchange(&ipc->captureH, 0, 0) == 64);
+    CHECK(strcmp(ipc->captureWpId, "wp_live_test") == 0);
+    LONG bw = 0, bh = 0;
+    uint8_t b = 0, g = 0, r = 0;
+    CHECK(ReadBmp24Center(monPath, bw, bh, b, g, r));
+    CHECK(bw == 64 && bh == 64);
+    CHECK_NEAR(b, 45, 1.0); CHECK_NEAR(g, 90, 1.0); CHECK_NEAR(r, 210, 1.0);
+    CHECK(ReadBmp24Center(genericPath, bw, bh, b, g, r));
+    CHECK_NEAR(r, 210, 1.0);
+
+    // (d) automatic frame-25 capture after wallpaper switch
+    UploadRgba8(s->ctx, s->shadowTex, 64, 64, 20, 150, 240);
+    s->autoCapFrames = 24;
+    s->autoCapWpId = "wp_live_test";
+    WrapperProcessFrame(&fake, DXGI_FORMAT_R8G8B8A8_UNORM, "test", nullptr);
+    CHECK(s->autoCapFrames == 25);
+    CHECK(ReadBmp24Center(monPath, bw, bh, b, g, r));
+    CHECK_NEAR(b, 240, 1.0); CHECK_NEAR(g, 150, 1.0); CHECK_NEAR(r, 20, 1.0);
+    CHECK(strcmp(ipc->captureWpId, "wp_live_test") == 0);
+
+    InterlockedExchange(&ipc->compareActive, 0);
+    InterlockedExchange(&ipc->compareOwnerPid, 0);
+    ipc->captureMonitorKey[0] = '\0';
+    ipc->captureWpId[0] = '\0';
+    DeleteFileW(monPath.c_str());
+    DeleteFileW(genericPath.c_str());
+    WrapperReleaseChain(&fake);
+    SafeRelease(realBack);
+}
+
+// ============================================================ main
 int main() {
-    std::printf("[1/5] hdr_math.h\n");
+    std::printf("[1/6] hdr_math.h\n");
     TestHdrMath();
-    std::printf("[2/5] BuildParamsForMonitor / config parsing\n");
+    std::printf("[2/6] BuildParamsForMonitor / config parsing\n");
     TestParams();
-    std::printf("[3/5] constant-buffer layouts + D3DCompile/reflection (8 shaders)\n");
+    std::printf("[3/6] constant-buffer layouts + D3DCompile/reflection (8 shaders)\n");
     TestShaderLayouts();
-    std::printf("[4/5] ReloadParamsForState\n");
+    std::printf("[4/6] ReloadParamsForState\n");
     TestReloadParams();
-    std::printf("[5/5] WARP D3D11 rendering (bloom / curve / local grade / brush / flags / RTV cache)\n");
+    std::printf("[5/6] WARP D3D11 rendering (bloom / curve / local grade / brush / flags / RTV cache)\n");
     TestWarpRendering();
+    std::printf("[6/6] shared live IPC layout / compare bypass / backbuffer capture\n");
+    TestLiveIpcLayout();
+    {
+        Gpu gpu;
+        if (gpu.Init()) {
+            TestCaptureShadowBufferToBmp();
+            TestLiveFramePipeline(gpu);
+        } else {
+            CHECK(false);
+        }
+    }
 
     std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

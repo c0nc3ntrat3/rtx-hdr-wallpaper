@@ -372,6 +372,7 @@ void WrapperBeforeResize(IDXGISwapChain* real) {
             // Release every cached RTV (and all other processing resources)
             // before the app calls the real ResizeBuffers/ResizeBuffers1.
             ReleaseCachedRealRtvs(s);
+            ReleaseCaptureResources(s);
             ReleaseProcessingResources(s);
             ReleaseShadowBuffer(s);
             HdrLog("before ResizeBuffers: released shadow & processing resources");
