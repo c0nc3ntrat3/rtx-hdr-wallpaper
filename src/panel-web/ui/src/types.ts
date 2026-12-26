@@ -92,6 +92,7 @@ export interface WallpaperState {
   hdrOn: boolean;
   hasPreview: boolean;
   isDesktopCapture: boolean;
+  previewSource?: 'backbuffer' | 'thumbnail' | 'none';
   previewRev: number;
 }
 

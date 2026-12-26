@@ -98,15 +98,6 @@ export const CompactView: React.FC<CompactViewProps> = ({
               onRunRepair={onRunRepair}
             />
           </div>
-
-          <button
-            type="button"
-            className="f-btn f-btn-primary f-btn-sm"
-            onClick={onOpenStudio}
-            title="展开 Lightroom 风格专业调色与蒙版工作台"
-          >
-            专业台 <ArrowUpRight size={13} />
-          </button>
         </div>
       </header>
 
@@ -272,10 +263,21 @@ export const CompactView: React.FC<CompactViewProps> = ({
           type="button"
           className={`f-btn${comparing ? ' f-btn-active' : ''}`}
           style={{ flex: 1 }}
-          title="按住可临时关闭增强对比原生壁纸，或按键盘 \ 键"
-          onPointerDown={() => onCompareHold(true)}
-          onPointerUp={() => onCompareHold(false)}
-          onPointerLeave={() => comparing && onCompareHold(false)}
+          title="按住可实时旁路增强对比原生壁纸（松开恢复，快捷键 \ ）"
+          onPointerDown={(e) => {
+            if (e.button !== 0) return;
+            e.preventDefault();
+            e.currentTarget.setPointerCapture(e.pointerId);
+            onCompareHold(true);
+          }}
+          onPointerUp={(e) => {
+            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            }
+            onCompareHold(false);
+          }}
+          onPointerCancel={() => onCompareHold(false)}
+          onLostPointerCapture={() => comparing && onCompareHold(false)}
         >
           <Eye size={14} /> {comparing ? '松开恢复效果' : '按住对比原图'}
         </button>

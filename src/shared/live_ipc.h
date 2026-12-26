@@ -111,12 +111,15 @@ inline LiveIpcHandle OpenOrCreateLiveIpc() {
     RtxHdrIpcCtrl* ipc = static_cast<RtxHdrIpcCtrl*>(view);
     if (created) {
         std::memset(view, 0, sizeof(RtxHdrIpcCtrl));
-        ipc->magic = kRtxHdrIpcMagic;
         ipc->version = kRtxHdrIpcVersion;
-    } else if (ipc->magic != kRtxHdrIpcMagic || ipc->version != kRtxHdrIpcVersion) {
-        UnmapViewOfFile(view);
-        CloseHandle(h);
-        return LiveIpcHandle();
+        InterlockedExchange(reinterpret_cast<volatile LONG*>(&ipc->magic), (LONG)kRtxHdrIpcMagic);
+    } else {
+        for (int spin = 0; spin < 20 && ipc->magic == 0; ++spin) Sleep(1);
+        if (ipc->magic != kRtxHdrIpcMagic || ipc->version != kRtxHdrIpcVersion) {
+            UnmapViewOfFile(view);
+            CloseHandle(h);
+            return LiveIpcHandle();
+        }
     }
     return LiveIpcHandle(h, ipc, created);
 }

@@ -1,7 +1,5 @@
 import React, { useState } from 'react';
 import {
-  Bookmark,
-  BookmarkCheck,
   CopyCheck,
   Cpu,
   FolderOpen,
@@ -11,6 +9,7 @@ import {
   Palette,
   Redo2,
   RotateCcw,
+  Save,
   Settings,
   Share2,
   Sliders,
@@ -34,6 +33,7 @@ import {
 import { ParsedCubeLut } from '../lib/hdrMath';
 import { matchActivePreset, STYLE_PRESETS } from '../lib/presets';
 import { FluentAccordion, FluentSlider, FluentToggle } from './FluentControls';
+import { FloatingMaskList } from './FloatingMaskList';
 import { HistogramCurve } from './HistogramCurve';
 import { MaskPanel } from './MaskPanel';
 import { SettingsPopover } from './SettingsPopover';
@@ -73,16 +73,15 @@ interface StudioViewProps {
   onOpenDataDir: () => void;
   onRunRepair: () => void;
   onDragStateChange: (dragging: boolean) => void;
-  onToggleCompare: () => void;
+  onCompareHold: (active: boolean) => void;
   onToggleRedOverlay: () => void;
-  onCaptureDesktop: () => void;
+  onRefreshBackbuffer: () => void;
   onOpenNativeOverlay: (tool?: number) => void;
   onCreateMask: (kind: MaskCreateKind) => void;
   onSelectRegion: (idx: number) => void;
   onSelectEditLayer: (idx: number) => void;
   onEnterBrushEdit: () => void;
   onEnterWandEdit: () => void;
-  onBackToList: () => void;
   onUpdateRegion: (idx: number, patch: Partial<HdrRegion>, commit?: boolean) => void;
   onDeleteRegion: (idx: number) => void;
   onDuplicateRegion: (idx: number) => void;
@@ -138,16 +137,15 @@ export const StudioView: React.FC<StudioViewProps> = ({
   onOpenDataDir,
   onRunRepair,
   onDragStateChange,
-  onToggleCompare,
+  onCompareHold,
   onToggleRedOverlay,
-  onCaptureDesktop,
+  onRefreshBackbuffer,
   onOpenNativeOverlay,
   onCreateMask,
   onSelectRegion,
   onSelectEditLayer,
   onEnterBrushEdit,
   onEnterWandEdit,
-  onBackToList,
   onUpdateRegion,
   onDeleteRegion,
   onDuplicateRegion,
@@ -214,33 +212,36 @@ export const StudioView: React.FC<StudioViewProps> = ({
           )}
 
           <div className="stage-dock-sep" />
-          <div className="wp-meta-line" style={{ maxWidth: 260 }}>
+          <div className="wp-meta-line" style={{ maxWidth: 230 }}>
             <span className={`status-dot ${state.proxyInstalled ? 'ok' : 'warn'}`} />
             <span className="wp-title-ellipsis" title={wallpaper.title || '未检测到壁纸'}>
               {wallpaper.title || '等待壁纸…'}
             </span>
           </div>
 
-          {wallpaper.id && (
-            wallpaper.hasProfile ? (
-              <button
-                type="button"
-                className="f-btn f-btn-sm f-btn-active"
-                title="当前壁纸正在使用独立配置，点击可恢复全局默认"
-                onClick={onClearWallpaperProfile}
-              >
-                <BookmarkCheck size={13} /> 独立配置 · 恢复全局
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="f-btn f-btn-ghost f-btn-sm"
-                title="将当前调色保存为仅对这张壁纸生效的独立配置"
-                onClick={onSaveWallpaperProfile}
-              >
-                <Bookmark size={13} /> 存为壁纸独立配置
-              </button>
-            )
+          <button
+            type="button"
+            className="f-btn f-btn-primary f-btn-sm"
+            disabled={!wallpaper.id}
+            title={
+              wallpaper.id
+                ? '保存当前所有调色与蒙版参数为该壁纸的独立预设'
+                : '未检测到当前 Wallpaper Engine 壁纸'
+            }
+            onClick={onSaveWallpaperProfile}
+          >
+            <Save size={13} /> 保存壁纸预设
+          </button>
+
+          {wallpaper.id && wallpaper.hasProfile && (
+            <button
+              type="button"
+              className="f-btn f-btn-ghost f-btn-sm"
+              title="当前壁纸已启用独立预设，点击清除并恢复全局默认"
+              onClick={onClearWallpaperProfile}
+            >
+              <RotateCcw size={12} /> 恢复全局
+            </button>
           )}
         </div>
 
@@ -329,7 +330,28 @@ export const StudioView: React.FC<StudioViewProps> = ({
           eyedropperActive={eyedropperActive}
           compareOriginal={compareOriginal}
           showRedOverlay={showRedOverlay}
-          onToggleCompare={onToggleCompare}
+          overlaySlot={
+            inspectorTab === 'masks' ? (
+              <FloatingMaskList
+                config={config}
+                maskBuf={maskBuf}
+                maskRevision={maskRevision}
+                hasBrushInk={hasBrushInk}
+                maskTarget={maskTarget}
+                activeRegionIdx={activeRegionIdx}
+                onPatchConfig={onPatchConfig}
+                onCreateMask={onCreateMask}
+                onSelectEditLayer={onSelectEditLayer}
+                onEnterBrushEdit={onEnterBrushEdit}
+                onEnterWandEdit={onEnterWandEdit}
+                onUpdateRegion={onUpdateRegion}
+                onDeleteRegion={onDeleteRegion}
+                onReorderRegion={onReorderRegion}
+                onClearAllMasks={onClearAllMasks}
+              />
+            ) : null
+          }
+          onCompareHold={onCompareHold}
           onToggleRedOverlay={onToggleRedOverlay}
           onToggleBorder={() =>
             onPatchConfig(
@@ -337,7 +359,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
               { commit: true, saveToWallpaper: wallpaper.hasProfile }
             )
           }
-          onCaptureDesktop={onCaptureDesktop}
+          onRefreshBackbuffer={onRefreshBackbuffer}
           onOpenNativeOverlay={() => onOpenNativeOverlay()}
           onSelectRegion={onSelectRegion}
           onUpdateRegion={onUpdateRegion}
@@ -378,9 +400,6 @@ export const StudioView: React.FC<StudioViewProps> = ({
             {inspectorTab === 'masks' ? (
               <MaskPanel
                 config={config}
-                maskBuf={maskBuf}
-                maskRevision={maskRevision}
-                hasBrushInk={hasBrushInk}
                 maskTarget={maskTarget}
                 activeRegionIdx={activeRegionIdx}
                 brushTool={brushTool}
@@ -388,15 +407,8 @@ export const StudioView: React.FC<StudioViewProps> = ({
                 eyedropperActive={eyedropperActive}
                 onPatchConfig={onPatchConfig}
                 onCreateMask={onCreateMask}
-                onSelectEditLayer={onSelectEditLayer}
-                onEnterBrushEdit={onEnterBrushEdit}
-                onEnterWandEdit={onEnterWandEdit}
-                onBackToList={onBackToList}
                 onUpdateRegion={onUpdateRegion}
-                onDeleteRegion={onDeleteRegion}
                 onDuplicateRegion={onDuplicateRegion}
-                onReorderRegion={onReorderRegion}
-                onClearAllMasks={onClearAllMasks}
                 onClearBrushChannels={onClearBrushChannels}
                 onBrushToolChange={onBrushToolChange}
                 onWandToolChange={onWandToolChange}

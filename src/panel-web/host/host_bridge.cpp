@@ -462,12 +462,8 @@ std::string HandleBridgeMessage(const std::string& rawJson, HWND hwnd) {
         bool active = false;
         if (!GetBoolField(root, "active", &active)) return ErrorReply("missing active");
         HostSetCompareBypass(active);
-        std::string state = PushState();
-        const size_t open = state.find('{');
-        if (open != std::string::npos) {
-            state.insert(open + 1, std::string("\"compareActive\": ") + JBool(active) + ",");
-        }
-        return state;
+        return "{\"type\":\"compareChanged\",\"active\":" + JBool(active) +
+               ",\"compareActive\":" + JBool(active) + "}";
     }
 
     if (type == "openOverlay") {

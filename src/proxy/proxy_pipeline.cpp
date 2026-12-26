@@ -1053,9 +1053,14 @@ void WrapperProcessFrame(IDXGISwapChain* real, DXGI_FORMAT origFmt, const char* 
                 InterlockedExchange(&ipc->captureH, (LONG)s->capH);
                 strncpy_s(ipc->captureWpId, sizeof(ipc->captureWpId),
                           s->wpId.c_str(), _TRUNCATE);
-                // Keep the generic fallback in sync with the monitor-specific file.
+                // Keep the generic fallback in sync without running a second GPU readback.
                 if (target != genericPath) {
-                    CaptureShadowBufferToBmp(s, genericPath, guard);
+                    const std::wstring genericTmp = genericPath + L".tmp";
+                    if (CopyFileW(target.c_str(), genericTmp.c_str(), FALSE)) {
+                        if (!MoveFileExW(genericTmp.c_str(), genericPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                            DeleteFileW(genericTmp.c_str());
+                        }
+                    }
                 }
                 s->lastCaptureSeq = reqSeq;
                 if (broadcast) InterlockedExchange(&g_broadcastCaptureSeq, reqSeq);

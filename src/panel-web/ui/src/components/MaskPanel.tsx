@@ -1,19 +1,12 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useState } from 'react';
 import {
-  ArrowLeft,
   Brush,
-  ChevronRight,
-  Circle,
   Contrast,
   Copy,
   Eraser,
-  Eye,
-  EyeOff,
-  GripVertical,
-  Hexagon,
+  Layers,
   Palette,
   Pipette,
-  Plus,
   RotateCcw,
   Scan,
   SlidersHorizontal,
@@ -21,14 +14,11 @@ import {
   SunMedium,
   Trash2,
   Wand2,
-  X,
 } from 'lucide-react';
 import {
   BrushToolState,
   Config,
   HdrRegion,
-  MASK_H,
-  MASK_W,
   MaskCreateKind,
   MaskEditTarget,
   MAX_REGIONS,
@@ -36,7 +26,6 @@ import {
 } from '../types';
 import {
   defaultDiamondPts,
-  isRangeOnlyMask,
   maskDisplayName,
   maxRegionStrength,
   modeColorHex,
@@ -47,9 +36,6 @@ import { FluentAccordion, FluentSlider, FluentToggle } from './FluentControls';
 
 interface MaskPanelProps {
   config: Config;
-  maskBuf: Uint8Array;
-  maskRevision: number;
-  hasBrushInk: boolean;
   maskTarget: MaskEditTarget;
   activeRegionIdx: number;
   brushTool: BrushToolState;
@@ -57,15 +43,8 @@ interface MaskPanelProps {
   eyedropperActive: boolean;
   onPatchConfig: (patch: Partial<Config>, opts?: { commit?: boolean; saveToWallpaper?: boolean }) => void;
   onCreateMask: (kind: MaskCreateKind) => void;
-  onSelectEditLayer: (idx: number) => void;
-  onEnterBrushEdit: () => void;
-  onEnterWandEdit: () => void;
-  onBackToList: () => void;
   onUpdateRegion: (idx: number, patch: Partial<HdrRegion>, commit?: boolean) => void;
-  onDeleteRegion: (idx: number) => void;
   onDuplicateRegion: (idx: number) => void;
-  onReorderRegion: (fromIdx: number, toIdx: number) => void;
-  onClearAllMasks: () => void;
   onClearBrushChannels: (channels: 1 | 2 | 3) => void;
   onBrushToolChange: (patch: Partial<BrushToolState>) => void;
   onWandToolChange: (patch: Partial<WandToolState>) => void;
@@ -74,93 +53,14 @@ interface MaskPanelProps {
   onDragStateChange: (dragging: boolean) => void;
 }
 
-/** Tiny real-time monochrome mask thumbnail (44x26) */
-const RegionThumb: React.FC<{ region: HdrRegion }> = ({ region }) => {
-  const ref = useRef<HTMLCanvasElement>(null);
-  useEffect(() => {
-    const cv = ref.current;
-    if (!cv) return;
-    const ctx = cv.getContext('2d');
-    if (!ctx) return;
-    const w = 44, h = 26;
-    ctx.fillStyle = region.inverted ? '#e2e8f0' : '#111319';
-    ctx.fillRect(0, 0, w, h);
-
-    ctx.save();
-    ctx.fillStyle = region.inverted ? '#111319' : '#f1f5f9';
-    if (isRangeOnlyMask(region)) {
-      const grad = ctx.createLinearGradient(0, 0, w, 0);
-      grad.addColorStop(0, region.hueEnabled ? '#38bdf8' : '#334155');
-      grad.addColorStop(0.5, '#f8fafc');
-      grad.addColorStop(1, region.hueEnabled ? '#f59e0b' : '#f8fafc');
-      ctx.fillStyle = grad;
-      ctx.fillRect(2, 2, w - 4, h - 4);
-    } else if (region.shape === 2) {
-      const g = ctx.createLinearGradient(region.x * w, region.y * h, region.w * w, region.h * h);
-      g.addColorStop(0, region.inverted ? '#111319' : '#f8fafc');
-      g.addColorStop(1, region.inverted ? '#f8fafc' : '#111319');
-      ctx.fillStyle = g;
-      ctx.fillRect(0, 0, w, h);
-    } else if (region.shape === 3 && region.pts.length >= 3) {
-      ctx.beginPath();
-      region.pts.forEach((p, i) => {
-        if (i === 0) ctx.moveTo(p.x * w, p.y * h);
-        else ctx.lineTo(p.x * w, p.y * h);
-      });
-      ctx.closePath();
-      ctx.fill();
-    } else {
-      const cx = (region.x + region.w * 0.5) * w;
-      const cy = (region.y + region.h * 0.5) * h;
-      ctx.translate(cx, cy);
-      ctx.rotate((region.angle * Math.PI) / 180);
-      if (region.shape === 1) {
-        ctx.beginPath();
-        ctx.ellipse(0, 0, Math.max(2, region.w * w * 0.5), Math.max(2, region.h * h * 0.5), 0, 0, Math.PI * 2);
-        ctx.fill();
-      } else {
-        ctx.fillRect(-region.w * w * 0.5, -region.h * h * 0.5, region.w * w, region.h * h);
-      }
-    }
-    ctx.restore();
-  }, [region]);
-
-  return <canvas ref={ref} width={44} height={26} className="mask-thumb" />;
-};
-
-const BrushThumb: React.FC<{ buf: Uint8Array; rev: number }> = ({ buf, rev }) => {
-  const ref = useRef<HTMLCanvasElement>(null);
-  useEffect(() => {
-    const cv = ref.current;
-    if (!cv) return;
-    const ctx = cv.getContext('2d');
-    if (!ctx) return;
-    const w = 44, h = 26;
-    const img = ctx.createImageData(w, h);
-    for (let y = 0; y < h; y++) {
-      const sy = Math.min(MASK_H - 1, Math.floor((y / h) * MASK_H));
-      for (let x = 0; x < w; x++) {
-        const sx = Math.min(MASK_W - 1, Math.floor((x / w) * MASK_W));
-        const si = (sy * MASK_W + sx) * 2;
-        const r = buf[si] || 0;
-        const g = buf[si + 1] || 0;
-        const di = (y * w + x) * 4;
-        img.data[di] = Math.min(255, 18 + Math.round(r * 0.65) + Math.round(g * 0.9));
-        img.data[di + 1] = Math.min(255, 20 + Math.round(r * 0.85) + Math.round(g * 0.6));
-        img.data[di + 2] = Math.min(255, 26 + Math.round(r * 0.1));
-        img.data[di + 3] = 255;
-      }
-    }
-    ctx.putImageData(img, 0, 0);
-  }, [buf, rev]);
-  return <canvas ref={ref} width={44} height={26} className="mask-thumb" />;
-};
-
+/**
+ * Lightroom-style right-inspector Mask Parameter Editor.
+ * The compact Mask List itself lives as a draggable floating overlay over the
+ * preview stage (FloatingMaskList), so this panel is dedicated purely to
+ * adjusting parameters of the currently selected mask / tool.
+ */
 export const MaskPanel: React.FC<MaskPanelProps> = ({
   config,
-  maskBuf,
-  maskRevision,
-  hasBrushInk,
   maskTarget,
   activeRegionIdx,
   brushTool,
@@ -168,15 +68,8 @@ export const MaskPanel: React.FC<MaskPanelProps> = ({
   eyedropperActive,
   onPatchConfig,
   onCreateMask,
-  onSelectEditLayer,
-  onEnterBrushEdit,
-  onEnterWandEdit,
-  onBackToList,
   onUpdateRegion,
-  onDeleteRegion,
   onDuplicateRegion,
-  onReorderRegion,
-  onClearAllMasks,
   onClearBrushChannels,
   onBrushToolChange,
   onWandToolChange,
@@ -184,9 +77,6 @@ export const MaskPanel: React.FC<MaskPanelProps> = ({
   onOpenNativeOverlay,
   onDragStateChange,
 }) => {
-  const [createMenuOpen, setCreateMenuOpen] = useState(false);
-  const [dragIdx, setDragIdx] = useState<number | null>(null);
-  const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
   const [openSec, setOpenSec] = useState({
     effect: true,
     shape: true,
@@ -199,24 +89,21 @@ export const MaskPanel: React.FC<MaskPanelProps> = ({
       ? config.regions[activeRegionIdx]
       : null;
 
-  // ---------------- Level 2: Brush Edit ----------------
+  // ---------------- Brush Tool Parameters ----------------
   if (maskTarget === 'brush') {
     return (
       <div className="col-gap">
-        <div className="row-between">
-          <button type="button" className="f-btn f-btn-ghost f-btn-sm" onClick={onBackToList}>
-            <ArrowLeft size={14} /> 蒙版列表
-          </button>
-          <span className="badge green">手绘画笔</span>
-        </div>
-
         <section className="f-card col-gap" style={{ padding: 12, gap: 11 }}>
           <div className="row-between">
-            <span style={{ fontWeight: 600 }}>启用画笔蒙版层</span>
+            <div className="row-gap">
+              <Brush size={14} color="var(--hdr-green)" />
+              <span style={{ fontWeight: 600 }}>手绘画笔参数</span>
+            </div>
             <FluentToggle
               checked={config.regionBrushEnabled}
               hdrAccent
               small
+              ariaLabel="启用画笔蒙版层"
               onChange={(v) =>
                 onPatchConfig({ regionEnabled: true, regionBrushEnabled: v }, { commit: true, saveToWallpaper: true })
               }
@@ -327,18 +214,27 @@ export const MaskPanel: React.FC<MaskPanelProps> = ({
     );
   }
 
-  // ---------------- Level 2: Magic Wand Edit ----------------
+  // ---------------- Magic Wand Tool Parameters ----------------
   if (maskTarget === 'wand') {
     return (
       <div className="col-gap">
-        <div className="row-between">
-          <button type="button" className="f-btn f-btn-ghost f-btn-sm" onClick={onBackToList}>
-            <ArrowLeft size={14} /> 蒙版列表
-          </button>
-          <span className="badge accent">魔棒选区</span>
-        </div>
-
         <section className="f-card col-gap" style={{ padding: 12, gap: 11 }}>
+          <div className="row-between">
+            <div className="row-gap">
+              <Wand2 size={14} color="var(--accent)" />
+              <span style={{ fontWeight: 600 }}>魔棒选区参数</span>
+            </div>
+            <FluentToggle
+              checked={config.regionBrushEnabled}
+              hdrAccent
+              small
+              ariaLabel="启用像素选区层"
+              onChange={(v) =>
+                onPatchConfig({ regionEnabled: true, regionBrushEnabled: v }, { commit: true, saveToWallpaper: true })
+              }
+            />
+          </div>
+
           <div className="f-segmented">
             <button
               type="button"
@@ -413,15 +309,35 @@ export const MaskPanel: React.FC<MaskPanelProps> = ({
     );
   }
 
-  // ---------------- Level 2: Geometric / Range Layer Edit ----------------
+  // ---------------- Selected Geometric / Range Layer Parameters ----------------
   if (activeReg) {
     const maxStr = maxRegionStrength(activeReg.mode);
     return (
       <div className="col-gap">
-        <div className="row-between">
-          <button type="button" className="f-btn f-btn-ghost f-btn-sm" onClick={onBackToList}>
-            <ArrowLeft size={14} /> 蒙版列表
-          </button>
+        <div className="f-card row-between" style={{ padding: '8px 10px' }}>
+          <div className="row-gap" style={{ minWidth: 0 }}>
+            <span
+              style={{
+                width: 8,
+                height: 8,
+                borderRadius: '50%',
+                background: modeColorHex(activeReg.mode),
+                flexShrink: 0,
+              }}
+            />
+            <span
+              style={{
+                fontWeight: 650,
+                fontSize: 13,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {maskDisplayName(activeReg, activeRegionIdx)}
+            </span>
+          </div>
+
           <div className="row-gap">
             <button
               type="button"
@@ -807,290 +723,38 @@ export const MaskPanel: React.FC<MaskPanelProps> = ({
     );
   }
 
-  // ---------------- Level 1: Lightroom Mask List ----------------
+  // ---------------- Empty Parameter Placeholder (0 masks / none selected) ----------------
   return (
-    <div className="col-gap">
-      {/* Master Region Toggle + Base Mode */}
-      <section className="f-card col-gap" style={{ padding: '11px 12px' }}>
-        <div className="row-between">
-          <div className="col-gap" style={{ gap: 1 }}>
-            <span style={{ fontWeight: 600 }}>区域 HDR 分层蒙版</span>
-            <span className="hint-text">改动将自动存为当前壁纸独立配置</span>
-          </div>
-          <FluentToggle
-            checked={config.regionEnabled}
-            hdrAccent
-            onChange={(v) => onPatchConfig({ regionEnabled: v }, { commit: true, saveToWallpaper: true })}
-          />
-        </div>
-
-        <div className="f-segmented">
-          <button
-            type="button"
-            className={`f-seg-item${!config.regionBaseHdr ? ' active' : ''}`}
-            onClick={() => onPatchConfig({ regionBaseHdr: false }, { commit: true, saveToWallpaper: true })}
-          >
-            底色：原生 SDR
-          </button>
-          <button
-            type="button"
-            className={`f-seg-item${config.regionBaseHdr ? ' active' : ''}`}
-            onClick={() => onPatchConfig({ regionBaseHdr: true }, { commit: true, saveToWallpaper: true })}
-          >
-            底色：全屏 HDR
-          </button>
-        </div>
-      </section>
-
-      {/* Create New Mask Popover + Clear All */}
-      <div className="row-gap">
-        <div className="f-popover-wrap" style={{ flex: 1 }}>
-          <button
-            type="button"
-            className="f-btn f-btn-primary"
-            style={{ width: '100%' }}
-            onClick={() => setCreateMenuOpen((v) => !v)}
-          >
-            <Plus size={15} /> 创建新蒙版
-          </button>
-
-          {createMenuOpen && (
-            <div className="f-popover left" style={{ width: '100%', minWidth: 260 }}>
-              <span className="section-label" style={{ padding: '0 6px' }}>手绘与选区</span>
-              {(
-                [
-                  ['brush', '画笔蒙版', 'K', <Brush size={14} key="b" />],
-                  ['wand', '魔棒选区', 'W', <Wand2 size={14} key="w" />],
-                ] as const
-              ).map(([kind, label, kbd, icon]) => (
-                <button
-                  key={kind}
-                  type="button"
-                  className="f-menu-item"
-                  onClick={() => {
-                    setCreateMenuOpen(false);
-                    onCreateMask(kind);
-                  }}
-                >
-                  <span className="row-gap">{icon} {label}</span>
-                  <span className="f-kbd">{kbd}</span>
-                </button>
-              ))}
-
-              <div style={{ height: 1, background: 'var(--stroke-subtle)' }} />
-              <span className="section-label" style={{ padding: '0 6px' }}>
-                几何蒙版（{config.regions.length}/{MAX_REGIONS}）
-              </span>
-              {(
-                [
-                  ['gradient', '线性渐变', 'M', <SlidersHorizontal size={14} key="g" />],
-                  ['radial', '径向椭圆', 'Shift+M', <Circle size={14} key="r" />],
-                  ['rect', '矩形选区', 'R', <Square size={14} key="sq" />],
-                  ['polygon', '自由多边形', 'P', <Hexagon size={14} key="p" />],
-                ] as const
-              ).map(([kind, label, kbd, icon]) => (
-                <button
-                  key={kind}
-                  type="button"
-                  className="f-menu-item"
-                  disabled={config.regions.length >= MAX_REGIONS}
-                  onClick={() => {
-                    setCreateMenuOpen(false);
-                    onCreateMask(kind);
-                  }}
-                >
-                  <span className="row-gap">{icon} {label}</span>
-                  <span className="f-kbd">{kbd}</span>
-                </button>
-              ))}
-
-              <div style={{ height: 1, background: 'var(--stroke-subtle)' }} />
-              <span className="section-label" style={{ padding: '0 6px' }}>范围蒙版</span>
-              {(
-                [
-                  ['colorRange', '颜色范围', 'Shift+J', <Palette size={14} key="c" />],
-                  ['lumaRange', '亮度范围', 'Shift+Q', <SunMedium size={14} key="l" />],
-                ] as const
-              ).map(([kind, label, kbd, icon]) => (
-                <button
-                  key={kind}
-                  type="button"
-                  className="f-menu-item"
-                  disabled={config.regions.length >= MAX_REGIONS}
-                  onClick={() => {
-                    setCreateMenuOpen(false);
-                    onCreateMask(kind);
-                  }}
-                >
-                  <span className="row-gap">{icon} {label}</span>
-                  <span className="f-kbd">{kbd}</span>
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-
-        <button
-          type="button"
-          className="f-btn f-btn-danger"
-          disabled={config.regions.length === 0 && !hasBrushInk && !config.regionBrushEnabled}
-          title="清空所有几何蒙版与画笔蒙版（回到 0 蒙版状态）"
-          onClick={onClearAllMasks}
-        >
-          <Trash2 size={14} /> 清空
+    <section
+      className="f-card col-gap"
+      style={{
+        padding: '20px 14px',
+        alignItems: 'center',
+        textAlign: 'center',
+        gap: 10,
+      }}
+    >
+      <Layers size={24} color="var(--text-tertiary)" />
+      <div className="col-gap" style={{ gap: 4 }}>
+        <span style={{ fontWeight: 600, fontSize: 13.5 }}>蒙版参数调整区</span>
+        <span className="hint-text">
+          在预览图右上角的悬浮蒙版列表中选择或新建蒙版，参数将在此处显示。
+        </span>
+      </div>
+      <div className="row-gap" style={{ flexWrap: 'wrap', justifyContent: 'center', marginTop: 2 }}>
+        <button type="button" className="f-btn f-btn-sm" onClick={() => onCreateMask('gradient')}>
+          渐变 (M)
+        </button>
+        <button type="button" className="f-btn f-btn-sm" onClick={() => onCreateMask('radial')}>
+          径向 (Shift+M)
+        </button>
+        <button type="button" className="f-btn f-btn-sm" onClick={() => onCreateMask('brush')}>
+          画笔 (K)
+        </button>
+        <button type="button" className="f-btn f-btn-sm" onClick={() => onCreateMask('wand')}>
+          魔棒 (W)
         </button>
       </div>
-
-      {/* Geometric / Range Mask Layers (with Drag & Drop Reorder!) */}
-      {config.regions.length === 0 ? (
-        <div
-          className="f-card"
-          style={{
-            padding: '18px 14px',
-            textAlign: 'center',
-            display: 'flex',
-            flexDirection: 'column',
-            alignItems: 'center',
-            gap: 6,
-          }}
-        >
-          <span style={{ fontWeight: 600, fontSize: 13 }}>当前无几何蒙版（0 层）</span>
-          <span className="hint-text">
-            点击上方「+ 创建新蒙版」或按快捷键 K / W / M / R 添加局部提亮或 SDR 排除区
-          </span>
-        </div>
-      ) : (
-        <div className="col-gap" style={{ gap: 6 }}>
-          <div className="row-between" style={{ padding: '0 2px' }}>
-            <span className="section-label">蒙版图层（拖拽左侧手柄可调顺序）</span>
-            <span className="hint-text tabular">{config.regions.length} / {MAX_REGIONS}</span>
-          </div>
-          {config.regions.map((r, idx) => (
-            <div
-              key={idx}
-              draggable
-              onDragStart={() => setDragIdx(idx)}
-              onDragOver={(e) => {
-                e.preventDefault();
-                if (dragOverIdx !== idx) setDragOverIdx(idx);
-              }}
-              onDragLeave={() => dragOverIdx === idx && setDragOverIdx(null)}
-              onDrop={(e) => {
-                e.preventDefault();
-                if (dragIdx !== null && dragIdx !== idx) {
-                  onReorderRegion(dragIdx, idx);
-                }
-                setDragIdx(null);
-                setDragOverIdx(null);
-              }}
-              onDragEnd={() => {
-                setDragIdx(null);
-                setDragOverIdx(null);
-              }}
-              className={`mask-row${idx === activeRegionIdx ? ' active' : ''}${
-                !r.visible ? ' hidden-layer' : ''
-              }${dragOverIdx === idx && dragIdx !== idx ? ' drag-over' : ''}`}
-            >
-              <span className="mask-drag-handle" title="拖拽调整图层上下叠加顺序">
-                <GripVertical size={14} />
-              </span>
-              <RegionThumb region={r} />
-              <div
-                style={{ flex: 1, minWidth: 0, cursor: 'pointer' }}
-                onClick={() => onSelectEditLayer(idx)}
-              >
-                <div className="row-gap" style={{ gap: 5 }}>
-                  <span
-                    style={{
-                      width: 7,
-                      height: 7,
-                      borderRadius: '50%',
-                      background: modeColorHex(r.mode),
-                      flexShrink: 0,
-                    }}
-                  />
-                  <span
-                    style={{
-                      fontSize: 12.5,
-                      fontWeight: 600,
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
-                    }}
-                  >
-                    {maskDisplayName(r, idx)}
-                  </span>
-                </div>
-                <span className="hint-text tabular">
-                  {modeLabel(r.mode)} {Math.round(r.strength)}%{r.inverted ? ' · 反相' : ''}
-                </span>
-              </div>
-
-              <button
-                type="button"
-                className="f-btn f-btn-ghost f-btn-icon f-btn-sm"
-                title={r.visible ? '隐藏此蒙版' : '显示此蒙版'}
-                onClick={() => onUpdateRegion(idx, { visible: !r.visible }, true)}
-              >
-                {r.visible ? <Eye size={14} /> : <EyeOff size={14} />}
-              </button>
-              <button
-                type="button"
-                className="f-btn f-btn-ghost f-btn-icon f-btn-sm"
-                title="编辑此蒙版"
-                onClick={() => onSelectEditLayer(idx)}
-              >
-                <ChevronRight size={14} />
-              </button>
-              <button
-                type="button"
-                className="f-btn f-btn-danger f-btn-icon f-btn-sm"
-                title="删除此蒙版"
-                onClick={() => onDeleteRegion(idx)}
-              >
-                <X size={13} />
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {/* Independent Brush / Magic Wand Card */}
-      <div className="col-gap" style={{ gap: 6, marginTop: 2 }}>
-        <span className="section-label" style={{ padding: '0 2px' }}>手绘 / 魔棒蒙版层</span>
-        <div className="mask-row">
-          <BrushThumb buf={maskBuf} rev={maskRevision} />
-          <div style={{ flex: 1, minWidth: 0 }}>
-            <div style={{ fontSize: 12.5, fontWeight: 600 }}>画笔 / 魔棒蒙版</div>
-            <span className="hint-text">
-              {hasBrushInk ? '已绘制像素蒙版' : '空白 · 点击右侧工具绘制'}
-            </span>
-          </div>
-          <FluentToggle
-            checked={config.regionBrushEnabled}
-            small
-            onChange={(v) =>
-              onPatchConfig({ regionEnabled: true, regionBrushEnabled: v }, { commit: true, saveToWallpaper: true })
-            }
-          />
-          <button
-            type="button"
-            className="f-btn f-btn-ghost f-btn-icon f-btn-sm"
-            title="进入画笔绘制 (K)"
-            onClick={onEnterBrushEdit}
-          >
-            <Brush size={13} />
-          </button>
-          <button
-            type="button"
-            className="f-btn f-btn-ghost f-btn-icon f-btn-sm"
-            title="进入魔棒选区 (W)"
-            onClick={onEnterWandEdit}
-          >
-            <Wand2 size={13} />
-          </button>
-        </div>
-      </div>
-    </div>
+    </section>
   );
 };

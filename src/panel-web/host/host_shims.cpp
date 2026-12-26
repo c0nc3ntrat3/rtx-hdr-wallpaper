@@ -98,7 +98,7 @@ static bool LoadLivePreviewBitmap(const std::wstring& path) {
     const UINT iw = img.GetWidth(), ih = img.GetHeight();
     if (iw == 0 || ih == 0) return false;
 
-    const int dstW = 640, dstH = 360;
+    const int dstW = 960, dstH = 540;
     Bitmap* bmp = new Bitmap(dstW, dstH, PixelFormat32bppPARGB);
     if (bmp->GetLastStatus() != Ok) { delete bmp; return false; }
     Graphics bg(bmp);
@@ -144,7 +144,7 @@ bool HostRequestBackbufferCapture(bool waitForFresh) {
     const std::wstring monPath = LivePreviewBmpPath(DataDir(), monKey);
     const std::wstring genericPath = LivePreviewBmpPath(DataDir(), "");
 
-    if (ipc && (liveProxy || waitForFresh)) {
+    if (ipc && liveProxy && waitForFresh) {
         strncpy_s(ipc->captureMonitorKey, sizeof(ipc->captureMonitorKey),
                   monKey.c_str(), _TRUNCATE);
         const LONG req = InterlockedIncrement(&ipc->captureReqSeq);

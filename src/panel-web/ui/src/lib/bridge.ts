@@ -16,6 +16,7 @@ export type BridgeEvent =
   | HostState
   | { type: 'toast'; message: string }
   | { type: 'themeChanged'; systemDark: boolean; theme: string }
+  | { type: 'compareChanged'; active: boolean; compareActive?: boolean }
   | { type: 'overlayClosed'; applied: boolean; message: string }
   | { type: 'error'; error: string }
   | { type: 'ok'; [k: string]: unknown };
@@ -154,6 +155,7 @@ export function createMockState(): HostState {
       hdrOn: true,
       hasPreview: false,
       isDesktopCapture: false,
+      previewSource: 'none',
       previewRev: 1,
     },
     config: defaultConfig(),
@@ -270,6 +272,23 @@ export function sendBridge(type: string, payload?: Record<string, unknown>): voi
     mockState = {
       ...mockState,
       wallpaper: { ...mockState.wallpaper, hasProfile: true },
+    };
+    queueMicrotask(() => emit({ ...mockState! }));
+    queueMicrotask(() => emit({ type: 'toast', message: '✓ 已保存当前预设为该壁纸的独立预设' }));
+    return;
+  }
+  if (type === 'setCompare' && payload) {
+    const active = Boolean(payload.active);
+    queueMicrotask(() => emit({ type: 'compareChanged', active, compareActive: active }));
+    return;
+  }
+  if (type === 'captureBackbuffer' || type === 'captureDesktop') {
+    mockState = {
+      ...mockState,
+      wallpaper: {
+        ...mockState.wallpaper,
+        previewRev: mockState.wallpaper.previewRev + 1,
+      },
     };
     queueMicrotask(() => emit({ ...mockState! }));
   }

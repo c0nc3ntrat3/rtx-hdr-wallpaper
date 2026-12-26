@@ -1,10 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  Camera,
   Eye,
   Frame,
   Layers,
   Maximize2,
+  RefreshCw,
   Scan,
   ZoomIn,
   ZoomOut,
@@ -48,10 +48,11 @@ interface StudioCanvasProps {
   eyedropperActive: boolean;
   compareOriginal: boolean;
   showRedOverlay: boolean;
-  onToggleCompare: () => void;
+  overlaySlot?: React.ReactNode;
+  onCompareHold: (active: boolean) => void;
   onToggleRedOverlay: () => void;
   onToggleBorder: () => void;
-  onCaptureDesktop: () => void;
+  onRefreshBackbuffer: () => void;
   onOpenNativeOverlay: () => void;
   onSelectRegion: (idx: number) => void;
   onUpdateRegion: (idx: number, patch: Partial<HdrRegion>, commit?: boolean) => void;
@@ -89,10 +90,11 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
   eyedropperActive,
   compareOriginal,
   showRedOverlay,
-  onToggleCompare,
+  overlaySlot,
+  onCompareHold,
   onToggleRedOverlay,
   onToggleBorder,
-  onCaptureDesktop,
+  onRefreshBackbuffer,
   onOpenNativeOverlay,
   onSelectRegion,
   onUpdateRegion,
@@ -697,7 +699,8 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
 
   return (
     <main className="studio-stage" onWheel={handleStageWheel}>
-      {compareOriginal && <div className="stage-compare-pill">原图对比（松开 \ 恢复）</div>}
+      {compareOriginal && <div className="stage-compare-pill">原图对比（松开恢复）</div>}
+      {overlaySlot}
       {eyedropperActive && (
         <div className="stage-compare-pill" style={{ background: 'rgba(0, 120, 212, 0.9)' }}>
           吸色器已激活 · 点击画布拾取目标色相
@@ -766,10 +769,23 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
         <button
           type="button"
           className={`f-btn f-btn-ghost f-btn-sm${compareOriginal ? ' f-btn-active' : ''}`}
-          title="切换原图对比（快捷键 \ 按住）"
-          onClick={onToggleCompare}
+          title="按住实时对比原生未增强画面（松开恢复，快捷键 \ ）"
+          onPointerDown={(e) => {
+            if (e.button !== 0) return;
+            e.preventDefault();
+            e.currentTarget.setPointerCapture(e.pointerId);
+            onCompareHold(true);
+          }}
+          onPointerUp={(e) => {
+            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            }
+            onCompareHold(false);
+          }}
+          onPointerCancel={() => onCompareHold(false)}
+          onLostPointerCapture={() => compareOriginal && onCompareHold(false)}
         >
-          <Eye size={13} /> 原图对比
+          <Eye size={13} /> {compareOriginal ? '松开恢复' : '按住对比原图'}
         </button>
 
         <button
@@ -795,10 +811,10 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
         <button
           type="button"
           className="f-btn f-btn-ghost f-btn-sm"
-          title="临时隐藏面板并抓取真实桌面壁纸到预览画布"
-          onClick={onCaptureDesktop}
+          title="从渲染管线 backbuffer 抓取当前壁纸最新干净帧"
+          onClick={onRefreshBackbuffer}
         >
-          <Camera size={13} /> 抓拍桌面
+          <RefreshCw size={13} /> 刷新画面
         </button>
 
         <button

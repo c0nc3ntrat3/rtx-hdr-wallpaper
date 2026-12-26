@@ -221,7 +221,10 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_ACTIVATE:
-        if (LOWORD(wp) == WA_INACTIVE) HostSetCompareBypass(false);
+        if (LOWORD(wp) == WA_INACTIVE) {
+            HostSetCompareBypass(false);
+            PostJsonToWeb("{\"type\":\"compareChanged\",\"active\":false,\"compareActive\":false}");
+        }
         return 0;
 
     case WM_CLOSE:

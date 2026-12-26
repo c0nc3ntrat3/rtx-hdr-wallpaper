@@ -79,7 +79,7 @@ export const App: React.FC = () => {
   const dragSnapshotRef = useRef<Config | null>(null);
   const liveSaveTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
-  const comparePrevHdrRef = useRef<boolean | null>(null);
+  const compareActiveRef = useRef(false);
   const stateRef = useRef(state);
   stateRef.current = state;
 
@@ -125,6 +125,10 @@ export const App: React.FC = () => {
                 : prev.uiPrefs.theme,
           },
         }));
+      } else if (ev.type === 'compareChanged') {
+        const next = Boolean(ev.active ?? ev.compareActive);
+        compareActiveRef.current = next;
+        setCompareOriginal(next);
       } else if (ev.type === 'overlayClosed') {
         if (ev.message) showToast(ev.message);
       } else if (ev.type === 'error') {
@@ -256,20 +260,40 @@ export const App: React.FC = () => {
     showToast('已重做调整');
   }, [syncUndoMeta, showToast]);
 
-  // Real desktop before/after comparison in Compact mode (temporarily toggles hdrEnabled)
-  const handleCompactCompareHold = useCallback((active: boolean) => {
+  // Unified zero-latency Before/After original comparison (Compact + Studio)
+  const handleCompareHold = useCallback((active: boolean) => {
+    if (compareActiveRef.current === active) return;
+    compareActiveRef.current = active;
     setCompareOriginal(active);
-    if (active) {
-      if (comparePrevHdrRef.current === null) {
-        comparePrevHdrRef.current = stateRef.current.config.hdrEnabled;
-        if (comparePrevHdrRef.current) {
-          sendBridge('setConfig', { config: { hdrEnabled: false }, saveToWallpaper: stateRef.current.wallpaper.hasProfile });
-        }
+    sendBridge('setCompare', { active });
+  }, []);
+
+  // Safety net: always release compare bypass if window blurs or hides
+  useEffect(() => {
+    const release = () => {
+      if (compareActiveRef.current) handleCompareHold(false);
+    };
+    const onVis = () => {
+      if (document.hidden) release();
+    };
+    window.addEventListener('blur', release);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.removeEventListener('blur', release);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [handleCompareHold]);
+
+  // Auto-select an active mask target when opening the Masks tab (Lightroom workflow)
+  const handleSetInspectorTab = useCallback((tab: StudioInspectorTab) => {
+    setInspectorTab(tab);
+    if (tab === 'masks') {
+      const cfg = stateRef.current.config;
+      if (cfg.regions.length > 0) {
+        setMaskTarget((cur) => (cur === 'none' ? 'layer' : cur));
+      } else if (cfg.regionBrushEnabled || stateRef.current.maskHasInk) {
+        setMaskTarget((cur) => (cur === 'none' ? 'brush' : cur));
       }
-    } else if (comparePrevHdrRef.current !== null) {
-      const restore = comparePrevHdrRef.current;
-      comparePrevHdrRef.current = null;
-      sendBridge('setConfig', { config: { hdrEnabled: restore }, saveToWallpaper: stateRef.current.wallpaper.hasProfile });
     }
   }, []);
 
@@ -456,11 +480,10 @@ export const App: React.FC = () => {
         return;
       }
 
-      // Hold '\' for Before/After original comparison
+      // Hold '\' for Before/After original comparison (both Compact and Studio)
       if (e.key === '\\' && !e.repeat) {
         e.preventDefault();
-        if (stateRef.current.uiPrefs.mode === 'compact') handleCompactCompareHold(true);
-        else setCompareOriginal(true);
+        handleCompareHold(true);
         return;
       }
 
@@ -481,11 +504,10 @@ export const App: React.FC = () => {
         return;
       }
 
-      // Escape exits eyedropper / modal / mask edit
+      // Escape exits eyedropper / modal
       if (e.key === 'Escape') {
         if (shareModalOpen) setShareModalOpen(false);
         else if (eyedropperActive) setEyedropperActive(false);
-        else if (maskTarget !== 'none') setMaskTarget('none');
         return;
       }
 
@@ -509,8 +531,7 @@ export const App: React.FC = () => {
 
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.key === '\\') {
-        if (stateRef.current.uiPrefs.mode === 'compact') handleCompactCompareHold(false);
-        else setCompareOriginal(false);
+        handleCompareHold(false);
       }
     };
 
@@ -523,7 +544,7 @@ export const App: React.FC = () => {
   }, [
     handleUndo,
     handleRedo,
-    handleCompactCompareHold,
+    handleCompareHold,
     handleCreateMask,
     handleDeleteRegion,
     shareModalOpen,
@@ -542,9 +563,9 @@ export const App: React.FC = () => {
 
   const previewUrl = useMemo(() => {
     if (!isWebViewHost()) return null;
-    if (!state.wallpaper.hasPreview && !state.wallpaper.isDesktopCapture) return null;
+    if (!state.wallpaper.hasPreview) return null;
     return apiUrl(`/api/preview?rev=${state.wallpaper.previewRev}`);
-  }, [state.wallpaper.hasPreview, state.wallpaper.isDesktopCapture, state.wallpaper.previewRev]);
+  }, [state.wallpaper.hasPreview, state.wallpaper.previewRev]);
 
   const hasInk = useMemo(() => state.maskHasInk || maskHasInk(maskBuf), [state.maskHasInk, maskBuf]);
 
@@ -561,7 +582,7 @@ export const App: React.FC = () => {
         <CompactView
           state={state}
           comparing={compareOriginal}
-          onCompareHold={handleCompactCompareHold}
+          onCompareHold={handleCompareHold}
           onPatchConfig={patchConfig}
           onSelectMonitor={(index) => sendBridge('selectMonitor', { index })}
           onSetWallpaperHdr={(enabled) => sendBridge('setWallpaperHdr', { enabled })}
@@ -593,7 +614,7 @@ export const App: React.FC = () => {
           canRedo={undoMeta.canRedo}
           onUndo={handleUndo}
           onRedo={handleRedo}
-          onSetInspectorTab={setInspectorTab}
+          onSetInspectorTab={handleSetInspectorTab}
           onPatchConfig={patchConfig}
           onSelectMonitor={(index) => sendBridge('selectMonitor', { index })}
           onCopyToOtherMonitors={() => sendBridge('copyToOtherMonitors')}
@@ -608,9 +629,9 @@ export const App: React.FC = () => {
           onOpenDataDir={() => sendBridge('openDataDir')}
           onRunRepair={() => sendBridge('runRepair')}
           onDragStateChange={handleDragStateChange}
-          onToggleCompare={() => setCompareOriginal((v) => !v)}
+          onCompareHold={handleCompareHold}
           onToggleRedOverlay={() => setShowRedOverlay((v) => !v)}
-          onCaptureDesktop={() => sendBridge('captureDesktop')}
+          onRefreshBackbuffer={() => sendBridge('captureBackbuffer')}
           onOpenNativeOverlay={(tool) => {
             const t =
               tool !== undefined
@@ -625,7 +646,10 @@ export const App: React.FC = () => {
             sendBridge('openOverlay', { tool: t });
           }}
           onCreateMask={handleCreateMask}
-          onSelectRegion={(idx) => setActiveRegionIdx(idx)}
+          onSelectRegion={(idx) => {
+            setActiveRegionIdx(idx);
+            setMaskTarget('layer');
+          }}
           onSelectEditLayer={(idx) => {
             setActiveRegionIdx(idx);
             setMaskTarget('layer');
@@ -637,10 +661,6 @@ export const App: React.FC = () => {
           onEnterWandEdit={() => {
             patchConfig({ regionEnabled: true, regionBrushEnabled: true }, { commit: true, saveToWallpaper: true });
             setMaskTarget('wand');
-          }}
-          onBackToList={() => {
-            setEyedropperActive(false);
-            setMaskTarget('none');
           }}
           onUpdateRegion={handleUpdateRegion}
           onDeleteRegion={handleDeleteRegion}
