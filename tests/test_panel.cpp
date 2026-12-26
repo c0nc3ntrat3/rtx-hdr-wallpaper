@@ -1503,6 +1503,39 @@ static void TestHierarchicalMaskingAndDynamicResize() {
     CHECK(RegionCount() == 1);
     CHECK(DeleteRegionAt(0));
     CHECK(RegionCount() == 0);
+    // 6. Responsive Tab 0 & Tab 1 layout (narrow 1-col vs wide/maximized 2-col)
+    g_activeTab = 0;
+    g_wpId = "123456";
+    g_wpHasProfile = true;
+    g_clientLogW = 500.0f; g_clientLogH = 748.0f;
+    ComputeMonitorStrip(); ComputeTab01Layout();
+    CHECK(!g_L.wideMode);
+    CHECK(g_L.wpPreview.h == 0.0f);
+    CHECK(g_L.cardWp.y > g_L.cardLum.y + g_L.cardLum.h);
+    CHECK(DynTabBarRect().w <= 460.5f);
+    CHECK(HitTest(g_L.toggleHdr.x + 10.0f, g_L.toggleHdr.y + 10.0f) == CTL_TOGGLE_HDR);
+
+    g_clientLogW = 2048.0f; g_clientLogH = 1280.0f;
+    ComputeMonitorStrip(); ComputeTab01Layout();
+    CHECK(g_L.wideMode);
+    CHECK(DynTabBarRect().w <= 720.5f);
+    CHECK_NEAR(DynTabBarRect().x + DynTabBarRect().w * 0.5f, 1024.0f, 2.0f);
+    CHECK(g_L.cardWp.x > g_L.cardEnhance.x + g_L.cardEnhance.w);
+    CHECK(g_L.wpPreview.h > 140.0f);
+    CHECK_NEAR(g_L.cardWp.y + g_L.cardWp.h, g_L.cardLum.y + g_L.cardLum.h, 1.5f);
+    CHECK(HitTest(g_L.toggleHdr.x + 10.0f, g_L.toggleHdr.y + 10.0f) == CTL_TOGGLE_HDR);
+    CHECK(HitTest(g_L.btnSaveProf.x + 20.0f, g_L.btnSaveProf.y + 10.0f) == CTL_BTN_SAVE_PROFILE);
+
+    g_activeTab = 1;
+    g_postSubTab = 0;
+    ComputeTab01Layout();
+    CHECK(g_L.wideMode);
+    CHECK(g_L.cardPostCurve.x > g_L.cardPostGrade.x + g_L.cardPostGrade.w);
+    CHECK_NEAR(g_L.cardPostLut.y + g_L.cardPostLut.h, g_L.cardPostBloom.y + g_L.cardPostBloom.h, 1.5f);
+    // Both Basic Grade and Pro Look controls hit-test simultaneously in wide mode
+    CHECK(HitTest(g_L.sliderRolloff.x + 20.0f, g_L.sliderRolloff.y + 10.0f) == CTL_SLIDER_ROLLOFF);
+    CHECK(HitTest(g_L.curveToggle.x + 10.0f, g_L.curveToggle.y + 10.0f) == CTL_CURVE_TOGGLE);
+    CHECK(HitTest(g_L.sliderBloomStrength.x + 20.0f, g_L.sliderBloomStrength.y + 6.0f) == CTL_SLIDER_BLOOM_STRENGTH);
 }
 
 static void TestOffscreenRenderStability() {

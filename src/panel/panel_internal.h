@@ -118,7 +118,7 @@ inline int CurrentLogicalH() {
     return LogicalH();
 }
 inline float Tab01OffsetX() {
-    return ((float)CurrentLogicalW() - 480.0f) * 0.5f;
+    return 0.0f;
 }
 
 inline float S(float v) { return v * (g_dpi / 96.0f); }
@@ -474,7 +474,9 @@ enum ControlId {
 };
 
 struct Layout {
-    // Top Tab Bar (drawn inside the +10 logical shift, like Tab 0 / Tab 1)
+    bool wideMode        = false; // true when CurrentLogicalW() >= 820 (2-column adaptive layout)
+
+    // Top Tab Bar (kept for compatibility; live rendering uses DynTabBarRect)
     RectL tabBar         = {20, 72, 440, 34};
     RectL tabHdr         = {23, 75, 144, 28};
     RectL tabPost        = {168, 75, 144, 28};
@@ -484,6 +486,7 @@ struct Layout {
     RectL cardEnhance    = {20, 118, 440, 228};
     RectL cardLum        = {20, 358, 440, 148};
     RectL cardWp         = {20, 518, 440, 126};
+    RectL wpPreview      = {0, 0, 0, 0}; // live 16:9 wallpaper preview box (shown in wide mode)
 
     RectL toggleHdr      = {400, 166, 44, 24};
     RectL presetSeg      = {210, 212, 234, 30};
@@ -941,6 +944,7 @@ RectL DynFooterRepairRect();
 RectL DynFooterSaveRect();
 RectL DynFooterCloseRect();
 void ComputeMonitorStrip();
+void ComputeTab01Layout();
 void ComputeStudioLayout();
 void EnterMaskEditView(int target);
 void ReturnToMaskListView();

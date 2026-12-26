@@ -215,19 +215,19 @@ static void RunRepair(HWND hwnd) {
 }
 
 
-// ---------------- UI Layout & Hit Testing ----------------
-static bool IsV2Control(ControlId c) {
-    return (int)c >= (int)CTL_REG_BASE_SDR && (int)c <= (int)CTL_BTN_WAND_FULLSCREEN;
-}
-
-static float SliderInputX(ControlId c, float lx) {
-    return IsV2Control(c) ? lx : (lx - Tab01OffsetX());
+// All Tab 0 / Tab 1 / Tab 2 layout rects live directly in logical window coordinates.
+static float SliderInputX(ControlId /*c*/, float lx) {
+    return lx;
 }
 
 // Dynamic header/tab/footer rects adapting cleanly to any custom window size.
+// On wide/maximized windows, keep the segmented tab bar at a comfortable centered
+// width so the tabs and active dots never stretch across an ultra-wide screen.
 RectL DynTabBarRect() {
-    float w = (float)CurrentLogicalW() - 40.0f;
-    return RectL{ 20.0f, 72.0f, w, 34.0f };
+    const float winW = (float)CurrentLogicalW();
+    const float barW = ClampF(winW - 40.0f, 360.0f, 720.0f);
+    const float barX = std::floor((winW - barW) * 0.5f);
+    return RectL{ barX, 72.0f, barW, 34.0f };
 }
 RectL DynTabItemRect(int i) {
     RectL bar = DynTabBarRect();
@@ -599,6 +599,232 @@ static void LayoutTab2Inner(float rightX, float rightW, float cardY, float cardH
     if (g_inspScrollY > 0.0f) placeEditBody(g_inspScrollY);
 }
 
+void ComputeTab01Layout() {
+    const float winW = (float)CurrentLogicalW();
+    const float footerY = DynFooterY();
+    const float availTop = 118.0f;
+    const float availH = (std::max)(560.0f, footerY - availTop - 12.0f);
+    const bool wide = (winW >= 820.0f);
+    g_L.wideMode = wide;
+
+    // ---- Tab 0: HDR Basic ----
+    if (!wide) {
+        const float cw = ClampF(winW - 40.0f, 440.0f, 680.0f);
+        const float cx = std::floor((winW - cw) * 0.5f);
+        const float contentH = 228.0f + 12.0f + 148.0f + 12.0f + 126.0f;
+        const float yOff = (availH > contentH + 48.0f) ? ClampF((availH - contentH) * 0.26f, 0.0f, 140.0f) : 0.0f;
+        const float y0 = availTop + yOff;
+        g_L.cardEnhance = RectL{ cx, y0, cw, 228.0f };
+        g_L.cardLum     = RectL{ cx, y0 + 240.0f, cw, 148.0f };
+        g_L.cardWp      = RectL{ cx, y0 + 400.0f, cw, 126.0f };
+        g_L.wpPreview   = RectL{ 0.0f, 0.0f, 0.0f, 0.0f };
+    } else {
+        const float cw = ClampF(winW - 64.0f, 756.0f, 1520.0f);
+        const float cx = std::floor((winW - cw) * 0.5f);
+        const float colGap = 18.0f;
+        const float leftW = std::floor((cw - colGap) * 0.46f);
+        const float rightW = cw - colGap - leftW;
+        const float leftX = cx;
+        const float rightX = cx + leftW + colGap;
+
+        const float idealPrevW = (std::max)(240.0f, rightW - 32.0f);
+        const float idealPrevH = ClampF(idealPrevW * 9.0f / 16.0f, 190.0f, 440.0f);
+        const float totalH = ClampF(46.0f + idealPrevH + 118.0f, 444.0f, (std::min)(620.0f, availH - 12.0f));
+        const float prevH = (std::max)(150.0f, totalH - 46.0f - 118.0f);
+        const float enhH = std::floor((totalH - 14.0f) * 0.605f);
+        const float lumH = totalH - 14.0f - enhH;
+        const float yOff = ClampF((availH - totalH) * 0.34f, 0.0f, 220.0f);
+        const float y0 = availTop + yOff;
+
+        g_L.cardEnhance = RectL{ leftX, y0, leftW, enhH };
+        g_L.cardLum     = RectL{ leftX, y0 + enhH + 14.0f, leftW, lumH };
+        g_L.cardWp      = RectL{ rightX, y0, rightW, totalH };
+        g_L.wpPreview   = RectL{ rightX + 16.0f, y0 + 46.0f, rightW - 32.0f, prevH };
+    }
+
+    // Tab 0 child rects computed purely from parent cards
+    {
+        const RectL& e = g_L.cardEnhance;
+        const float ix = e.x + 16.0f;
+        const float iw = e.w - 32.0f;
+        const float rx = e.x + e.w - 16.0f;
+        const float extra = (std::max)(0.0f, e.h - 228.0f);
+
+        g_L.toggleHdr = RectL{ rx - 44.0f, e.y + 48.0f, 44.0f, 24.0f };
+        const float segW = (std::min)(252.0f, iw * 0.56f);
+        const float segX = rx - segW;
+        g_L.presetSeg = RectL{ segX, e.y + 94.0f, segW, 30.0f };
+        const float pw = (segW - 6.0f) / 3.0f;
+        g_L.preset0 = RectL{ segX + 2.0f, e.y + 96.0f, pw, 26.0f };
+        g_L.preset1 = RectL{ segX + 3.0f + pw, e.y + 96.0f, pw, 26.0f };
+        g_L.preset2 = RectL{ segX + 4.0f + pw * 2.0f, e.y + 96.0f, segW - 6.0f - pw * 2.0f, 26.0f };
+
+        const float s1Y = e.y + 152.0f + extra * 0.34f;
+        const float s2Y = e.y + 196.0f + extra * 0.72f;
+        g_L.sliderContrast = RectL{ ix, s1Y, iw, 22.0f };
+        g_L.sliderSat      = RectL{ ix, s2Y, iw, 22.0f };
+    }
+    {
+        const RectL& l = g_L.cardLum;
+        const float ix = l.x + 16.0f;
+        const float iw = l.w - 32.0f;
+        const float rx = l.x + l.w - 16.0f;
+        const float extra = (std::max)(0.0f, l.h - 148.0f);
+
+        const float r1Y = l.y + 38.0f + extra * 0.22f;
+        const float r2Y = l.y + 92.0f + extra * 0.64f;
+        g_L.autoMg     = RectL{ rx - 74.0f - 8.0f - 52.0f, r1Y, 52.0f, 22.0f };
+        g_L.sliderMg   = RectL{ ix, r1Y + 26.0f, iw, 22.0f };
+        g_L.autoPeak   = RectL{ rx - 74.0f - 8.0f - 52.0f, r2Y, 52.0f, 22.0f };
+        g_L.sliderPeak = RectL{ ix, r2Y + 26.0f, iw, 22.0f };
+    }
+    {
+        const RectL& w = g_L.cardWp;
+        const float ix = w.x + 16.0f;
+        const float iw = w.w - 32.0f;
+        const float rx = w.x + w.w - 16.0f;
+
+        g_L.btnRefreshWp = RectL{ rx - 50.0f, w.y + 12.0f, 50.0f, 22.0f };
+        const float infoTop = (g_L.wpPreview.h > 0.0f) ? (g_L.wpPreview.y + g_L.wpPreview.h + 12.0f) : (w.y + 40.0f);
+        g_L.toggleWpHdr = RectL{ rx - 44.0f, infoTop + 8.0f, 44.0f, 24.0f };
+        const float btnY = w.y + w.h - 38.0f;
+        const float saveW = wide ? std::floor((iw - 8.0f) * 0.58f) : 154.0f;
+        const float clearW = wide ? (iw - 8.0f - saveW) : 110.0f;
+        g_L.btnSaveProf  = RectL{ ix, btnY, saveW, 26.0f };
+        g_L.btnClearProf = RectL{ ix + saveW + 8.0f, btnY, clearW, 26.0f };
+    }
+
+    // ---- Tab 1: Post-Processing ----
+    if (!wide) {
+        const float cw = ClampF(winW - 40.0f, 440.0f, 680.0f);
+        const float cx = std::floor((winW - cw) * 0.5f);
+        const float contentH = 568.0f;
+        const float yOff = (availH > contentH + 40.0f) ? ClampF((availH - contentH) * 0.24f, 0.0f, 120.0f) : 0.0f;
+        const float y0 = availTop + yOff;
+
+        g_L.cardPostMaster = RectL{ cx, y0, cw, 96.0f };
+        g_L.cardPostGrade  = RectL{ cx, y0 + 108.0f, cw, 246.0f };
+        g_L.cardPostLut    = RectL{ cx, y0 + 366.0f, cw, 160.0f };
+        g_L.cardPostCurve  = RectL{ cx, y0 + 108.0f, cw, 206.0f };
+        g_L.cardPostWb     = RectL{ cx, y0 + 322.0f, cw, 110.0f };
+        g_L.cardPostBloom  = RectL{ cx, y0 + 440.0f, cw, 128.0f };
+    } else {
+        const float cw = ClampF(winW - 64.0f, 756.0f, 1520.0f);
+        const float cx = std::floor((winW - cw) * 0.5f);
+        const float colGap = 18.0f;
+        const float leftW = std::floor((cw - colGap) * 0.50f);
+        const float rightW = cw - colGap - leftW;
+        const float leftX = cx;
+        const float rightX = cx + leftW + colGap;
+
+        const float masterH = 78.0f;
+        const float baseColH = 508.0f;
+        const float baseTotalH = masterH + 14.0f + baseColH;
+        const float vGrow = ClampF((availH - baseTotalH) * 0.35f, 0.0f, 130.0f);
+        const float totalH = baseTotalH + vGrow;
+        const float yOff = ClampF((availH - totalH) * 0.32f, 0.0f, 200.0f);
+        const float y0 = availTop + yOff;
+        const float colY = y0 + masterH + 14.0f;
+        const float colH = baseColH + vGrow;
+
+        g_L.cardPostMaster = RectL{ cx, y0, cw, masterH };
+
+        const float gradeH = 304.0f + std::floor(vGrow * 0.62f);
+        const float lutH   = colH - 14.0f - gradeH;
+        g_L.cardPostGrade  = RectL{ leftX, colY, leftW, gradeH };
+        g_L.cardPostLut    = RectL{ leftX, colY + gradeH + 14.0f, leftW, lutH };
+
+        const float wbH    = 122.0f;
+        const float bloomH = 148.0f;
+        const float curveH = colH - 14.0f - wbH - 14.0f - bloomH;
+        g_L.cardPostCurve  = RectL{ rightX, colY, rightW, curveH };
+        g_L.cardPostWb     = RectL{ rightX, colY + curveH + 14.0f, rightW, wbH };
+        g_L.cardPostBloom  = RectL{ rightX, colY + curveH + 14.0f + wbH + 14.0f, rightW, bloomH };
+    }
+
+    // Tab 1 child rects computed purely from parent cards
+    {
+        const RectL& m = g_L.cardPostMaster;
+        const float rx = m.x + m.w - 16.0f;
+        if (!wide) {
+            g_L.btnResetPost = RectL{ rx - 72.0f, m.y + 12.0f, 72.0f, 22.0f };
+            g_L.togglePost   = RectL{ rx - 44.0f, m.y + 52.0f, 44.0f, 24.0f };
+            const float segW = 176.0f;
+            const float segX = (std::min)(m.x + 128.0f, g_L.btnResetPost.x - segW - 10.0f);
+            g_L.postSubSeg   = RectL{ segX, m.y + 12.0f, segW, 24.0f };
+            g_L.postSubBasic = RectL{ segX + 2.0f, m.y + 13.0f, 84.0f, 22.0f };
+            g_L.postSubPro   = RectL{ segX + 88.0f, m.y + 13.0f, 86.0f, 22.0f };
+        } else {
+            g_L.togglePost   = RectL{ rx - 44.0f, m.y + 26.0f, 44.0f, 24.0f };
+            g_L.btnResetPost = RectL{ g_L.togglePost.x - 16.0f - 82.0f, m.y + 26.0f, 82.0f, 24.0f };
+            g_L.postSubSeg   = RectL{ 0.0f, 0.0f, 0.0f, 0.0f };
+            g_L.postSubBasic = RectL{ 0.0f, 0.0f, 0.0f, 0.0f };
+            g_L.postSubPro   = RectL{ 0.0f, 0.0f, 0.0f, 0.0f };
+        }
+    }
+    {
+        const RectL& g = g_L.cardPostGrade;
+        const float ix = g.x + 16.0f;
+        const float iw = g.w - 32.0f;
+        const float rx = g.x + g.w - 16.0f;
+        const float extra = (std::max)(0.0f, g.h - 246.0f);
+
+        const float y1 = g.y + 68.0f + extra * 0.16f;
+        const float y2 = g.y + 136.0f + extra * 0.48f;
+        const float y3 = g.y + 206.0f + extra * 0.80f;
+        g_L.sliderRolloff  = RectL{ ix, y1, iw, 22.0f };
+        g_L.sliderShadow   = RectL{ ix, y2, iw, 22.0f };
+        g_L.toggleSkin     = RectL{ rx - 58.0f - 8.0f - 78.0f, y3 - 28.0f, 78.0f, 22.0f };
+        g_L.sliderVibrance = RectL{ ix, y3, iw, 22.0f };
+    }
+    {
+        const RectL& l = g_L.cardPostLut;
+        const float ix = l.x + 16.0f;
+        const float iw = l.w - 32.0f;
+        const float rx = l.x + l.w - 16.0f;
+        const float extra = (std::max)(0.0f, l.h - 160.0f);
+
+        const float boxY = l.y + 42.0f + extra * 0.18f;
+        g_L.lutBox       = RectL{ ix, boxY, iw, 36.0f };
+        g_L.btnClearLut  = RectL{ rx - 6.0f - 52.0f, boxY + 5.0f, 52.0f, 26.0f };
+        g_L.btnPickLut   = RectL{ g_L.btnClearLut.x - 6.0f - 82.0f, boxY + 5.0f, 82.0f, 26.0f };
+        g_L.sliderLutStr = RectL{ ix, l.y + 120.0f + extra * 0.65f, iw, 22.0f };
+    }
+    {
+        const RectL& c = g_L.cardPostCurve;
+        const float ix = c.x + 16.0f;
+        const float iw = c.w - 32.0f;
+        const float rx = c.x + c.w - 16.0f;
+
+        g_L.curveToggle = RectL{ rx - 44.0f, c.y + 9.0f, 44.0f, 22.0f };
+        const float gap = 6.0f;
+        const float chipW = (iw - gap * 3.0f) * 0.25f;
+        for (int i = 0; i < 4; ++i) {
+            g_L.curveChip[i] = RectL{ ix + (chipW + gap) * (float)i, c.y + 36.0f, chipW, 22.0f };
+        }
+        const float graphTop = c.y + 66.0f;
+        const float graphBot = c.y + c.h - 24.0f;
+        g_L.curveGraph = RectL{ ix + 10.0f, graphTop, iw - 20.0f, (std::max)(80.0f, graphBot - graphTop) };
+    }
+    {
+        const RectL& wb = g_L.cardPostWb;
+        const float ix = wb.x + 16.0f;
+        const float iw = wb.w - 32.0f;
+        const float extra = (std::max)(0.0f, wb.h - 110.0f);
+        g_L.sliderWbTemp = RectL{ ix, wb.y + 50.0f + extra * 0.25f, iw, 16.0f };
+        g_L.sliderWbTint = RectL{ ix, wb.y + 88.0f + extra * 0.65f, iw, 16.0f };
+    }
+    {
+        const RectL& bl = g_L.cardPostBloom;
+        const float ix = bl.x + 16.0f;
+        const float iw = bl.w - 32.0f;
+        const float extra = (std::max)(0.0f, bl.h - 128.0f);
+        g_L.sliderBloomStrength  = RectL{ ix, bl.y + 52.0f + extra * 0.12f, iw, 14.0f };
+        g_L.sliderBloomThreshold = RectL{ ix, bl.y + 82.0f + extra * 0.45f, iw, 14.0f };
+        g_L.sliderBloomRadius    = RectL{ ix, bl.y + 110.0f + extra * 0.80f, iw, 14.0f };
+    }
+}
+
 void ComputeStudioLayout() {
     const float winW = (float)CurrentLogicalW();
     const float footerY = DynFooterY();
@@ -607,7 +833,7 @@ void ComputeStudioLayout() {
 
     // Right column stays at a comfortable fixed-feel inspector width; left
     // canvas column absorbs all extra width and height as the user resizes.
-    const float rightW = ClampF(winW * 0.34f, 312.0f, 368.0f);
+    const float rightW = ClampF(winW * 0.30f, 312.0f, 420.0f);
     const float rightX = winW - 20.0f - rightW;
     const float leftX  = 20.0f;
     const float leftW  = (std::max)(340.0f, rightX - leftX - 12.0f);
@@ -699,46 +925,50 @@ ControlId HitTest(float lx, float ly) {
     if (DynTabItemRect(1).Contains(lx, ly)) return CTL_TAB_POST;
     if (DynTabItemRect(2).Contains(lx, ly)) return CTL_TAB_REGION;
 
-    const float ox = lx - ((float)CurrentLogicalW() - 480.0f) * 0.5f;
     if (g_activeTab == 0) {
-        if (g_L.toggleHdr.Contains(ox, ly)) return CTL_TOGGLE_HDR;
-        if (g_L.preset0.Contains(ox, ly)) return CTL_PRESET_0;
-        if (g_L.preset1.Contains(ox, ly)) return CTL_PRESET_1;
-        if (g_L.preset2.Contains(ox, ly)) return CTL_PRESET_2;
-        if (g_L.sliderContrast.Contains(ox, ly)) return CTL_SLIDER_CONTRAST;
-        if (g_L.sliderSat.Contains(ox, ly)) return CTL_SLIDER_SAT;
-        if (g_L.autoMg.Contains(ox, ly)) return CTL_AUTO_MG;
-        if (!g_cfg.middleGrayAuto && g_L.sliderMg.Contains(ox, ly)) return CTL_SLIDER_MG;
-        if (g_L.autoPeak.Contains(ox, ly)) return CTL_AUTO_PEAK;
-        if (!g_cfg.peakAuto && g_L.sliderPeak.Contains(ox, ly)) return CTL_SLIDER_PEAK;
-        if (g_L.btnRefreshWp.Contains(ox, ly)) return CTL_BTN_REFRESH_WP;
-        if (!g_wpId.empty() && g_L.toggleWpHdr.Contains(ox, ly)) return CTL_TOGGLE_WP_HDR;
-        if (!g_wpId.empty() && g_L.btnSaveProf.Contains(ox, ly)) return CTL_BTN_SAVE_PROFILE;
-        if (g_wpHasProfile && g_L.btnClearProf.Contains(ox, ly)) return CTL_BTN_CLEAR_PROFILE;
+        ComputeTab01Layout();
+        if (g_L.toggleHdr.Contains(lx, ly)) return CTL_TOGGLE_HDR;
+        if (g_L.preset0.Contains(lx, ly)) return CTL_PRESET_0;
+        if (g_L.preset1.Contains(lx, ly)) return CTL_PRESET_1;
+        if (g_L.preset2.Contains(lx, ly)) return CTL_PRESET_2;
+        if (g_L.sliderContrast.Contains(lx, ly)) return CTL_SLIDER_CONTRAST;
+        if (g_L.sliderSat.Contains(lx, ly)) return CTL_SLIDER_SAT;
+        if (g_L.autoMg.Contains(lx, ly)) return CTL_AUTO_MG;
+        if (!g_cfg.middleGrayAuto && g_L.sliderMg.Contains(lx, ly)) return CTL_SLIDER_MG;
+        if (g_L.autoPeak.Contains(lx, ly)) return CTL_AUTO_PEAK;
+        if (!g_cfg.peakAuto && g_L.sliderPeak.Contains(lx, ly)) return CTL_SLIDER_PEAK;
+        if (g_L.btnRefreshWp.Contains(lx, ly)) return CTL_BTN_REFRESH_WP;
+        if (!g_wpId.empty() && g_L.toggleWpHdr.Contains(lx, ly)) return CTL_TOGGLE_WP_HDR;
+        if (!g_wpId.empty() && g_L.btnSaveProf.Contains(lx, ly)) return CTL_BTN_SAVE_PROFILE;
+        if (g_wpHasProfile && g_L.btnClearProf.Contains(lx, ly)) return CTL_BTN_CLEAR_PROFILE;
     } else if (g_activeTab == 1) {
-        if (g_L.btnResetPost.Contains(ox, ly)) return CTL_BTN_RESET_POST;
-        if (g_L.togglePost.Contains(ox, ly)) return CTL_TOGGLE_POST;
-        if (g_L.postSubBasic.Contains(ox, ly)) return CTL_POST_SUB_BASIC;
-        if (g_L.postSubPro.Contains(ox, ly)) return CTL_POST_SUB_PRO;
-        if (g_postSubTab == 0) {
-            if (g_L.sliderRolloff.Contains(ox, ly)) return CTL_SLIDER_ROLLOFF;
-            if (g_L.sliderShadow.Contains(ox, ly)) return CTL_SLIDER_SHADOW;
-            if (g_L.toggleSkin.Contains(ox, ly)) return CTL_TOGGLE_SKIN;
-            if (g_L.sliderVibrance.Contains(ox, ly)) return CTL_SLIDER_VIBRANCE;
-            if (g_L.btnPickLut.Contains(ox, ly)) return CTL_BTN_PICK_LUT;
-            if (!g_cfg.lutPath.empty() && g_L.btnClearLut.Contains(ox, ly)) return CTL_BTN_CLEAR_LUT;
-            if (!g_cfg.lutPath.empty() && g_L.sliderLutStr.Contains(ox, ly)) return CTL_SLIDER_LUT_STR;
-        } else {
-            if (g_L.curveToggle.Contains(ox, ly)) return CTL_CURVE_TOGGLE;
+        ComputeTab01Layout();
+        if (g_L.btnResetPost.Contains(lx, ly)) return CTL_BTN_RESET_POST;
+        if (g_L.togglePost.Contains(lx, ly)) return CTL_TOGGLE_POST;
+        if (!g_L.wideMode) {
+            if (g_L.postSubBasic.Contains(lx, ly)) return CTL_POST_SUB_BASIC;
+            if (g_L.postSubPro.Contains(lx, ly)) return CTL_POST_SUB_PRO;
+        }
+        if (g_L.wideMode || g_postSubTab == 0) {
+            if (g_L.sliderRolloff.Contains(lx, ly)) return CTL_SLIDER_ROLLOFF;
+            if (g_L.sliderShadow.Contains(lx, ly)) return CTL_SLIDER_SHADOW;
+            if (g_L.toggleSkin.Contains(lx, ly)) return CTL_TOGGLE_SKIN;
+            if (g_L.sliderVibrance.Contains(lx, ly)) return CTL_SLIDER_VIBRANCE;
+            if (g_L.btnPickLut.Contains(lx, ly)) return CTL_BTN_PICK_LUT;
+            if (!g_cfg.lutPath.empty() && g_L.btnClearLut.Contains(lx, ly)) return CTL_BTN_CLEAR_LUT;
+            if (!g_cfg.lutPath.empty() && g_L.sliderLutStr.Contains(lx, ly)) return CTL_SLIDER_LUT_STR;
+        }
+        if (g_L.wideMode || g_postSubTab == 1) {
+            if (g_L.curveToggle.Contains(lx, ly)) return CTL_CURVE_TOGGLE;
             for (int i = 0; i < 4; i++) {
-                if (g_L.curveChip[i].Contains(ox, ly)) return (ControlId)(CTL_CURVE_PRESET_0 + i);
+                if (g_L.curveChip[i].Contains(lx, ly)) return (ControlId)(CTL_CURVE_PRESET_0 + i);
             }
-            if (g_L.curveGraph.Contains(ox, ly)) return CTL_CURVE_GRAPH;
-            if (g_L.sliderWbTemp.Contains(ox, ly)) return CTL_SLIDER_WB_TEMP;
-            if (g_L.sliderWbTint.Contains(ox, ly)) return CTL_SLIDER_WB_TINT;
-            if (g_L.sliderBloomStrength.Contains(ox, ly)) return CTL_SLIDER_BLOOM_STRENGTH;
-            if (g_L.sliderBloomThreshold.Contains(ox, ly)) return CTL_SLIDER_BLOOM_THRESHOLD;
-            if (g_L.sliderBloomRadius.Contains(ox, ly)) return CTL_SLIDER_BLOOM_RADIUS;
+            if (g_L.curveGraph.Contains(lx, ly)) return CTL_CURVE_GRAPH;
+            if (g_L.sliderWbTemp.Contains(lx, ly)) return CTL_SLIDER_WB_TEMP;
+            if (g_L.sliderWbTint.Contains(lx, ly)) return CTL_SLIDER_WB_TINT;
+            if (g_L.sliderBloomStrength.Contains(lx, ly)) return CTL_SLIDER_BLOOM_STRENGTH;
+            if (g_L.sliderBloomThreshold.Contains(lx, ly)) return CTL_SLIDER_BLOOM_THRESHOLD;
+            if (g_L.sliderBloomRadius.Contains(lx, ly)) return CTL_SLIDER_BLOOM_RADIUS;
         }
     } else {
         ComputeStudioLayout();

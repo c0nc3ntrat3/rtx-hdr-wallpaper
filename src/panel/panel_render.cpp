@@ -1016,189 +1016,280 @@ void RenderPanelToDC(HDC hdc, int cw, int ch) {
 
         wchar_t valBuf[64];
 
-        // Tab 0 / Tab 1 keep their original 480-wide coordinates, smoothly centered during resize animation.
-        float tab01Shift = ((float)CurrentLogicalW() - 480.0f) * 0.5f;
-        if (g_activeTab != 2) g.TranslateTransform(S(tab01Shift), 0.0f);
+        if (g_activeTab != 2) ComputeTab01Layout();
 
         if (g_activeTab == 0) {
-            // ---------------- TAB 0: HDR 基础 ----------------
-            drawCard(g_L.cardEnhance, L"显示增强");
-
-            DrawTextLeft(g, L"RTX HDR 实时增强", fLabelBold, Color(255, 242, 246, 252), 36, 156, 260, 22);
-            DrawTextLeft(g, L"自动将动态壁纸扩展至真 HDR（250ms 内热生效）", fSub, Color(255, 132, 144, 166), 36, 177, 340, 18);
-            DrawToggleSwitch(g, g_L.toggleHdr, g_cfg.hdrEnabled, g_hover == CTL_TOGGLE_HDR);
-
-            Pen divPen(Color(255, 39, 45, 60), S(1.0f));
-            g.DrawLine(&divPen, S(36), S(202), S(444), S(202));
-
-            DrawTextLeft(g, L"画质风格", fLabel, Color(255, 206, 215, 232), 36, 214, 74, 26);
-            if (g_cfg.preset < 0) {
-                RectL custBadge = {104, 218, 48, 18};
-                FillRoundRect(g, custBadge.Scaled(), S(9.0f), Color(255, 40, 48, 66));
-                DrawTextCenter(g, L"自定义", fSub, Color(255, 166, 180, 204), custBadge);
-            }
-
-            FillRoundRect(g, g_L.presetSeg.Scaled(), S(8.0f), Color(255, 19, 22, 30));
-            StrokeRoundRect(g, g_L.presetSeg.Scaled(), S(8.0f), Color(255, 42, 49, 66), S(1.0f));
-            const wchar_t* presetNames[3] = {L"柔和", L"自然", L"鲜明"};
-            RectL presetRects[3] = {g_L.preset0, g_L.preset1, g_L.preset2};
-            ControlId presetIds[3] = {CTL_PRESET_0, CTL_PRESET_1, CTL_PRESET_2};
-            for (int i = 0; i < 3; i++) {
-                bool sel = (g_cfg.preset == i);
-                bool hov = (g_hover == presetIds[i]);
-                if (sel) {
-                    FillRoundRect(g, presetRects[i].Scaled(), S(6.5f), Color(255, 118, 185, 0));
-                    DrawTextCenter(g, presetNames[i], fValue, Color(255, 14, 18, 10), presetRects[i]);
-                } else {
-                    if (hov) FillRoundRect(g, presetRects[i].Scaled(), S(6.5f), Color(255, 36, 42, 58));
-                    DrawTextCenter(g, presetNames[i], fLabel, Color(255, 178, 188, 208), presetRects[i]);
-                }
-            }
-
-            int cVal = (int)std::round(g_cfg.contrast * 200.0);
-            swprintf_s(valBuf, L"%d", cVal);
-            DrawTextLeft(g, L"对比度", fLabel, Color(255, 196, 206, 224), 36, 249, 120, 20);
-            RectL cPill = {396, 249, 48, 20};
-            FillRoundRect(g, cPill.Scaled(), S(6.0f), Color(255, 20, 24, 34));
-            DrawTextCenter(g, valBuf, fValue, Color(255, 228, 236, 248), cPill);
-            DrawSlider(g, g_L.sliderContrast, (float)g_cfg.contrast, false,
-                       g_hover == CTL_SLIDER_CONTRAST, g_drag == CTL_SLIDER_CONTRAST);
-
-            int sVal = (int)std::round(g_cfg.saturation * 200.0);
-            swprintf_s(valBuf, L"%d", sVal);
-            DrawTextLeft(g, L"饱和度", fLabel, Color(255, 196, 206, 224), 36, 293, 120, 20);
-            RectL sPill = {396, 293, 48, 20};
-            FillRoundRect(g, sPill.Scaled(), S(6.0f), Color(255, 20, 24, 34));
-            DrawTextCenter(g, valBuf, fValue, Color(255, 228, 236, 248), sPill);
-            DrawSlider(g, g_L.sliderSat, (float)g_cfg.saturation, false,
-                       g_hover == CTL_SLIDER_SAT, g_drag == CTL_SLIDER_SAT);
-
-            // Card 2: 亮度与显示器
-            drawCard(g_L.cardLum, L"亮度与显示器");
-
-            DrawTextLeft(g, L"中间灰亮度", fLabel, Color(255, 196, 206, 224), 36, 397, 140, 20);
-            DrawToggleChip(g, g_L.autoMg, L"自动", fSub, g_cfg.middleGrayAuto != 0, g_hover == CTL_AUTO_MG);
-            swprintf_s(valBuf, L"%d nits", g_cfg.middleGrayNits);
-            RectL mgPill = {370, 396, 74, 22};
-            FillRoundRect(g, mgPill.Scaled(), S(6.0f), Color(255, 20, 24, 34));
-            DrawTextCenter(g, valBuf, fValue, Color(255, 228, 236, 248), mgPill);
-            DrawSlider(g, g_L.sliderMg, (g_cfg.middleGrayNits - 10.0f) / 90.0f,
-                       g_cfg.middleGrayAuto != 0, g_hover == CTL_SLIDER_MG, g_drag == CTL_SLIDER_MG);
-
-            DrawTextLeft(g, L"峰值亮度", fLabel, Color(255, 196, 206, 224), 36, 451, 140, 20);
-            DrawToggleChip(g, g_L.autoPeak, L"自动", fSub, g_cfg.peakAuto != 0, g_hover == CTL_AUTO_PEAK);
-            swprintf_s(valBuf, L"%d nits", g_cfg.peakNits);
-            RectL pkPill = {370, 450, 74, 22};
-            FillRoundRect(g, pkPill.Scaled(), S(6.0f), Color(255, 20, 24, 34));
-            DrawTextCenter(g, valBuf, fValue, Color(255, 228, 236, 248), pkPill);
-            DrawSlider(g, g_L.sliderPeak, (g_cfg.peakNits - 400.0f) / 1600.0f,
-                       g_cfg.peakAuto != 0, g_hover == CTL_SLIDER_PEAK, g_drag == CTL_SLIDER_PEAK);
-
-            // Card 3: 当前壁纸 + 独立配置
-            drawCard(g_L.cardWp, L"当前壁纸");
-
-            if (g_wpHasProfile) {
-                RectL profBadge = {104, 531, 62, 20};
-                FillRoundRect(g, profBadge.Scaled(), S(10.0f), Color(46, 118, 185, 0));
-                StrokeRoundRect(g, profBadge.Scaled(), S(10.0f), Color(130, 118, 185, 0), S(1.0f));
-                DrawTextCenter(g, L"独立配置", fBadge, Color(255, 166, 232, 58), profBadge);
-            }
-
-            DrawButton(g, g_L.btnRefreshWp, L"刷新", fSub, false, g_hover == CTL_BTN_REFRESH_WP);
-
-            if (g_wpId.empty()) {
-                DrawTextLeft(g, L"未检测到正在运行的 Wallpaper Engine 壁纸", fLabel, Color(255, 140, 150, 170), 36, 566, 340, 24);
-                DrawToggleSwitch(g, g_L.toggleWpHdr, false, false, true);
-            } else {
-                std::wstring title = g_wpTitle.empty() ? (L"壁纸 #" + Utf8ToWide(g_wpId)) : g_wpTitle;
-                DrawTextLeft(g, title, fLabelBold, Color(255, 242, 246, 252), 36, 558, 346, 22, true);
-                std::wstring wpSub = L"ID: " + Utf8ToWide(g_wpId) + (g_wpHdrOn ? L"  ·  已启用 HDR" : L"  ·  已切换至原生 SDR");
-                DrawTextLeft(g, wpSub, fSub,
-                             g_wpHdrOn ? Color(255, 152, 218, 62) : Color(255, 146, 158, 178),
-                             36, 580, 346, 18, true);
-                DrawToggleSwitch(g, g_L.toggleWpHdr, g_wpHdrOn, g_hover == CTL_TOGGLE_WP_HDR);
-            }
-
-            DrawButton(g, g_L.btnSaveProf,
-                       g_wpHasProfile ? L"更新此壁纸独立配置" : L"存为当前壁纸独立配置",
-                       fSub, false, g_hover == CTL_BTN_SAVE_PROFILE, g_wpId.empty());
-            DrawButton(g, g_L.btnClearProf, L"恢复全局默认",
-                       fSub, false, g_hover == CTL_BTN_CLEAR_PROFILE, !g_wpHasProfile);
-        } else if (g_activeTab == 1) {
-            // ---------------- TAB 1: 画面后处理 ----------------
-            drawCard(g_L.cardPostMaster, L"后处理管线");
-            DrawButton(g, g_L.btnResetPost, L"重置默认", fSub, false, g_hover == CTL_BTN_RESET_POST);
-
-            // v1.2.1 基础调色 | 专业光影 轻切换
-            FillRoundRect(g, g_L.postSubSeg.Scaled(), S(7.0f), Color(255, 19, 22, 30));
-            StrokeRoundRect(g, g_L.postSubSeg.Scaled(), S(7.0f), Color(255, 42, 49, 66), S(1.0f));
+            // ---------------- TAB 0: HDR 基础 (Responsive 1-col / 2-col) ----------------
             {
-                const wchar_t* subNames[2] = { L"基础调色", L"专业光影" };
-                const RectL subRects[2] = { g_L.postSubBasic, g_L.postSubPro };
-                const ControlId subIds[2] = { CTL_POST_SUB_BASIC, CTL_POST_SUB_PRO };
-                for (int i = 0; i < 2; i++) {
-                    if (g_postSubTab == i) {
-                        FillRoundRect(g, subRects[i].Scaled(), S(5.5f), Color(255, 48, 58, 78));
-                        StrokeRoundRect(g, subRects[i].Scaled(), S(5.5f), Color(255, 80, 96, 126), S(1.0f));
-                        DrawTextCenter(g, subNames[i], fValue, Color(255, 244, 247, 252), subRects[i]);
+                const RectL& e = g_L.cardEnhance;
+                const float ix = e.x + 16.0f;
+                const float rx = e.x + e.w - 16.0f;
+                drawCard(e, L"显示增强");
+
+                DrawTextLeft(g, L"RTX HDR 实时增强", fLabelBold, Color(255, 242, 246, 252),
+                             ix, e.y + 38.0f, (std::max)(120.0f, g_L.toggleHdr.x - ix - 10.0f), 22.0f, true);
+                DrawTextLeft(g, L"自动将动态壁纸扩展至真 HDR（250ms 内热生效）", fSub, Color(255, 132, 144, 166),
+                             ix, e.y + 59.0f, (std::max)(160.0f, g_L.toggleHdr.x - ix - 10.0f), 18.0f, true);
+                DrawToggleSwitch(g, g_L.toggleHdr, g_cfg.hdrEnabled, g_hover == CTL_TOGGLE_HDR);
+
+                Pen divPen(Color(255, 39, 45, 60), S(1.0f));
+                g.DrawLine(&divPen, S(ix), S(e.y + 84.0f), S(rx), S(e.y + 84.0f));
+
+                DrawTextLeft(g, L"画质风格", fLabel, Color(255, 206, 215, 232),
+                             ix, e.y + 96.0f, 74.0f, 26.0f);
+                if (g_cfg.preset < 0) {
+                    RectL custBadge = { ix + 68.0f, e.y + 100.0f, 48.0f, 18.0f };
+                    FillRoundRect(g, custBadge.Scaled(), S(9.0f), Color(255, 40, 48, 66));
+                    DrawTextCenter(g, L"自定义", fSub, Color(255, 166, 180, 204), custBadge);
+                }
+
+                FillRoundRect(g, g_L.presetSeg.Scaled(), S(8.0f), Color(255, 19, 22, 30));
+                StrokeRoundRect(g, g_L.presetSeg.Scaled(), S(8.0f), Color(255, 42, 49, 66), S(1.0f));
+                const wchar_t* presetNames[3] = {L"柔和", L"自然", L"鲜明"};
+                RectL presetRects[3] = {g_L.preset0, g_L.preset1, g_L.preset2};
+                ControlId presetIds[3] = {CTL_PRESET_0, CTL_PRESET_1, CTL_PRESET_2};
+                for (int i = 0; i < 3; i++) {
+                    bool sel = (g_cfg.preset == i);
+                    bool hov = (g_hover == presetIds[i]);
+                    if (sel) {
+                        FillRoundRect(g, presetRects[i].Scaled(), S(6.5f), Color(255, 118, 185, 0));
+                        DrawTextCenter(g, presetNames[i], fValue, Color(255, 14, 18, 10), presetRects[i]);
                     } else {
-                        if (g_hover == subIds[i]) FillRoundRect(g, subRects[i].Scaled(), S(5.5f), Color(255, 32, 38, 52));
-                        DrawTextCenter(g, subNames[i], fSub, Color(255, 160, 172, 194), subRects[i]);
+                        if (hov) FillRoundRect(g, presetRects[i].Scaled(), S(6.5f), Color(255, 36, 42, 58));
+                        DrawTextCenter(g, presetNames[i], fLabel, Color(255, 178, 188, 208), presetRects[i]);
                     }
                 }
-                if (ProLookNonDefault(g_cfg)) {
-                    SolidBrush pd(Color(255, 134, 212, 24));
-                    g.FillEllipse(&pd, S(g_L.postSubPro.x + g_L.postSubPro.w - 10.0f), S(g_L.postSubPro.y + 2.0f), S(6.0f), S(6.0f));
-                }
+
+                int cVal = (int)std::round(g_cfg.contrast * 200.0);
+                swprintf_s(valBuf, L"%d", cVal);
+                const float cLblY = g_L.sliderContrast.y - 21.0f;
+                DrawTextLeft(g, L"对比度", fLabel, Color(255, 196, 206, 224), ix, cLblY, 120.0f, 20.0f);
+                RectL cPill = { rx - 48.0f, cLblY, 48.0f, 20.0f };
+                FillRoundRect(g, cPill.Scaled(), S(6.0f), Color(255, 20, 24, 34));
+                DrawTextCenter(g, valBuf, fValue, Color(255, 228, 236, 248), cPill);
+                DrawSlider(g, g_L.sliderContrast, (float)g_cfg.contrast, false,
+                           g_hover == CTL_SLIDER_CONTRAST, g_drag == CTL_SLIDER_CONTRAST);
+
+                int sVal = (int)std::round(g_cfg.saturation * 200.0);
+                swprintf_s(valBuf, L"%d", sVal);
+                const float sLblY = g_L.sliderSat.y - 21.0f;
+                DrawTextLeft(g, L"饱和度", fLabel, Color(255, 196, 206, 224), ix, sLblY, 120.0f, 20.0f);
+                RectL sPill = { rx - 48.0f, sLblY, 48.0f, 20.0f };
+                FillRoundRect(g, sPill.Scaled(), S(6.0f), Color(255, 20, 24, 34));
+                DrawTextCenter(g, valBuf, fValue, Color(255, 228, 236, 248), sPill);
+                DrawSlider(g, g_L.sliderSat, (float)g_cfg.saturation, false,
+                           g_hover == CTL_SLIDER_SAT, g_drag == CTL_SLIDER_SAT);
             }
 
-            DrawTextLeft(g, L"启用后处理着色器", fLabelBold, Color(255, 242, 246, 252), 36, 162, 260, 22);
-            DrawTextLeft(g, L"在 TrueHDR 输出后实时叠加调色（关闭时零额外开销）", fSub, Color(255, 132, 144, 166), 36, 183, 352, 18);
-            DrawToggleSwitch(g, g_L.togglePost, g_cfg.postEnabled, g_hover == CTL_TOGGLE_POST);
+            // Card 2: 亮度与显示器
+            {
+                const RectL& l = g_L.cardLum;
+                const float ix = l.x + 16.0f;
+                const float rx = l.x + l.w - 16.0f;
+                drawCard(l, L"亮度与显示器");
+
+                DrawTextLeft(g, L"中间灰亮度", fLabel, Color(255, 196, 206, 224), ix, g_L.autoMg.y + 1.0f, 140.0f, 20.0f);
+                DrawToggleChip(g, g_L.autoMg, L"自动", fSub, g_cfg.middleGrayAuto != 0, g_hover == CTL_AUTO_MG);
+                swprintf_s(valBuf, L"%d nits", g_cfg.middleGrayNits);
+                RectL mgPill = { rx - 74.0f, g_L.autoMg.y, 74.0f, 22.0f };
+                FillRoundRect(g, mgPill.Scaled(), S(6.0f), Color(255, 20, 24, 34));
+                DrawTextCenter(g, valBuf, fValue, Color(255, 228, 236, 248), mgPill);
+                DrawSlider(g, g_L.sliderMg, (g_cfg.middleGrayNits - 10.0f) / 90.0f,
+                           g_cfg.middleGrayAuto != 0, g_hover == CTL_SLIDER_MG, g_drag == CTL_SLIDER_MG);
+
+                DrawTextLeft(g, L"峰值亮度", fLabel, Color(255, 196, 206, 224), ix, g_L.autoPeak.y + 1.0f, 140.0f, 20.0f);
+                DrawToggleChip(g, g_L.autoPeak, L"自动", fSub, g_cfg.peakAuto != 0, g_hover == CTL_AUTO_PEAK);
+                swprintf_s(valBuf, L"%d nits", g_cfg.peakNits);
+                RectL pkPill = { rx - 74.0f, g_L.autoPeak.y, 74.0f, 22.0f };
+                FillRoundRect(g, pkPill.Scaled(), S(6.0f), Color(255, 20, 24, 34));
+                DrawTextCenter(g, valBuf, fValue, Color(255, 228, 236, 248), pkPill);
+                DrawSlider(g, g_L.sliderPeak, (g_cfg.peakNits - 400.0f) / 1600.0f,
+                           g_cfg.peakAuto != 0, g_hover == CTL_SLIDER_PEAK, g_drag == CTL_SLIDER_PEAK);
+            }
+
+            // Card 3: 当前壁纸 + 独立配置 (+ live 16:9 preview in wide mode)
+            {
+                const RectL& w = g_L.cardWp;
+                const float ix = w.x + 16.0f;
+                drawCard(w, L"当前壁纸");
+
+                if (g_wpHasProfile) {
+                    RectL profBadge = { w.x + 84.0f, w.y + 13.0f, 62.0f, 20.0f };
+                    FillRoundRect(g, profBadge.Scaled(), S(10.0f), Color(46, 118, 185, 0));
+                    StrokeRoundRect(g, profBadge.Scaled(), S(10.0f), Color(130, 118, 185, 0), S(1.0f));
+                    DrawTextCenter(g, L"独立配置", fBadge, Color(255, 166, 232, 58), profBadge);
+                }
+
+                DrawButton(g, g_L.btnRefreshWp, L"刷新", fSub, false, g_hover == CTL_BTN_REFRESH_WP);
+
+                if (g_L.wpPreview.h > 0.0f) {
+                    EnsureWallpaperBackdrop();
+                    const RectF pf = g_L.wpPreview.Scaled();
+                    FillRoundRect(g, pf, S(8.0f), Color(255, 13, 16, 23));
+                    if (g_wpBgBmp && g_wpBgBmp->GetWidth() > 0 && g_wpBgBmp->GetHeight() > 0) {
+                        GraphicsPath clip;
+                        AddRoundedRect(clip, pf, S(8.0f));
+                        g.SetClip(&clip);
+                        const float srcW = (float)g_wpBgBmp->GetWidth();
+                        const float srcH = (float)g_wpBgBmp->GetHeight();
+                        const float scale = (std::max)(pf.Width / srcW, pf.Height / srcH);
+                        const float drawW = srcW * scale;
+                        const float drawH = srcH * scale;
+                        const RectF dst(pf.X + (pf.Width - drawW) * 0.5f,
+                                        pf.Y + (pf.Height - drawH) * 0.5f,
+                                        drawW, drawH);
+                        g.SetInterpolationMode(InterpolationModeHighQualityBilinear);
+                        g.DrawImage(g_wpBgBmp, dst);
+                        // Subtle bottom gradient vignette so the status pill stays readable
+                        LinearGradientBrush vig(PointF(pf.X, pf.Y + pf.Height * 0.62f),
+                                                PointF(pf.X, pf.Y + pf.Height),
+                                                Color(0, 10, 12, 18), Color(170, 10, 12, 18));
+                        g.FillRectangle(&vig, pf.X, pf.Y + pf.Height * 0.62f, pf.Width, pf.Height * 0.38f);
+                        g.ResetClip();
+                    } else {
+                        DrawTextCenter(g, g_wpId.empty() ? L"未检测到正在运行的壁纸" : L"壁纸实时预览未就绪（可点击右上角刷新）",
+                                       fSub, Color(255, 118, 130, 152), g_L.wpPreview);
+                    }
+                    StrokeRoundRect(g, pf, S(8.0f), Color(255, 50, 58, 78), S(1.0f));
+
+                    // Subtle status badge inside bottom-left of wallpaper preview
+                    const bool activeHdr = (!g_wpId.empty() && g_cfg.hdrEnabled && g_wpHdrOn);
+                    RectL pill = { g_L.wpPreview.x + 10.0f, g_L.wpPreview.y + g_L.wpPreview.h - 28.0f,
+                                   activeHdr ? 94.0f : 78.0f, 20.0f };
+                    FillRoundRect(g, pill.Scaled(), S(10.0f),
+                                  activeHdr ? Color(195, 22, 34, 18) : Color(190, 22, 26, 36));
+                    StrokeRoundRect(g, pill.Scaled(), S(10.0f),
+                                    activeHdr ? Color(180, 118, 185, 0) : Color(160, 74, 86, 110), S(1.0f));
+                    DrawTextCenter(g, activeHdr ? L"RTX HDR 生效中" : L"原生 SDR", fBadge,
+                                   activeHdr ? Color(255, 168, 234, 60) : Color(255, 178, 190, 212), pill);
+                }
+
+                const float infoTop = (g_L.wpPreview.h > 0.0f)
+                                    ? (g_L.wpPreview.y + g_L.wpPreview.h + 12.0f)
+                                    : (w.y + 40.0f);
+                const float infoW = (std::max)(120.0f, g_L.toggleWpHdr.x - ix - 10.0f);
+                if (g_wpId.empty()) {
+                    DrawTextLeft(g, L"未检测到正在运行的 Wallpaper Engine 壁纸", fLabel, Color(255, 140, 150, 170),
+                                 ix, infoTop + 8.0f, infoW, 24.0f, true);
+                    DrawToggleSwitch(g, g_L.toggleWpHdr, false, false, true);
+                } else {
+                    std::wstring title = g_wpTitle.empty() ? (L"壁纸 #" + Utf8ToWide(g_wpId)) : g_wpTitle;
+                    DrawTextLeft(g, title, fLabelBold, Color(255, 242, 246, 252), ix, infoTop, infoW, 22.0f, true);
+                    std::wstring wpSub = L"ID: " + Utf8ToWide(g_wpId) + (g_wpHdrOn ? L"  ·  已启用 HDR" : L"  ·  已切换至原生 SDR");
+                    DrawTextLeft(g, wpSub, fSub,
+                                 g_wpHdrOn ? Color(255, 152, 218, 62) : Color(255, 146, 158, 178),
+                                 ix, infoTop + 22.0f, infoW, 18.0f, true);
+                    DrawToggleSwitch(g, g_L.toggleWpHdr, g_wpHdrOn, g_hover == CTL_TOGGLE_WP_HDR);
+                }
+
+                DrawButton(g, g_L.btnSaveProf,
+                           g_wpHasProfile ? L"更新此壁纸独立配置" : L"存为当前壁纸独立配置",
+                           fSub, false, g_hover == CTL_BTN_SAVE_PROFILE, g_wpId.empty());
+                DrawButton(g, g_L.btnClearProf, L"恢复全局默认",
+                           fSub, false, g_hover == CTL_BTN_CLEAR_PROFILE, !g_wpHasProfile);
+            }
+        } else if (g_activeTab == 1) {
+            // ---------------- TAB 1: 画面后处理 (Responsive 1-col sub-tabs / 2-col side-by-side) ----------------
+            {
+                const RectL& m = g_L.cardPostMaster;
+                const float ix = m.x + 16.0f;
+                drawCard(m, L"后处理管线");
+                DrawButton(g, g_L.btnResetPost, L"重置默认", fSub, false, g_hover == CTL_BTN_RESET_POST);
+
+                if (!g_L.wideMode) {
+                    FillRoundRect(g, g_L.postSubSeg.Scaled(), S(7.0f), Color(255, 19, 22, 30));
+                    StrokeRoundRect(g, g_L.postSubSeg.Scaled(), S(7.0f), Color(255, 42, 49, 66), S(1.0f));
+                    const wchar_t* subNames[2] = { L"基础调色", L"专业光影" };
+                    const RectL subRects[2] = { g_L.postSubBasic, g_L.postSubPro };
+                    const ControlId subIds[2] = { CTL_POST_SUB_BASIC, CTL_POST_SUB_PRO };
+                    for (int i = 0; i < 2; i++) {
+                        if (g_postSubTab == i) {
+                            FillRoundRect(g, subRects[i].Scaled(), S(5.5f), Color(255, 48, 58, 78));
+                            StrokeRoundRect(g, subRects[i].Scaled(), S(5.5f), Color(255, 80, 96, 126), S(1.0f));
+                            DrawTextCenter(g, subNames[i], fValue, Color(255, 244, 247, 252), subRects[i]);
+                        } else {
+                            if (g_hover == subIds[i]) FillRoundRect(g, subRects[i].Scaled(), S(5.5f), Color(255, 32, 38, 52));
+                            DrawTextCenter(g, subNames[i], fSub, Color(255, 160, 172, 194), subRects[i]);
+                        }
+                    }
+                    if (ProLookNonDefault(g_cfg)) {
+                        SolidBrush pd(Color(255, 134, 212, 24));
+                        g.FillEllipse(&pd, S(g_L.postSubPro.x + g_L.postSubPro.w - 10.0f), S(g_L.postSubPro.y + 2.0f), S(6.0f), S(6.0f));
+                    }
+                    DrawTextLeft(g, L"启用后处理着色器", fLabelBold, Color(255, 242, 246, 252),
+                                 ix, m.y + 44.0f, (std::max)(140.0f, g_L.togglePost.x - ix - 10.0f), 22.0f, true);
+                    DrawTextLeft(g, L"在 TrueHDR 输出后实时叠加调色（关闭时零额外开销）", fSub, Color(255, 132, 144, 166),
+                                 ix, m.y + 65.0f, (std::max)(180.0f, g_L.togglePost.x - ix - 10.0f), 18.0f, true);
+                } else {
+                    RectL stBadge = { m.x + 98.0f, m.y + 13.0f, 54.0f, 20.0f };
+                    FillRoundRect(g, stBadge.Scaled(), S(10.0f),
+                                  g_cfg.postEnabled ? Color(46, 118, 185, 0) : Color(255, 36, 42, 56));
+                    StrokeRoundRect(g, stBadge.Scaled(), S(10.0f),
+                                    g_cfg.postEnabled ? Color(130, 118, 185, 0) : Color(255, 58, 68, 90), S(1.0f));
+                    DrawTextCenter(g, g_cfg.postEnabled ? L"已启用" : L"已关闭", fBadge,
+                                   g_cfg.postEnabled ? Color(255, 166, 232, 58) : Color(255, 148, 160, 182), stBadge);
+                    DrawTextLeft(g, L"对整张合成后的壁纸画面实时叠加调色（关闭时零额外开销 · 宽屏双栏同时展开基础调色与专业光影）",
+                                 fSub, Color(255, 132, 144, 166),
+                                 ix, m.y + 42.0f, (std::max)(200.0f, g_L.btnResetPost.x - ix - 16.0f), 20.0f, true);
+                }
+                DrawToggleSwitch(g, g_L.togglePost, g_cfg.postEnabled, g_hover == CTL_TOGGLE_POST);
+            }
 
             bool dimPost = !g_cfg.postEnabled;
 
-            if (g_postSubTab == 0) {
+            if (g_L.wideMode || g_postSubTab == 0) {
                 // Card 2: 光影与色彩微调
-                drawCard(g_L.cardPostGrade, L"光影与色彩微调");
-                DrawTextLeft(g, g_wpHasProfile ? L"当前作用于：壁纸独立配置" : (g_multiMon ? L"当前作用于：当前显示器配置" : L"当前作用于：全局默认"),
-                             fSub, Color(255, 134, 146, 168), 278, 238, 166, 22);
+                const RectL& cg = g_L.cardPostGrade;
+                const float ix = cg.x + 16.0f;
+                const float rx = cg.x + cg.w - 16.0f;
+                drawCard(cg, L"光影与色彩微调");
+                DrawTextRight(g, g_wpHasProfile ? L"当前作用于：壁纸独立配置" : (g_multiMon ? L"当前作用于：当前显示器配置" : L"当前作用于：全局默认"),
+                              fSub, Color(255, 134, 146, 168), cg.x + 150.0f, cg.y + 12.0f, cg.w - 166.0f, 22.0f);
 
                 // Highlight Roll-off
-                DrawTextLeft(g, L"高光柔和压缩", fLabel, Color(255, 210, 218, 234), 36, 268, 96, 20);
-                DrawTextLeft(g, L"压低刺眼纯白背景，保留高光层次", fSub, Color(255, 126, 138, 160), 126, 268, 252, 20);
+                const float roY = g_L.sliderRolloff.y - 26.0f;
+                DrawTextLeft(g, L"高光柔和压缩", fLabel, Color(255, 210, 218, 234), ix, roY, 96.0f, 20.0f);
+                DrawTextLeft(g, L"压低刺眼纯白背景，保留高光层次", fSub, Color(255, 126, 138, 160),
+                             ix + 90.0f, roY, (std::max)(80.0f, rx - 66.0f - (ix + 90.0f)), 20.0f, true);
                 swprintf_s(valBuf, L"%d%%", g_cfg.highlightRolloff);
-                RectL roPill = {386, 267, 58, 22};
+                RectL roPill = { rx - 58.0f, roY - 1.0f, 58.0f, 22.0f };
                 FillRoundRect(g, roPill.Scaled(), S(6.0f), Color(255, 20, 24, 34));
                 DrawTextCenter(g, valBuf, fValue, Color(255, 228, 236, 248), roPill);
                 DrawSlider(g, g_L.sliderRolloff, g_cfg.highlightRolloff / 100.0f, dimPost,
                            g_hover == CTL_SLIDER_ROLLOFF, g_drag == CTL_SLIDER_ROLLOFF);
 
                 // Shadow Lift / Black Level
-                DrawTextLeft(g, L"阴影提亮 / 黑位", fLabel, Color(255, 210, 218, 234), 36, 336, 108, 20);
-                DrawTextLeft(g, L"右移提亮暗部，左移加深黑位", fSub, Color(255, 126, 138, 160), 140, 336, 238, 20);
+                const float shY = g_L.sliderShadow.y - 26.0f;
+                DrawTextLeft(g, L"阴影提亮 / 黑位", fLabel, Color(255, 210, 218, 234), ix, shY, 108.0f, 20.0f);
+                DrawTextLeft(g, L"右移提亮暗部，左移加深黑位", fSub, Color(255, 126, 138, 160),
+                             ix + 104.0f, shY, (std::max)(80.0f, rx - 66.0f - (ix + 104.0f)), 20.0f, true);
                 if (g_cfg.shadowLift > 0) swprintf_s(valBuf, L"+%d", g_cfg.shadowLift);
                 else swprintf_s(valBuf, L"%d", g_cfg.shadowLift);
-                RectL shPill = {386, 335, 58, 22};
+                RectL shPill = { rx - 58.0f, shY - 1.0f, 58.0f, 22.0f };
                 FillRoundRect(g, shPill.Scaled(), S(6.0f), Color(255, 20, 24, 34));
                 DrawTextCenter(g, valBuf, fValue, Color(255, 228, 236, 248), shPill);
                 DrawSlider(g, g_L.sliderShadow, (g_cfg.shadowLift + 50.0f) / 100.0f, dimPost,
                            g_hover == CTL_SLIDER_SHADOW, g_drag == CTL_SLIDER_SHADOW, true);
 
                 // Vibrance + Skin Protection
-                DrawTextLeft(g, L"自然饱和度", fLabel, Color(255, 210, 218, 234), 36, 405, 84, 20);
+                const float vbY = g_L.sliderVibrance.y - 27.0f;
+                DrawTextLeft(g, L"自然饱和度", fLabel, Color(255, 210, 218, 234), ix, vbY, 84.0f, 20.0f);
                 DrawToggleChip(g, g_L.toggleSkin, L"肤色保护", fSub, g_cfg.skinProtect, g_hover == CTL_TOGGLE_SKIN);
                 if (g_cfg.vibrance > 0) swprintf_s(valBuf, L"+%d", g_cfg.vibrance);
                 else swprintf_s(valBuf, L"%d", g_cfg.vibrance);
-                RectL vbPill = {386, 404, 58, 22};
+                RectL vbPill = { rx - 58.0f, vbY - 1.0f, 58.0f, 22.0f };
                 FillRoundRect(g, vbPill.Scaled(), S(6.0f), Color(255, 20, 24, 34));
                 DrawTextCenter(g, valBuf, fValue, Color(255, 228, 236, 248), vbPill);
                 DrawSlider(g, g_L.sliderVibrance, (g_cfg.vibrance + 100.0f) / 200.0f, dimPost,
                            g_hover == CTL_SLIDER_VIBRANCE, g_drag == CTL_SLIDER_VIBRANCE, true);
 
                 // Card 3: 3D LUT (.cube)
-                drawCard(g_L.cardPostLut, L"3D LUT 调色（.cube）");
-                DrawTextLeft(g, L"HDR 高光安全映射", fSub, Color(255, 134, 146, 168), 336, 496, 110, 22);
+                const RectL& cl = g_L.cardPostLut;
+                const float lix = cl.x + 16.0f;
+                const float lrx = cl.x + cl.w - 16.0f;
+                drawCard(cl, L"3D LUT 调色（.cube）");
+                DrawTextRight(g, L"HDR 高光安全映射", fSub, Color(255, 134, 146, 168),
+                              cl.x + 170.0f, cl.y + 12.0f, cl.w - 186.0f, 22.0f);
 
                 FillRoundRect(g, g_L.lutBox.Scaled(), S(8.0f), Color(255, 19, 22, 30));
                 StrokeRoundRect(g, g_L.lutBox.Scaled(), S(8.0f), Color(255, 42, 49, 66), S(1.0f));
@@ -1206,22 +1297,27 @@ void RenderPanelToDC(HDC hdc, int cw, int ch) {
                 std::wstring lutLabel = hasLut ? BasenameW(g_cfg.lutPath) : L"未加载 .cube 调色文件";
                 DrawTextLeft(g, lutLabel, fLabel,
                              hasLut ? Color(255, 230, 238, 248) : Color(255, 120, 130, 152),
-                             48, 526, 240, 36, true);
+                             g_L.lutBox.x + 12.0f, g_L.lutBox.y,
+                             (std::max)(80.0f, g_L.btnPickLut.x - (g_L.lutBox.x + 12.0f) - 8.0f), g_L.lutBox.h, true);
                 DrawButton(g, g_L.btnPickLut, L"选择 .cube", fSub, false, g_hover == CTL_BTN_PICK_LUT);
                 DrawButton(g, g_L.btnClearLut, L"清除", fSub, false, g_hover == CTL_BTN_CLEAR_LUT, !hasLut);
 
-                DrawTextLeft(g, L"LUT 混合强度", fLabel, Color(255, 210, 218, 234), 36, 578, 120, 20);
+                const float lsY = g_L.sliderLutStr.y - 26.0f;
+                DrawTextLeft(g, L"LUT 混合强度", fLabel, Color(255, 210, 218, 234), lix, lsY, 120.0f, 20.0f);
                 swprintf_s(valBuf, L"%d%%", g_cfg.lutStrength);
-                RectL lsPill = {386, 577, 58, 22};
+                RectL lsPill = { lrx - 58.0f, lsY - 1.0f, 58.0f, 22.0f };
                 FillRoundRect(g, lsPill.Scaled(), S(6.0f), Color(255, 20, 24, 34));
                 DrawTextCenter(g, valBuf, fValue, Color(255, 228, 236, 248), lsPill);
                 DrawSlider(g, g_L.sliderLutStr, g_cfg.lutStrength / 100.0f, dimPost || !hasLut,
                            g_hover == CTL_SLIDER_LUT_STR, g_drag == CTL_SLIDER_LUT_STR);
-            } else {
+            }
+
+            if (g_L.wideMode || g_postSubTab == 1) {
                 // ---------------- 专业光影: 5-point curve + white balance + selective bloom ----------------
-                // Card A: interactive curve editor
-                drawCard(g_L.cardPostCurve, L"5 点 HDR 光影曲线");
-                DrawTextLeft(g, L"启用曲线", fSub, Color(255, 190, 202, 222), 304, 236, 66, 20);
+                const RectL& cc = g_L.cardPostCurve;
+                drawCard(cc, L"5 点 HDR 光影曲线");
+                DrawTextRight(g, L"启用曲线", fSub, Color(255, 190, 202, 222),
+                              g_L.curveToggle.x - 74.0f, g_L.curveToggle.y + 1.0f, 66.0f, 20.0f);
                 DrawToggleSwitch(g, g_L.curveToggle, g_cfg.curveEnabled, g_hover == CTL_CURVE_TOGGLE);
                 for (int i = 0; i < 4; i++) {
                     bool sel = g_cfg.curveEnabled;
@@ -1250,59 +1346,73 @@ void RenderPanelToDC(HDC hdc, int cw, int ch) {
                 }
 
                 // Card B: white balance (centre-zero sliders)
-                drawCard(g_L.cardPostWb, L"白平衡");
-                DrawTextLeft(g, L"能量守恒 · 保持灰阶亮度", fSub, Color(255, 126, 138, 160), 250, 452, 190, 18);
+                const RectL& wb = g_L.cardPostWb;
+                const float wix = wb.x + 16.0f;
+                const float wrx = wb.x + wb.w - 16.0f;
+                drawCard(wb, L"白平衡");
+                DrawTextRight(g, L"能量守恒 · 保持灰阶亮度", fSub, Color(255, 126, 138, 160),
+                              wb.x + 120.0f, wb.y + 12.0f, wb.w - 136.0f, 20.0f);
+
+                const float wb1Y = g_L.sliderWbTemp.y - 18.0f;
                 if (g_cfg.whiteBalanceTemp > 0) swprintf_s(valBuf, L"+%d", g_cfg.whiteBalanceTemp);
                 else swprintf_s(valBuf, L"%d", g_cfg.whiteBalanceTemp);
-                DrawTextLeft(g, L"色温", fLabel, Color(255, 210, 218, 234), 36, 472, 52, 18);
-                DrawTextLeft(g, L"负=冷蓝 · 正=暖金", fSub, Color(255, 126, 138, 160), 86, 472, 220, 18);
-                RectL wbPill = {386, 471, 58, 20};
+                DrawTextLeft(g, L"色温", fLabel, Color(255, 210, 218, 234), wix, wb1Y, 52.0f, 18.0f);
+                DrawTextLeft(g, L"负=冷蓝 · 正=暖金", fSub, Color(255, 126, 138, 160),
+                             wix + 50.0f, wb1Y, (std::max)(80.0f, wrx - 66.0f - (wix + 50.0f)), 18.0f, true);
+                RectL wbPill = { wrx - 58.0f, wb1Y - 1.0f, 58.0f, 20.0f };
                 FillRoundRect(g, wbPill.Scaled(), S(6.0f), Color(255, 20, 24, 34));
                 DrawTextCenter(g, valBuf, fValue, Color(255, 228, 236, 248), wbPill);
                 DrawSlider(g, g_L.sliderWbTemp, (g_cfg.whiteBalanceTemp + 50.0f) / 100.0f, dimPost,
                            g_hover == CTL_SLIDER_WB_TEMP, g_drag == CTL_SLIDER_WB_TEMP, true);
 
+                const float wb2Y = g_L.sliderWbTint.y - 18.0f;
                 if (g_cfg.whiteBalanceTint > 0) swprintf_s(valBuf, L"+%d", g_cfg.whiteBalanceTint);
                 else swprintf_s(valBuf, L"%d", g_cfg.whiteBalanceTint);
-                DrawTextLeft(g, L"色调", fLabel, Color(255, 210, 218, 234), 36, 510, 52, 18);
-                DrawTextLeft(g, L"负=偏绿 · 正=偏品红", fSub, Color(255, 126, 138, 160), 86, 510, 220, 18);
-                RectL wtPill = {386, 509, 58, 20};
+                DrawTextLeft(g, L"色调", fLabel, Color(255, 210, 218, 234), wix, wb2Y, 52.0f, 18.0f);
+                DrawTextLeft(g, L"负=偏绿 · 正=偏品红", fSub, Color(255, 126, 138, 160),
+                             wix + 50.0f, wb2Y, (std::max)(80.0f, wrx - 66.0f - (wix + 50.0f)), 18.0f, true);
+                RectL wtPill = { wrx - 58.0f, wb2Y - 1.0f, 58.0f, 20.0f };
                 FillRoundRect(g, wtPill.Scaled(), S(6.0f), Color(255, 20, 24, 34));
                 DrawTextCenter(g, valBuf, fValue, Color(255, 228, 236, 248), wtPill);
                 DrawSlider(g, g_L.sliderWbTint, (g_cfg.whiteBalanceTint + 50.0f) / 100.0f, dimPost,
                            g_hover == CTL_SLIDER_WB_TINT, g_drag == CTL_SLIDER_WB_TINT, true);
 
                 // Card C: selective HDR bloom
-                drawCard(g_L.cardPostBloom, L"高光泛光 (Bloom)");
-                DrawTextLeft(g, L"仅让超过阈值的高光柔和溢出", fSub, Color(255, 126, 138, 160), 212, 571, 230, 18);
-                DrawTextLeft(g, L"泛光强度", fSub, Color(255, 206, 215, 232), 36, 594, 120, 16);
+                const RectL& bl = g_L.cardPostBloom;
+                const float bix = bl.x + 16.0f;
+                const float brx = bl.x + bl.w - 16.0f;
+                drawCard(bl, L"高光泛光 (Bloom)");
+                DrawTextRight(g, L"仅让超过阈值的高光柔和溢出", fSub, Color(255, 126, 138, 160),
+                              bl.x + 150.0f, bl.y + 12.0f, bl.w - 166.0f, 20.0f);
+
+                const float bsY = g_L.sliderBloomStrength.y - 16.0f;
+                DrawTextLeft(g, L"泛光强度", fSub, Color(255, 206, 215, 232), bix, bsY, 120.0f, 16.0f);
                 swprintf_s(valBuf, L"%d%%", g_cfg.bloomStrength);
-                RectL bsPill = {384, 592, 60, 18};
+                RectL bsPill = { brx - 60.0f, bsY - 2.0f, 60.0f, 18.0f };
                 FillRoundRect(g, bsPill.Scaled(), S(6.0f), Color(255, 20, 24, 34));
                 DrawTextCenter(g, valBuf, fValue, Color(255, 228, 236, 248), bsPill);
                 DrawSlider(g, g_L.sliderBloomStrength, g_cfg.bloomStrength / 100.0f, dimPost,
                            g_hover == CTL_SLIDER_BLOOM_STRENGTH, g_drag == CTL_SLIDER_BLOOM_STRENGTH);
 
-                DrawTextLeft(g, L"起效阈值", fSub, Color(255, 206, 215, 232), 36, 624, 120, 16);
+                const float btY = g_L.sliderBloomThreshold.y - 16.0f;
+                DrawTextLeft(g, L"起效阈值", fSub, Color(255, 206, 215, 232), bix, btY, 120.0f, 16.0f);
                 swprintf_s(valBuf, L"%.2f×", g_cfg.bloomThreshold / 100.0);
-                RectL btPill = {384, 622, 60, 18};
+                RectL btPill = { brx - 60.0f, btY - 2.0f, 60.0f, 18.0f };
                 FillRoundRect(g, btPill.Scaled(), S(6.0f), Color(255, 20, 24, 34));
                 DrawTextCenter(g, valBuf, fValue, Color(255, 228, 236, 248), btPill);
                 DrawSlider(g, g_L.sliderBloomThreshold, (g_cfg.bloomThreshold - 100.0f) / 200.0f, dimPost,
                            g_hover == CTL_SLIDER_BLOOM_THRESHOLD, g_drag == CTL_SLIDER_BLOOM_THRESHOLD);
 
-                DrawTextLeft(g, L"光晕半径", fSub, Color(255, 206, 215, 232), 36, 654, 120, 16);
+                const float brY = g_L.sliderBloomRadius.y - 16.0f;
+                DrawTextLeft(g, L"光晕半径", fSub, Color(255, 206, 215, 232), bix, brY, 120.0f, 16.0f);
                 swprintf_s(valBuf, L"%d%%", g_cfg.bloomRadius);
-                RectL brPill = {384, 652, 60, 18};
+                RectL brPill = { brx - 60.0f, brY - 2.0f, 60.0f, 18.0f };
                 FillRoundRect(g, brPill.Scaled(), S(6.0f), Color(255, 20, 24, 34));
                 DrawTextCenter(g, valBuf, fValue, Color(255, 228, 236, 248), brPill);
                 DrawSlider(g, g_L.sliderBloomRadius, (g_cfg.bloomRadius - 10.0f) / 90.0f, dimPost,
                            g_hover == CTL_SLIDER_BLOOM_RADIUS, g_drag == CTL_SLIDER_BLOOM_RADIUS);
             }
         }
-
-        g.ResetTransform();
-        if (g_monShift > 0.0f) g.TranslateTransform(0.0f, S(g_monShift));
 
         if (g_activeTab == 2) {
             EnsureRegions();
