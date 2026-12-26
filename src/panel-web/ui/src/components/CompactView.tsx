@@ -207,7 +207,7 @@ export const CompactView: React.FC<CompactViewProps> = ({
       </section>
 
       {/* 3 Intuitive High-Frequency Sliders */}
-      <section className="f-card col-gap" style={{ padding: '12px 14px', gap: 12 }}>
+      <section className="f-card col-gap" style={{ padding: '10px 13px', gap: 9 }}>
         <div className="row-between">
           <span style={{ fontWeight: 600, fontSize: 12.5 }}>直觉微调</span>
           <span className="hint-text">点数字直输 · 双击复位</span>

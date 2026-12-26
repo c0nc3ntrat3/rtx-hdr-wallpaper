@@ -63,7 +63,7 @@ export const STYLE_PRESETS: StylePreset[] = [
   {
     id: 'vivid',
     name: '鲜明',
-    subtitle: '高反差通亮 · 惊艳冲击',
+    subtitle: '高反差 · 惊艳通亮',
     gradient: 'linear-gradient(135deg, #0078d4 0%, #00b7c3 100%)',
     accent: '#00B7C3',
     patch: {

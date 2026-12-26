@@ -434,6 +434,25 @@ export const StudioView: React.FC<StudioViewProps> = ({
                     </div>
                   )}
 
+                  {/* Real-time Histogram + Interactive 5-Point Spline Curve */}
+                  <HistogramCurve
+                    histogram={histogram}
+                    enabled={config.postEnabled && config.curveEnabled}
+                    points={config.curvePoints}
+                    onDragStateChange={onDragStateChange}
+                    onToggle={(en) =>
+                      onPatchConfig({ postEnabled: en ? true : config.postEnabled, curveEnabled: en }, { commit: true })
+                    }
+                    onChange={(pts) =>
+                      onPatchConfig({ postEnabled: true, curveEnabled: true, curvePoints: pts })
+                    }
+                    onCommit={(pts) =>
+                      onPatchConfig({ postEnabled: true, curveEnabled: true, curvePoints: pts }, { commit: true })
+                    }
+                  />
+
+                  <div style={{ height: 1, background: 'var(--stroke-subtle)', margin: '2px 0' }} />
+
                   {/* Compact Preset Strip */}
                   <div className="row-gap" style={{ flexWrap: 'wrap' }}>
                     {STYLE_PRESETS.map((p) => (
@@ -501,25 +520,6 @@ export const StudioView: React.FC<StudioViewProps> = ({
                     onDragStateChange={onDragStateChange}
                     onChange={(v) => onPatchConfig({ postEnabled: true, highlightRolloff: v })}
                     onCommit={(v) => onPatchConfig({ postEnabled: true, highlightRolloff: v }, { commit: true })}
-                  />
-
-                  <div style={{ height: 1, background: 'var(--stroke-subtle)', margin: '2px 0' }} />
-
-                  {/* Real-time Histogram + Interactive 5-Point Spline Curve */}
-                  <HistogramCurve
-                    histogram={histogram}
-                    enabled={config.postEnabled && config.curveEnabled}
-                    points={config.curvePoints}
-                    onDragStateChange={onDragStateChange}
-                    onToggle={(en) =>
-                      onPatchConfig({ postEnabled: en ? true : config.postEnabled, curveEnabled: en }, { commit: true })
-                    }
-                    onChange={(pts) =>
-                      onPatchConfig({ postEnabled: true, curveEnabled: true, curvePoints: pts })
-                    }
-                    onCommit={(pts) =>
-                      onPatchConfig({ postEnabled: true, curveEnabled: true, curvePoints: pts }, { commit: true })
-                    }
                   />
                 </FluentAccordion>
 
