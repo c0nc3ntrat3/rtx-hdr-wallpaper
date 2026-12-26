@@ -1,17 +1,6 @@
-// Full IDXGISwapChain4 COM wrapper with virtual/shadow back buffer support.
-// Wallpaper Engine renders into a shadow texture in its original requested SDR format
-// (e.g. R8G8B8A8_UNORM), while the real swap chain presents R16G16B16A16_FLOAT scRGB.
-#pragma once
-#include <windows.h>
-#include <dxgi1_6.h>
-#include <d3d11.h>
-
-extern DXGI_FORMAT WrapperHdrFormat();
-extern HRESULT WrapperGetBuffer(IDXGISwapChain* real, DXGI_FORMAT origFmt, UINT idx, REFIID riid, void** surf);
-extern void WrapperBeforeResize(IDXGISwapChain* real);
-extern void WrapperAfterResize(IDXGISwapChain* real, DXGI_FORMAT origFmt, bool hdrUpgraded);
-extern void WrapperProcessFrame(IDXGISwapChain* real, DXGI_FORMAT origFmt, const char* where, HWND hwnd);
-extern void WrapperReleaseChain(IDXGISwapChain* real);
+// Swap-chain wrapping (ScWrapper), per-swapchain state registry, shadow buffer
+// and cached real-back-buffer RTVs.
+#include "proxy_internal.h"
 
 class ScWrapper : public IDXGISwapChain4 {
 public:
@@ -177,3 +166,235 @@ private:
     HWND hwnd_ = nullptr;
     ULONG ref_ = 1;
 };
+
+// Creates and returns a new ScWrapper (reference count 1) for `real`.
+IDXGISwapChain* CreateScWrapper(IDXGISwapChain* real, DXGI_FORMAT origFmt, bool hdrUpgraded, HWND hwnd) {
+    if (!real) return nullptr;
+    return static_cast<IDXGISwapChain*>(new ScWrapper(real, origFmt, hdrUpgraded, hwnd));
+}
+
+std::mutex g_statesMtx;
+std::vector<ScState*> g_states;
+
+void ApplyColorSpace(IDXGISwapChain* sc, const char* where) {
+    if (!sc) return;
+    if (FlagExists(L"dxgi-proxy-nocolorspace")) {
+        HdrLog("%s: colorspace skipped (flag)", where);
+        return;
+    }
+    IDXGISwapChain3* sc3 = nullptr;
+    if (SUCCEEDED(sc->QueryInterface(__uuidof(IDXGISwapChain3), (void**)&sc3)) && sc3) {
+        DXGI_COLOR_SPACE_TYPE cs = g_hdr10
+            ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+            : DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+        HRESULT hr = sc3->SetColorSpace1(cs);
+        HdrLog("%s: SetColorSpace1(%s) hr=0x%08lX", where, g_hdr10 ? "HDR10" : "scRGB", (unsigned long)hr);
+        sc3->Release();
+    }
+}
+
+DXGI_FORMAT WrapperHdrFormat() {
+    return g_hdr10 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT;
+}
+
+// ---------------------------------------------------------------- Real back-buffer RTV cache
+// Returns a borrowed RTV owned by s->cachedRtvs for the given real back buffer.
+// A flip-model swap chain rotates between 2-4 back-buffer textures; caching one
+// RTV per texture removes the per-frame CreateRenderTargetView call. The raw
+// texture pointer is only a weak key (compared by address, never dereferenced);
+// each cached RTV itself keeps its back buffer alive until released.
+ID3D11RenderTargetView* GetOrCreateRealRtv(ScState* s, ID3D11Texture2D* realBack) {
+    if (!s || !s->dev || !realBack) return nullptr;
+    for (int i = 0; i < kMaxCachedRtvs; i++) {
+        if (s->cachedRtvs[i].rtv && s->cachedRtvs[i].tex == realBack) {
+            return s->cachedRtvs[i].rtv;
+        }
+    }
+
+    int slot = -1;
+    for (int i = 0; i < kMaxCachedRtvs; i++) {
+        if (!s->cachedRtvs[i].rtv) { slot = i; break; }
+    }
+    if (slot < 0) {
+        // All slots are live (unexpected for DXGI's <= 4 buffers): evict in a
+        // round-robin order. Callers always unbind their RTV after each pass.
+        slot = (int)(s->cachedRtvNext % (UINT)kMaxCachedRtvs);
+        s->cachedRtvNext = (s->cachedRtvNext + 1u) % (UINT)kMaxCachedRtvs;
+        if (s->cachedRtvs[slot].rtv) {
+            s->cachedRtvs[slot].rtv->Release();
+            s->cachedRtvs[slot].rtv = nullptr;
+        }
+        s->cachedRtvs[slot].tex = nullptr;
+    }
+
+    ID3D11RenderTargetView* rtv = nullptr;
+    const HRESULT hr = s->dev->CreateRenderTargetView(realBack, nullptr, &rtv);
+    if (FAILED(hr) || !rtv) {
+        if (rtv) rtv->Release();
+        HdrLog("CreateRenderTargetView(realBack) failed hr=0x%08lX", (unsigned long)hr);
+        return nullptr;
+    }
+    s->cachedRtvs[slot].tex = realBack;
+    s->cachedRtvs[slot].rtv = rtv;
+    return rtv;
+}
+
+// Releases every cached real-back RTV. MUST be called before ResizeBuffers /
+// ResizeBuffers1 (an outstanding RTV makes DXGI return DXGI_ERROR_INVALID_CALL)
+// and whenever the per-swapchain processing resources are torn down.
+void ReleaseCachedRealRtvs(ScState* s) {
+    if (!s) return;
+    for (int i = 0; i < kMaxCachedRtvs; i++) {
+        if (s->cachedRtvs[i].rtv) {
+            s->cachedRtvs[i].rtv->Release();
+            s->cachedRtvs[i].rtv = nullptr;
+        }
+        s->cachedRtvs[i].tex = nullptr;
+    }
+    s->cachedRtvNext = 0;
+}
+
+void ReleaseShadowBuffer(ScState* s) {
+    if (!s) return;
+    if (s->shadowSrv) { s->shadowSrv->Release(); s->shadowSrv = nullptr; }
+    if (s->shadowTex) { s->shadowTex->Release(); s->shadowTex = nullptr; }
+    s->shadowW = s->shadowH = 0;
+    s->shadowFmt = DXGI_FORMAT_UNKNOWN;
+    s->loggedShadow = false;
+}
+
+bool EnsureShadowBuffer(ScState* s, DXGI_FORMAT origFmt) {
+    if (!s || !s->dev || !s->sc) return false;
+
+    ID3D11Texture2D* realBack = nullptr;
+    HRESULT hr = s->sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&realBack);
+    if (FAILED(hr) || !realBack) {
+        HdrLog("EnsureShadowBuffer: real->GetBuffer(0) failed hr=0x%08lX", (unsigned long)hr);
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC rbd{};
+    realBack->GetDesc(&rbd);
+    realBack->Release();
+
+    DXGI_FORMAT wantFmt = (origFmt != DXGI_FORMAT_UNKNOWN) ? origFmt : DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (s->shadowTex && s->shadowW == rbd.Width && s->shadowH == rbd.Height && s->shadowFmt == wantFmt) {
+        return true;
+    }
+
+    ReleaseShadowBuffer(s);
+
+    D3D11_TEXTURE2D_DESC sd{};
+    sd.Width = rbd.Width;
+    sd.Height = rbd.Height;
+    sd.MipLevels = 1;
+    sd.ArraySize = 1;
+    sd.Format = wantFmt;
+    sd.SampleDesc = rbd.SampleDesc;
+    sd.Usage = D3D11_USAGE_DEFAULT;
+    sd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    sd.CPUAccessFlags = 0;
+    sd.MiscFlags = 0;
+    if ((rbd.MiscFlags & D3D11_RESOURCE_MISC_GDI_COMPATIBLE) &&
+        (wantFmt == DXGI_FORMAT_B8G8R8A8_UNORM || wantFmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)) {
+        sd.MiscFlags |= D3D11_RESOURCE_MISC_GDI_COMPATIBLE;
+    }
+
+    hr = s->dev->CreateTexture2D(&sd, nullptr, &s->shadowTex);
+    if (FAILED(hr) || !s->shadowTex) {
+        HdrLog("EnsureShadowBuffer: CreateTexture2D(%ux%u fmt=%d) failed hr=0x%08lX",
+               sd.Width, sd.Height, (int)sd.Format, (unsigned long)hr);
+        return false;
+    }
+
+    hr = s->dev->CreateShaderResourceView(s->shadowTex, nullptr, &s->shadowSrv);
+    if (FAILED(hr) || !s->shadowSrv) {
+        HdrLog("EnsureShadowBuffer: CreateSRV failed hr=0x%08lX", (unsigned long)hr);
+        ReleaseShadowBuffer(s);
+        return false;
+    }
+
+    s->shadowW = sd.Width;
+    s->shadowH = sd.Height;
+    s->shadowFmt = sd.Format;
+    if (!s->loggedShadow) {
+        HdrLog("shadow backbuffer ready %ux%u fmt=%d (real fmt=%d)",
+               s->shadowW, s->shadowH, (int)s->shadowFmt, (int)rbd.Format);
+        s->loggedShadow = true;
+    }
+    return true;
+}
+
+ScState* GetStateLocked(IDXGISwapChain* sc) {
+    for (auto* s : g_states)
+        if (s->sc == sc) return s;
+
+    auto* s = new ScState();
+    s->sc = sc;
+    if (FAILED(sc->GetDevice(__uuidof(ID3D11Device), (void**)&s->dev)) || !s->dev) {
+        HdrLog("GetDevice failed for sc=%p", (void*)sc);
+        s->failed = true;
+        g_states.push_back(s);
+        return s;
+    }
+    s->dev->GetImmediateContext(&s->ctx);
+    g_states.push_back(s);
+    return s;
+}
+
+void ReleaseState(ScState* s) {
+    if (!s) return;
+    ReleaseProcessingResources(s);
+    ReleaseShadowBuffer(s);
+    if (s->ctx) { s->ctx->Release(); s->ctx = nullptr; }
+    if (s->dev) { s->dev->Release(); s->dev = nullptr; }
+    delete s;
+}
+
+HRESULT WrapperGetBuffer(IDXGISwapChain* real, DXGI_FORMAT origFmt, UINT idx, REFIID riid, void** surf) {
+    if (!surf) return E_POINTER;
+    *surf = nullptr;
+    std::lock_guard<std::mutex> lk(g_statesMtx);
+    ScState* s = GetStateLocked(real);
+    if (!s || s->failed) {
+        return real->GetBuffer(idx, riid, surf);
+    }
+    if (!EnsureShadowBuffer(s, origFmt)) {
+        return real->GetBuffer(idx, riid, surf);
+    }
+    // Always expose shadowTex in WE's original requested SDR format
+    return s->shadowTex->QueryInterface(riid, surf);
+}
+
+void WrapperBeforeResize(IDXGISwapChain* real) {
+    std::lock_guard<std::mutex> lk(g_statesMtx);
+    for (auto* s : g_states) {
+        if (s->sc == real) {
+            // Release every cached RTV (and all other processing resources)
+            // before the app calls the real ResizeBuffers/ResizeBuffers1.
+            ReleaseCachedRealRtvs(s);
+            ReleaseProcessingResources(s);
+            ReleaseShadowBuffer(s);
+            HdrLog("before ResizeBuffers: released shadow & processing resources");
+            return;
+        }
+    }
+}
+
+void WrapperAfterResize(IDXGISwapChain* real, DXGI_FORMAT origFmt, bool hdrUpgraded) {
+    (void)origFmt;
+    if (hdrUpgraded) {
+        ApplyColorSpace(real, "ResizeBuffers");
+    }
+}
+
+void WrapperReleaseChain(IDXGISwapChain* real) {
+    std::lock_guard<std::mutex> lk(g_statesMtx);
+    for (size_t i = 0; i < g_states.size(); i++) {
+        if (g_states[i] && g_states[i]->sc == real) {
+            ReleaseState(g_states[i]);
+            g_states.erase(g_states.begin() + i);
+            HdrLog("released chain state (remaining %zu)", g_states.size());
+            return;
+        }
+    }
+}
