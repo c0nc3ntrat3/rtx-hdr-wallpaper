@@ -651,7 +651,7 @@ void CanvasMouseDown(HWND hwnd, float lx, float ly, bool right) {
         return;
     }
 
-    int code = HitCanvasControl(activeRegion, lx, ly);
+    int code = activeRegion.visible ? HitCanvasControl(activeRegion, lx, ly) : -1;
     g_canvasOrig = activeRegion;
     g_canvasHoverCode = code;
     if (code >= 0) {
@@ -663,6 +663,7 @@ void CanvasMouseDown(HWND hwnd, float lx, float ly, bool right) {
     } else {
         int hitIdx = -1;
         for (int i = (int)g_cfg.regions.size() - 1; i >= 0; --i) {
+            if (!g_cfg.regions[i].visible) continue;
             if (PointInRegionLog(g_cfg.regions[i], lx, ly)) { hitIdx = i; break; }
         }
         if (hitIdx >= 0) {
@@ -670,10 +671,10 @@ void CanvasMouseDown(HWND hwnd, float lx, float ly, bool right) {
             g_canvasOrig = g_cfg.regions[hitIdx];
             g_canvasMode = CD_MOVE;
             g_canvasHandle = -1;
-        } else if (activeRegion.shape == 0 || activeRegion.shape == 1) {
+        } else if (activeRegion.visible && (activeRegion.shape == 0 || activeRegion.shape == 1)) {
             g_canvasMode = CD_DRAW;
             g_canvasHandle = -1;
-        } else if (activeRegion.shape == 2) {
+        } else if (activeRegion.visible && activeRegion.shape == 2) {
             g_canvasMode = CD_DRAW_GRAD;
             g_canvasHandle = -1;
         } else {
@@ -1070,4 +1071,144 @@ void SetActivePolygonPreset(int kind) {
     r.shape = 3;
     r = SanitizeRegion(r);
     EnsureRegions();
+}
+
+bool IsRangeOnlyMask(const HdrRegion& r) {
+    return r.shape == 0 && r.x <= 0.005 && r.y <= 0.005 && r.w >= 0.995 && r.h >= 0.995
+        && (r.hueEnabled || r.lumaMin > 0.5);
+}
+
+std::wstring MaskKindDisplayName(const HdrRegion& r) {
+    if (IsRangeOnlyMask(r)) {
+        if (r.hueEnabled && r.lumaMin > 0.5) return L"颜色 + 亮度范围";
+        if (r.hueEnabled) return L"颜色范围";
+        return L"亮度范围";
+    }
+    switch (r.shape) {
+    case 1: return L"径向渐变";
+    case 2: return L"线性渐变";
+    case 3: return L"多边形";
+    default: return L"矩形";
+    }
+}
+
+bool CreateTypedMaskLayer(int kind) {
+    g_createMenuMode = CMENU_NONE;
+    g_eyedropperActive = false;
+    if (kind == MASK_CREATE_BRUSH) {
+        EnsureBrushLoaded();
+        g_brushMode = 0;
+        g_regionTool = TOOL_BRUSH_HDR;
+        g_inspTab = 3;
+        EnterMaskEditView(MTARGET_BRUSH);
+        return true;
+    }
+    if (kind == MASK_CREATE_WAND) {
+        EnsureBrushLoaded();
+        EnsureWallpaperBackdrop();
+        g_regionTool = TOOL_WAND;
+        g_inspTab = 3;
+        EnterMaskEditView(MTARGET_WAND);
+        return true;
+    }
+
+    EnsureRegions();
+    if ((int)g_cfg.regions.size() >= kMaxRegions) return false;
+
+    const int idx = (int)g_cfg.regions.size();
+    HdrRegion r;
+    r.mode = 0;
+    r.visible = true;
+    r.inverted = false;
+    r.strength = 100.0;
+    r.feather = kDefaultFeather;
+
+    switch (kind) {
+    case MASK_CREATE_GRADIENT:
+        r.shape = 2;
+        r.x = 0.5; r.y = 0.0; r.w = 0.5; r.h = 0.65;
+        r.feather = 4.0;
+        break;
+    case MASK_CREATE_RADIAL:
+        r.shape = 1;
+        r.x = ClampD(0.18 + (idx % 3) * 0.07, 0.05, 0.45);
+        r.y = ClampD(0.15 + ((idx / 2) % 3) * 0.07, 0.05, 0.42);
+        r.w = 0.48;
+        r.h = 0.52;
+        r.feather = 8.0;
+        break;
+    case MASK_CREATE_POLYGON: {
+        r.shape = 3;
+        const double cx = ClampD(0.45 + (idx % 3) * 0.06, 0.25, 0.72);
+        const double cy = ClampD(0.45 + ((idx / 2) % 2) * 0.06, 0.25, 0.72);
+        const double rx = 0.22, ry = 0.26;
+        for (int i = 0; i < 6; ++i) {
+            const double rad = DegToRad(-90.0 + 60.0 * i);
+            r.pts.push_back(PtNorm(ClampD(cx + rx * std::cos(rad), 0.02, 0.98),
+                                   ClampD(cy + ry * std::sin(rad), 0.02, 0.98)));
+        }
+        break;
+    }
+    case MASK_CREATE_COLOR_RANGE:
+        r.shape = 0;
+        r.x = 0.0; r.y = 0.0; r.w = 1.0; r.h = 1.0;
+        r.feather = 0.0;
+        r.hueEnabled = true;
+        r.hueCenter = 200.0;
+        r.hueRange = 35.0;
+        break;
+    case MASK_CREATE_LUMA_RANGE:
+        r.shape = 0;
+        r.x = 0.0; r.y = 0.0; r.w = 1.0; r.h = 1.0;
+        r.feather = 0.0;
+        r.lumaMin = 40.0;
+        break;
+    case MASK_CREATE_RECT:
+    default:
+        r.shape = 0;
+        r.x = ClampD(0.14 + (idx % 4) * 0.08, 0.05, 0.50);
+        r.y = ClampD(0.14 + ((idx / 2) % 3) * 0.08, 0.05, 0.50);
+        r.w = 0.42;
+        r.h = 0.42;
+        break;
+    }
+
+    g_cfg.regions.push_back(SanitizeRegion(r));
+    g_activeRegion = (int)g_cfg.regions.size() - 1;
+    g_cfg.regionEnabled = true;
+    g_regionTool = TOOL_SELECT;
+    g_inspTab = 0;
+    EnterMaskEditView(MTARGET_LAYER);
+
+    // Tailor initial collapsible sections to the newly created mask type.
+    g_secEffectOpen = true;
+    if (kind == MASK_CREATE_COLOR_RANGE || kind == MASK_CREATE_LUMA_RANGE) {
+        g_secShapeOpen = false;
+        g_secRangeOpen = true;
+        g_secColorOpen = false;
+        if (kind == MASK_CREATE_COLOR_RANGE) {
+            EnsureWallpaperBackdrop();
+            if (g_wpBgBmp && g_showCanvasBg) g_eyedropperActive = true;
+        }
+    } else {
+        g_secShapeOpen = true;
+        g_secRangeOpen = false;
+        g_secColorOpen = false;
+    }
+    return true;
+}
+
+void ResetActiveMaskLayer() {
+    EnsureRegions();
+    HdrRegion& r = g_cfg.regions[g_activeRegion];
+    const int keepShape = r.shape;
+    const double kx = r.x, ky = r.y, kw = r.w, kh = r.h;
+    const std::vector<PtNorm> kpts = r.pts;
+    r = HdrRegion();
+    r.shape = keepShape;
+    r.x = kx; r.y = ky; r.w = kw; r.h = kh;
+    r.pts = kpts;
+    r.visible = true;
+    r.inverted = false;
+    r = SanitizeRegion(r);
 }

@@ -222,10 +222,26 @@ static void ResetPanelState() {
     g_animStartW = 500.0f;
     g_animTargetW = 500.0f;
     g_animCurW = 500.0f;
+    g_animStartH = 748.0f;
+    g_animTargetH = 748.0f;
+    g_animCurH = 748.0f;
+    g_clientLogW = 0.0f;
+    g_clientLogH = 0.0f;
     g_animStartTick = 0;
     g_animAnchorCenterX = 0;
     g_animTop = 0;
     g_animWork = RECT{};
+    g_regionView = RVIEW_MASK_LIST;
+    g_maskTarget = MTARGET_LAYER;
+    g_createMenuMode = CMENU_NONE;
+    g_inspScrollY = 0.0f;
+    g_inspMaxScrollY = 0.0f;
+    g_secEffectOpen = true;
+    g_secShapeOpen = true;
+    g_secRangeOpen = false;
+    g_secColorOpen = false;
+    g_layerLastClickTick = 0;
+    g_layerLastClickId = -1;
 
     g_activeRegion = 0;
     g_regionTool = TOOL_SELECT;
@@ -1330,6 +1346,10 @@ static void PrepareRenderCase(int slot, int iteration) {
     g_brushMode = 0;
     g_inspTab = 0;
     g_activeRegion = 0;
+    g_createMenuMode = CMENU_NONE;
+    g_inspScrollY = 0.0f;
+    g_clientLogW = 0.0f;
+    g_clientLogH = 0.0f;
 
     if (slot == 0) {
         g_activeTab = 0;
@@ -1340,38 +1360,127 @@ static void PrepareRenderCase(int slot, int iteration) {
         g_activeTab = 1;
         g_postSubTab = 1; // 专业光影: curve editor + white balance + bloom
     } else if (slot == 3) {
+        // Level 1: Mask Layer List (with "+ 创建新蒙版" popover toggled on alternate passes)
         g_activeTab = 2;
-        g_regionTool = TOOL_WAND;
-        g_inspTab = 3;
-        g_inspSubTab = 0;
+        ReturnToMaskListView();
+        g_createMenuMode = (iteration % 2 == 0) ? CMENU_NEW_MASK : CMENU_NONE;
+    } else if (slot == 4) {
+        // Level 2: Magic Wand
+        g_activeTab = 2;
+        EnterMaskEditView(MTARGET_WAND);
         g_wandContiguous = (iteration % 2 == 0);
         g_canvasMaskUndo.clear();
         g_canvasMaskUndo.push_back(g_brushMask);
-    } else if (slot >= 4 && slot <= 6) {
+    } else if (slot >= 5 && slot <= 7) {
+        // Level 2: Brush (HDR / SDR / Erase)
         g_activeTab = 2;
-        g_brushMode = slot - 4; // 0 点亮笔, 1 排除笔, 2 橡皮
-        g_regionTool = TOOL_BRUSH_HDR + g_brushMode;
-        g_inspTab = 3;
-        g_inspSubTab = 0;
+        g_brushMode = slot - 5;
+        EnterMaskEditView(MTARGET_BRUSH);
+        ComputeStudioLayout();
         g_canvasMouseIn = true;
         g_canvasMouseLx = g_R.regionCanvas.x + g_R.regionCanvas.w * 0.45f;
         g_canvasMouseLy = g_R.regionCanvas.y + g_R.regionCanvas.h * 0.55f;
-    } else if (slot == 7) {
-        g_activeTab = 2;
-        g_regionTool = TOOL_RECT;
-        g_inspSubTab = 0;
-        g_activeRegion = 0;
     } else if (slot == 8) {
+        // Level 2: Layer Edit with all 4 collapsible sections open + scrolled
         g_activeTab = 2;
-        g_regionTool = TOOL_SELECT;
-        g_inspSubTab = 1; // 局部调色; cycle through ellipse / gradient / polygon layers
-        g_activeRegion = 1 + (iteration % 3);
+        g_activeRegion = iteration % 4;
+        EnterMaskEditView(MTARGET_LAYER);
+        g_secEffectOpen = true;
+        g_secShapeOpen = true;
+        g_secRangeOpen = true;
+        g_secColorOpen = true;
+        g_inspScrollY = (iteration % 2 == 0) ? 0.0f : 120.0f;
     } else {
+        // Level 2: Layer Edit with shape switcher popover + custom resized canvas
         g_activeTab = 2;
-        g_regionTool = TOOL_POLYGON;
-        g_inspSubTab = 0;
-        g_activeRegion = 3;
+        g_activeRegion = 1;
+        EnterMaskEditView(MTARGET_LAYER);
+        g_createMenuMode = CMENU_CHANGE_SHAPE;
     }
+}
+
+static void TestHierarchicalMaskingAndDynamicResize() {
+    ResetPanelState();
+    ClearAllTestData();
+    g_activeTab = 2;
+    EnsureRegions();
+
+    // 1. Popover creation of all 8 mask kinds
+    CHECK(CreateTypedMaskLayer(MASK_CREATE_GRADIENT));
+    CHECK(g_regionView == RVIEW_MASK_EDIT && g_maskTarget == MTARGET_LAYER);
+    CHECK(g_cfg.regions[g_activeRegion].shape == 2);
+    CHECK(MaskKindDisplayName(g_cfg.regions[g_activeRegion]) == L"线性渐变");
+
+    CHECK(CreateTypedMaskLayer(MASK_CREATE_RADIAL));
+    CHECK(g_cfg.regions[g_activeRegion].shape == 1);
+    CHECK(MaskKindDisplayName(g_cfg.regions[g_activeRegion]) == L"径向渐变");
+
+    CHECK(CreateTypedMaskLayer(MASK_CREATE_RECT));
+    CHECK(g_cfg.regions[g_activeRegion].shape == 0);
+
+    CHECK(CreateTypedMaskLayer(MASK_CREATE_POLYGON));
+    CHECK(g_cfg.regions[g_activeRegion].shape == 3);
+    CHECK(g_cfg.regions[g_activeRegion].pts.size() == 6);
+
+    CHECK(CreateTypedMaskLayer(MASK_CREATE_COLOR_RANGE));
+    CHECK(IsRangeOnlyMask(g_cfg.regions[g_activeRegion]));
+    CHECK(g_cfg.regions[g_activeRegion].hueEnabled);
+    CHECK(g_secRangeOpen && !g_secShapeOpen);
+    CHECK(MaskKindDisplayName(g_cfg.regions[g_activeRegion]) == L"颜色范围");
+
+    CHECK(CreateTypedMaskLayer(MASK_CREATE_LUMA_RANGE));
+    CHECK(IsRangeOnlyMask(g_cfg.regions[g_activeRegion]));
+    CHECK(g_cfg.regions[g_activeRegion].lumaMin >= 39.0);
+    CHECK(MaskKindDisplayName(g_cfg.regions[g_activeRegion]) == L"亮度范围");
+
+    // ResetActiveMaskLayer keeps shape/geometry while resetting flags & adjustments
+    g_cfg.regions[g_activeRegion].inverted = true;
+    g_cfg.regions[g_activeRegion].visible = false;
+    g_cfg.regions[g_activeRegion].temp = 20;
+    ResetActiveMaskLayer();
+    CHECK(!g_cfg.regions[g_activeRegion].inverted);
+    CHECK(g_cfg.regions[g_activeRegion].visible);
+    CHECK(g_cfg.regions[g_activeRegion].temp == 0);
+    CHECK(g_cfg.regions[g_activeRegion].lumaMin == 0.0);
+
+    CHECK(CreateTypedMaskLayer(MASK_CREATE_BRUSH));
+    CHECK(g_regionView == RVIEW_MASK_EDIT && g_maskTarget == MTARGET_BRUSH && IsBrushTool());
+
+    CHECK(CreateTypedMaskLayer(MASK_CREATE_WAND));
+    CHECK(g_regionView == RVIEW_MASK_EDIT && g_maskTarget == MTARGET_WAND && IsWandTool());
+
+    // 2. Dynamic window resizing grows canvas monotonically and preserves 16:9
+    ReturnToMaskListView();
+    CHECK(g_regionView == RVIEW_MASK_LIST);
+    g_clientLogW = 780.0f; g_clientLogH = 620.0f;
+    ComputeMonitorStrip(); ComputeStudioLayout();
+    const float wSmall = g_R.regionCanvas.w;
+    CHECK_NEAR(g_R.regionCanvas.w / g_R.regionCanvas.h, 16.0 / 9.0, 0.02);
+
+    g_clientLogW = 1280.0f; g_clientLogH = 860.0f;
+    ComputeMonitorStrip(); ComputeStudioLayout();
+    const float wLarge = g_R.regionCanvas.w;
+    CHECK(wLarge > wSmall + 200.0f);
+    CHECK_NEAR(g_R.regionCanvas.w / g_R.regionCanvas.h, 16.0 / 9.0, 0.02);
+
+    // 3. Level 1 popover intercepts clicks cleanly
+    g_createMenuMode = CMENU_NEW_MASK;
+    ComputeStudioLayout();
+    const RectL& itemGrad = g_R.createMenuItem[MASK_CREATE_GRADIENT];
+    CHECK(HitTest(itemGrad.x + 12.0f, itemGrad.y + 12.0f) == CTL_CMENU_GRADIENT);
+    CHECK(HitTest(g_R.regionCanvas.x + 10.0f, g_R.regionCanvas.y + 10.0f) == CTL_POPOVER_DISMISS);
+
+    // 4. Level 1 eye & edit buttons hit cleanly; Level 2 back & invert hit cleanly
+    g_createMenuMode = CMENU_NONE;
+    ComputeStudioLayout();
+    CHECK(HitTest(g_R.layerEye[0].x + 10.0f, g_R.layerEye[0].y + 10.0f) == CTL_LAYER_EYE_0);
+    CHECK(HitTest(g_R.layerEdit[0].x + 12.0f, g_R.layerEdit[0].y + 10.0f) == CTL_LAYER_EDIT_0);
+
+    EnterMaskEditView(MTARGET_LAYER);
+    ComputeStudioLayout();
+    CHECK(HitTest(g_R.btnBackMasks.x + 12.0f, g_R.btnBackMasks.y + 10.0f) == CTL_BTN_BACK_MASKS);
+    CHECK(HitTest(g_R.chkInvert.x + 12.0f, g_R.chkInvert.y + 10.0f) == CTL_TOGGLE_INVERT);
+    CHECK(HitTest(g_R.btnShapeMenu.x + 20.0f, g_R.btnShapeMenu.y + 10.0f) == CTL_BTN_SHAPE_MENU);
 }
 
 static void TestOffscreenRenderStability() {
@@ -1450,21 +1559,23 @@ int main() {
     CHECK(gdipStatus == Ok);
 
     if (gdipStatus == Ok) {
-        std::printf("[1/7] config/profile/global isolation + wallpaper mask switching\n");
+        std::printf("[1/8] config/profile/global isolation + wallpaper mask switching\n");
         TestWallpaperProfileIsolation();
         TestAutoPromotionToWallpaperProfile();
         TestMaskIsolationAndLoadUndo();
-        std::printf("[2/7] multi-monitor partial override preservation\n");
+        std::printf("[2/8] multi-monitor partial override preservation\n");
         TestMultiMonitorPartialOverridePreserved();
-        std::printf("[3/7] eyedropper + magic wand (connectivity/tolerance/feather/channels)\n");
+        std::printf("[3/8] eyedropper + magic wand (connectivity/tolerance/feather/channels)\n");
         TestEyedropperAndMagicWand();
-        std::printf("[4/7] 5-point curve consistency (all 256 samples)\n");
+        std::printf("[4/8] 5-point curve consistency (all 256 samples)\n");
         TestCurveConsistency();
-        std::printf("[5/7] per-layer visible/inverted flags round-trip\n");
+        std::printf("[5/8] per-layer visible/inverted flags round-trip\n");
         TestRegionMaskFlags();
-        std::printf("[6/7] panel-ui.json window preferences\n");
+        std::printf("[6/8] panel-ui.json window preferences\n");
         TestPanelUiPrefs();
-        std::printf("[7/7] offscreen rendering (200 iterations, GDI/USER handles)\n");
+        std::printf("[7/8] hierarchical masking + popover creation + dynamic window resize\n");
+        TestHierarchicalMaskingAndDynamicResize();
+        std::printf("[8/8] offscreen rendering (200 iterations, GDI/USER handles)\n");
         TestOffscreenRenderStability();
     }
 

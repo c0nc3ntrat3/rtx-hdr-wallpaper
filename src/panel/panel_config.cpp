@@ -522,61 +522,6 @@ void NormalizeRegions(std::vector<HdrRegion>& regs) {
     for (auto& r : regs) r = SanitizeRegion(r);
 }
 
-static HdrRegion MakeRectLayer(int mode, double x, double y, double w, double h,
-                               double strength, double feather, double lumaMin) {
-    HdrRegion r;
-    r.mode = mode;
-    r.shape = 0;
-    r.x = x; r.y = y; r.w = w; r.h = h;
-    r.strength = strength;
-    r.feather = feather;
-    r.lumaMin = lumaMin;
-    return SanitizeRegion(r);
-}
-
-// 0 分屏对比 / 1 高光自发光 / 2 天空渐变 / 3 图标护眼
-void ApplySceneTemplate(int t) {
-    g_cfg.regions.clear();
-    g_cfg.regionEnabled = true;
-    g_cfg.regionBaseHdr = false;
-    switch (t) {
-    case 0: // split screen: HDR left, SDR-excluded right
-        g_cfg.regionBaseHdr = false;
-        g_cfg.regions.push_back(MakeRectLayer(0, 0.0, 0.0, 0.5, 1.0, 115.0, 4.0, 0.0));
-        g_cfg.regions.push_back(MakeRectLayer(1, 0.5, 0.0, 0.5, 1.0, 100.0, 4.0, 0.0));
-        g_activeRegion = 0;
-        break;
-    case 1: // self-luminous highlights: full-screen, only bright pixels, 130%
-        g_cfg.regionBaseHdr = false;
-        g_cfg.regions.push_back(MakeRectLayer(0, 0.0, 0.0, 1.0, 1.0, 130.0, 4.0, 65.0));
-        g_activeRegion = 0;
-        break;
-    case 2: { // top sky gradient: clean vertical top -> lower-mid transition, works on any wallpaper
-        g_cfg.regionBaseHdr = false;
-        HdrRegion sky;
-        sky.mode = 0;
-        sky.shape = 2;
-        sky.x = 0.5; sky.y = 0.0; sky.w = 0.5; sky.h = 0.65;
-        sky.strength = 120.0;
-        sky.feather = 4.0;
-        sky.lumaMin = 0.0;
-        sky.hueEnabled = false;
-        g_cfg.regions.push_back(SanitizeRegion(sky));
-        g_activeRegion = 0;
-        break;
-    }
-    case 3: // icon eye-care: HDR base + gentle dim on left desktop icons + HDR highlight focus
-    default:
-        g_cfg.regionBaseHdr = true;
-        g_cfg.regions.push_back(MakeRectLayer(2, 0.0, 0.0, 0.22, 1.0, 40.0, 6.0, 0.0));
-        g_cfg.regions.push_back(MakeRectLayer(0, 0.30, 0.08, 0.64, 0.84, 120.0, 5.0, 35.0));
-        g_activeRegion = 0;
-        break;
-    }
-    NormalizeRegions(g_cfg.regions);
-    ClampActiveRegion();
-}
-
 static bool ParseRegionsValue(const JVal& root, double fallbackFeather, std::vector<HdrRegion>& out) {
     out.clear();
     const JVal* arr = root.Get("regions");

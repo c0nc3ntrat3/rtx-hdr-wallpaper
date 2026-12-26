@@ -97,14 +97,29 @@ extern UINT g_dpi;
 extern int g_activeTab;
 extern bool g_animActive;
 extern float g_animCurW;
+extern float g_animCurH;
+extern float g_clientLogW;
+extern float g_clientLogH;
 extern bool g_multiMon;
 
 // ---------------- Scale / layout helpers ----------------
 inline int CurrentLogicalW() {
     if (g_animActive) return (int)std::lround(g_animCurW);
-    return (g_activeTab == 2) ? LOGICAL_W_WIDE : LOGICAL_W;
+    if (g_clientLogW > 0.0f) return (int)std::lround(g_clientLogW);
+    return (g_activeTab == 2) ? g_uiPrefs.wideW : g_uiPrefs.narrowW;
 }
-inline int LogicalH() { return LOGICAL_H + (g_multiMon ? 38 : 0); } // +38 for the multi-monitor strip
+inline int LogicalH() {
+    const int baseH = (g_activeTab == 2) ? g_uiPrefs.wideH : g_uiPrefs.narrowH;
+    return baseH + (g_multiMon ? 38 : 0);
+}
+inline int CurrentLogicalH() {
+    if (g_animActive && g_animCurH > 0.0f) return (int)std::lround(g_animCurH);
+    if (g_clientLogH > 0.0f) return (int)std::lround(g_clientLogH);
+    return LogicalH();
+}
+inline float Tab01OffsetX() {
+    return ((float)CurrentLogicalW() - 480.0f) * 0.5f;
+}
 
 inline float S(float v) { return v * (g_dpi / 96.0f); }
 inline int SI(float v) { return (int)std::round(S(v)); }
@@ -204,6 +219,34 @@ struct RectL {
     RectF Scaled() const { return RectF(S(x), S(y), S(w), S(h)); }
 };
 
+enum RegionView {
+    RVIEW_MASK_LIST = 0,
+    RVIEW_MASK_EDIT = 1
+};
+
+enum MaskEditTarget {
+    MTARGET_LAYER = 0,
+    MTARGET_BRUSH = 1,
+    MTARGET_WAND  = 2
+};
+
+enum CreateMenuMode {
+    CMENU_NONE = 0,
+    CMENU_NEW_MASK = 1,
+    CMENU_CHANGE_SHAPE = 2
+};
+
+enum MaskCreateKind {
+    MASK_CREATE_BRUSH = 0,
+    MASK_CREATE_WAND = 1,
+    MASK_CREATE_GRADIENT = 2,
+    MASK_CREATE_RADIAL = 3,
+    MASK_CREATE_RECT = 4,
+    MASK_CREATE_POLYGON = 5,
+    MASK_CREATE_COLOR_RANGE = 6,
+    MASK_CREATE_LUMA_RANGE = 7
+};
+
 enum RegionTool {
     TOOL_SELECT = 0,
     TOOL_RECT = 1,
@@ -294,7 +337,7 @@ enum ControlId {
     CTL_SLIDER_BLOOM_THRESHOLD,
     CTL_SLIDER_BLOOM_RADIUS,
 
-    // Tab 2: Region HDR Studio (Wide Dual-Pane)
+    // Tab 2: Region HDR Studio (Hierarchical Two-Level Masking + Resizable Canvas)
     CTL_REG_BASE_SDR,
     CTL_REG_BASE_HDR,
     CTL_REG_BORDER,
@@ -302,16 +345,25 @@ enum ControlId {
     CTL_BTN_SCREEN_DRAW,
     CTL_BTN_GRAB_DESKTOP,
     CTL_CHIP_SHOW_BG,
+    CTL_CHIP_SHOW_OVERLAY,
     CTL_BTN_RESET_REGION,
-    CTL_TOOL_0, // 选择
-    CTL_TOOL_1, // 矩形
-    CTL_TOOL_2, // 椭圆
-    CTL_TOOL_3, // 渐变
-    CTL_TOOL_4, // 多边形
-    CTL_TOOL_5, // 魔棒
-    CTL_TOOL_6, // 点亮笔
-    CTL_TOOL_7, // 排除笔
-    CTL_TOOL_8, // 橡皮
+    CTL_CANVAS,
+
+    // Level 1: Mask List & Popover Creation Menu
+    CTL_BTN_CREATE_MASK,
+    CTL_POPOVER_DISMISS,
+    CTL_CMENU_BRUSH,
+    CTL_CMENU_WAND,
+    CTL_CMENU_GRADIENT,
+    CTL_CMENU_RADIAL,
+    CTL_CMENU_RECT,
+    CTL_CMENU_POLYGON,
+    CTL_CMENU_COLOR_RANGE,
+    CTL_CMENU_LUMA_RANGE,
+    CTL_SMENU_RECT,
+    CTL_SMENU_RADIAL,
+    CTL_SMENU_GRADIENT,
+    CTL_SMENU_POLYGON,
     CTL_LAYER_0,
     CTL_LAYER_1,
     CTL_LAYER_2,
@@ -320,24 +372,44 @@ enum ControlId {
     CTL_LAYER_5,
     CTL_LAYER_6,
     CTL_LAYER_7,
-    CTL_LAYER_DEL_0,
-    CTL_LAYER_DEL_1,
-    CTL_LAYER_DEL_2,
-    CTL_LAYER_DEL_3,
-    CTL_LAYER_DEL_4,
-    CTL_LAYER_DEL_5,
-    CTL_LAYER_DEL_6,
-    CTL_LAYER_DEL_7,
-    CTL_BTN_ADD_LAYER,
+    CTL_LAYER_EDIT_0,
+    CTL_LAYER_EDIT_1,
+    CTL_LAYER_EDIT_2,
+    CTL_LAYER_EDIT_3,
+    CTL_LAYER_EDIT_4,
+    CTL_LAYER_EDIT_5,
+    CTL_LAYER_EDIT_6,
+    CTL_LAYER_EDIT_7,
+    CTL_LAYER_EYE_0,
+    CTL_LAYER_EYE_1,
+    CTL_LAYER_EYE_2,
+    CTL_LAYER_EYE_3,
+    CTL_LAYER_EYE_4,
+    CTL_LAYER_EYE_5,
+    CTL_LAYER_EYE_6,
+    CTL_LAYER_EYE_7,
+    CTL_BRUSH_ROW,
+    CTL_BRUSH_EDIT,
+    CTL_BRUSH_EYE,
     CTL_BTN_DUP_LAYER,
     CTL_BTN_DEL_LAYER,
     CTL_BTN_LAYER_UP,
     CTL_BTN_LAYER_DOWN,
-    CTL_CANVAS,
-    CTL_TPL_SPLIT,
-    CTL_TPL_GLOW,
-    CTL_TPL_SKY,
-    CTL_TPL_EYE,
+
+    // Level 2: Mask Edit Drill-Down Header & Collapsible Sections
+    CTL_BTN_BACK_MASKS,
+    CTL_TOGGLE_INVERT,
+    CTL_BTN_RESET_LAYER,
+    CTL_BTN_SHAPE_MENU,
+    CTL_EDIT_EYE,
+    CTL_BTN_SWITCH_TO_BRUSH,
+    CTL_BTN_SWITCH_TO_WAND,
+    CTL_SEC_EFFECT,
+    CTL_SEC_SHAPE,
+    CTL_SEC_RANGE,
+    CTL_SEC_COLOR,
+
+    // Layer Inspector Controls
     CTL_MODE_0,
     CTL_MODE_1,
     CTL_MODE_2,
@@ -358,9 +430,15 @@ enum ControlId {
     CTL_TOGGLE_HUE,
     CTL_SLIDER_HUE_CENTER,
     CTL_SLIDER_HUE_RANGE,
+    CTL_SLIDER_REG_TEMP,
+    CTL_SLIDER_REG_CONTRAST,
+    CTL_SLIDER_REG_SATURATION,
+    CTL_BTN_RESET_REG_COLOR,
+    CTL_BTN_EYEDROPPER,
+
+    // Brush & Magic Wand Inspector Controls
     CTL_TOGGLE_BRUSH_ENABLED,
     CTL_BTN_FULLSCREEN_BRUSH,
-    CTL_BTN_CLEAR_BRUSH,
     CTL_BRUSH_MODE_0,
     CTL_BRUSH_MODE_1,
     CTL_BRUSH_MODE_2,
@@ -368,16 +446,9 @@ enum ControlId {
     CTL_SLIDER_BRUSH_FEATHER,
     CTL_SLIDER_BRUSH_STRENGTH,
     CTL_SLIDER_BRUSH_LUMA,
+    CTL_SLIDER_BRUSH_EXCLUDE,
     CTL_BTN_CLEAR_BRUSH_ALL,
     CTL_BTN_CLEAR_BRUSH_CHANNEL,
-    CTL_SLIDER_BRUSH_EXCLUDE,
-    CTL_INSP_SUB_BASIC,
-    CTL_INSP_SUB_COLOR,
-    CTL_SLIDER_REG_TEMP,
-    CTL_SLIDER_REG_CONTRAST,
-    CTL_SLIDER_REG_SATURATION,
-    CTL_BTN_RESET_REG_COLOR,
-    CTL_BTN_EYEDROPPER,
     CTL_WAND_TARGET_HDR,
     CTL_WAND_TARGET_SDR,
     CTL_WAND_CONTIGUOUS,
@@ -463,137 +534,145 @@ struct Layout {
     RectL btnClose       = {396, 698, 64, 34};
 };
 
-// Tab 2 lives in the wide 860x748 dual-pane Studio space (Left x=20..532, Right x=544..840).
+// Tab 2 dynamic Studio layout: recomputed by ComputeStudioLayout() from the
+// live client size, scroll offset and collapsible section states.
 struct LayoutV2 {
-    // Left Column: Tool Bar (y 116..156) — 9 tools: 选择 矩形 椭圆 渐变 多边形 魔棒 点亮笔 排除笔 橡皮
-    RectL cardTools      = {20, 116, 512, 40};
-    RectL ToolBtn(int i) const { return RectL{ 25.0f + (float)i * 56.0f, 122.0f, 53.0f, 28.0f }; }
+    // Left Column: Pure Giant Live Canvas Workspace
+    RectL cardCanvas      = {20, 114, 496, 574};
+    RectL canvasHeader    = {32, 122, 472, 26};
+    RectL regionCanvas    = {32, 156, 472, 266};
+    RectL btnScreenDraw   = {32, 650, 108, 28};
+    RectL btnGrabDesktop  = {146, 650, 66, 28};
+    RectL chipShowBg      = {218, 650, 68, 28};
+    RectL chipShowOverlay = {292, 650, 68, 28};
+    RectL chipBorder      = {366, 650, 68, 28};
+    RectL btnResetRegion  = {440, 650, 64, 28};
 
-    // Left Column: Giant 16:9 Live Canvas Card (y 164..486)
-    RectL cardCanvas     = {20, 164, 512, 322};
-    RectL regionCanvas   = {32, 174, 488, 268};
-    RectL btnScreenDraw  = {32, 450, 126, 28};
-    RectL btnGrabDesktop = {164, 450, 96, 28};
-    RectL chipShowBg     = {266, 450, 72, 28};
-    RectL chipBorder     = {344, 450, 76, 28};
-    RectL btnResetRegion = {426, 450, 94, 28};
+    // Right Column Card 1: Master Switch & Default Background
+    RectL cardMaster      = {528, 114, 312, 96};
+    RectL toggleRegion    = {782, 123, 44, 24};
+    RectL baseSeg         = {542, 172, 284, 28};
+    RectL baseSdr         = {544, 174, 139, 24};
+    RectL baseHdr         = {685, 174, 139, 24};
 
-    // Left Column: Readable Layer List & Templates Card (y 494..686)
-    RectL cardLayers     = {20, 494, 512, 192};
-    RectL btnAddLayer    = {224, 502, 74, 24};
-    RectL btnDupLayer    = {303, 502, 44, 24};
-    RectL btnDelLayer    = {352, 502, 48, 24};
-    RectL btnLayerUp     = {405, 502, 55, 24};
-    RectL btnLayerDown   = {465, 502, 55, 24};
-    RectL LayerRow(int i) const {
-        int col = i % 2, row = i / 2;
-        return RectL{ 32.0f + (float)col * 248.0f, 534.0f + (float)row * 28.0f, 240.0f, 24.0f };
-    }
-    RectL LayerDelBtn(int i) const {
-        RectL r = LayerRow(i);
-        return RectL{ r.x + r.w - 22.0f, r.y + 3.0f, 18.0f, 18.0f };
-    }
-    RectL tpl[4] = {
-        {94, 652, 98, 24},
-        {198, 652, 100, 24},
-        {304, 652, 106, 24},
-        {416, 652, 104, 24}
-    };
+    // Right Column Card 2: Hierarchical Two-Level Mask Panel
+    RectL cardInspector   = {528, 218, 312, 470};
+    RectL scrollViewport  = {529, 300, 310, 344};
+    RectL scrollTrack     = {832, 302, 5, 340};
 
-    // Right Column Card 1: Master & Default Background (x 544..840, y 116..230)
-    RectL cardMaster     = {544, 116, 296, 114};
-    RectL toggleRegion   = {780, 127, 44, 24};
-    RectL baseSeg        = {560, 188, 264, 30};
-    RectL baseSdr        = {562, 190, 129, 26};
-    RectL baseHdr        = {693, 190, 129, 26};
+    // ---- Level 1: Mask Layer List ----
+    RectL btnCreateMask   = {542, 256, 284, 34};
+    RectL layerRow[kMaxRegions]   = {};
+    RectL layerThumb[kMaxRegions] = {};
+    RectL layerEye[kMaxRegions]   = {};
+    RectL layerEdit[kMaxRegions]  = {};
+    RectL brushDivider    = {};
+    RectL brushRow        = {};
+    RectL brushThumb      = {};
+    RectL brushEye        = {};
+    RectL brushEdit       = {};
+    RectL btnDupLayer     = {};
+    RectL btnLayerUp      = {};
+    RectL btnLayerDown    = {};
+    RectL btnDelLayer     = {};
 
-    // Right Column Card 2: Context Inspector (x 544..840, y 238..686)
-    RectL cardInspector  = {544, 238, 296, 448};
+    // ---- Floating Popover Menus (drawn & hit-tested on top) ----
+    RectL popoverBox        = {};
+    RectL createMenuItem[8] = {};
+    RectL shapeMenuItem[4]  = {};
 
-    // Layer Inspector controls (no sub-tabs!)
-    RectL modeSeg        = {560, 276, 264, 28};
-    RectL modeOpt[3]     = { {561, 277, 86, 26}, {649, 277, 86, 26}, {737, 277, 86, 26} };
-    RectL strengthLabel  = {560, 311, 200, 18};
-    RectL strengthPill   = {772, 310, 52, 20};
-    RectL sliderStrength = {560, 330, 264, 20};
-    RectL featherLabel   = {560, 355, 200, 18};
-    RectL featherPill    = {772, 354, 52, 20};
-    RectL sliderFeather  = {560, 374, 264, 20};
+    // ---- Level 2: Sticky Header ----
+    RectL btnBackMasks       = {};
+    RectL editTitleRect      = {};
+    RectL chkInvert          = {};
+    RectL btnResetLayer      = {};
+    RectL btnShapeMenu       = {};
+    RectL btnEditEye         = {};
+    RectL btnClearChannel    = {};
+    RectL btnClearAll        = {};
+    RectL btnWandUndo        = {};
+    RectL btnSwitchBrushWand = {};
+    RectL brushModeSeg       = {};
+    RectL brushModeOpt[3]    = {};
+    RectL brushSwitch        = {};
+    RectL brushToggleHit     = {};
 
-    // Shape controls (y 404..504)
-    RectL radiusLabel    = {560, 424, 200, 18};
-    RectL radiusPill     = {772, 423, 52, 20};
-    RectL sliderRadius   = {560, 442, 264, 18};
-    RectL rotateLabel    = {560, 464, 200, 18};
-    RectL rotatePill     = {764, 463, 60, 20};
-    RectL sliderAngle    = {560, 482, 264, 18};
-    RectL ellipseRotateLabel = {560, 430, 200, 18};
-    RectL ellipseRotatePill  = {764, 429, 60, 20};
-    RectL sliderEllipseAngle = {560, 450, 264, 20};
-    RectL gradDir[4]     = { {560, 430, 63, 26}, {627, 430, 63, 26}, {694, 430, 63, 26}, {761, 430, 63, 26} };
-    RectL gradInvert     = {560, 464, 264, 26};
-    RectL polyQuick[3]   = { {560, 430, 84, 26}, {650, 430, 84, 26}, {740, 430, 84, 26} };
-    RectL btnPolyPick    = {560, 464, 152, 26};
-    RectL polyInfo       = {718, 464, 106, 26};
+    // ---- Level 2: Collapsible Section Headers (Layer Edit) ----
+    RectL secEffectHdr = {};
+    RectL secShapeHdr  = {};
+    RectL secRangeHdr  = {};
+    RectL secColorHdr  = {};
 
-    // Smart Gate controls (y 512..676)
-    RectL lumaLabel      = {560, 534, 200, 18};
-    RectL lumaPill       = {768, 533, 56, 20};
-    RectL sliderLuma     = {560, 554, 264, 18};
-    RectL hueSwitch      = {560, 580, 38, 20};
-    RectL hueToggleHit   = {560, 576, 146, 28};
-    RectL hueLabel       = {604, 577, 102, 26};
-    RectL btnEyedropper  = {712, 579, 54, 22};
-    RectL huePill        = {772, 579, 52, 22};
-    RectL rainbowBar     = {560, 606, 264, 18};
-    RectL hueRangeLabel  = {560, 631, 200, 18};
-    RectL hueRangePill   = {768, 630, 56, 20};
-    RectL sliderHueRange = {560, 650, 264, 18};
+    // Section 1: Effect & Feather
+    RectL modeSeg        = {};
+    RectL modeOpt[3]     = {};
+    RectL strengthLabel  = {};
+    RectL strengthPill   = {};
+    RectL sliderStrength = {};
+    RectL featherLabel   = {};
+    RectL featherPill    = {};
+    RectL sliderFeather  = {};
 
-    // Brush Inspector controls (shown when tool is 点亮笔 / 排除笔 / 橡皮)
-    RectL btnClearBrush     = {754, 248, 70, 24};
-    RectL brushSwitch       = {780, 284, 44, 24};
-    RectL brushToggleHit    = {560, 280, 264, 30};
-    RectL brushModeSeg      = {560, 318, 264, 28};
-    RectL brushModeOpt[3]   = { {561, 319, 86, 26}, {649, 319, 86, 26}, {737, 319, 86, 26} };
-    RectL brushSizeLabel    = {560, 326, 190, 18};
-    RectL brushSizePill     = {768, 325, 56, 20};
-    RectL sliderBrushSize   = {560, 346, 264, 20};
-    RectL brushFeatherLabel = {560, 376, 190, 18};
-    RectL brushFeatherPill  = {768, 375, 56, 20};
-    RectL sliderBrushFeather = {560, 396, 264, 20};
-    RectL brushStrengthLabel = {560, 426, 190, 18};
-    RectL brushStrengthPill  = {768, 425, 56, 20};
-    RectL sliderBrushStrength = {560, 446, 264, 20};
-    RectL brushLumaLabel     = {560, 476, 190, 18};
-    RectL brushLumaPill      = {768, 475, 56, 20};
-    RectL sliderBrushLuma    = {560, 496, 264, 20};
-    RectL btnBrushFullscreen = {560, 540, 264, 36};
+    // Section 2: Shape Fine-Tuning
+    RectL radiusLabel  = {};
+    RectL radiusPill   = {};
+    RectL sliderRadius = {};
+    RectL rotateLabel  = {};
+    RectL rotatePill   = {};
+    RectL sliderAngle  = {};
+    RectL gradDir[4]   = {};
+    RectL gradInvert   = {};
+    RectL polyQuick[3] = {};
+    RectL btnPolyPick  = {};
+    RectL polyInfo     = {};
 
-    // v1.2.1 layer inspector sub-tabs + local colour panel
-    RectL inspSubSeg         = {666, 249, 158, 24};
-    RectL inspSubBasic       = {668, 251, 72, 20};
-    RectL inspSubColor       = {742, 251, 80, 20};
-    RectL sliderLcTemp       = {560, 342, 264, 20};
-    RectL sliderLcContrast   = {560, 402, 264, 20};
-    RectL sliderLcSaturation = {560, 462, 264, 20};
-    RectL btnResetLc         = {560, 508, 264, 36};
+    // Section 3: Range Gating (Luma + Hue)
+    RectL lumaLabel      = {};
+    RectL lumaPill       = {};
+    RectL sliderLuma     = {};
+    RectL hueSwitch      = {};
+    RectL hueToggleHit   = {};
+    RectL hueLabel       = {};
+    RectL btnEyedropper  = {};
+    RectL huePill        = {};
+    RectL rainbowBar     = {};
+    RectL hueRangeLabel  = {};
+    RectL hueRangePill   = {};
+    RectL sliderHueRange = {};
 
-    // v1.2.1 contextual brush clear buttons
-    RectL btnClearChannel    = {648, 250, 92, 22};
-    RectL btnClearAll        = {746, 250, 78, 22};
+    // Section 4: Local Color Grade
+    RectL sliderLcTemp       = {};
+    RectL sliderLcContrast   = {};
+    RectL sliderLcSaturation = {};
+    RectL btnResetLc         = {};
 
-    // v1.2.1 Stage B: Magic Wand inspector controls
-    RectL btnWandUndo        = {684, 250, 56, 22};
-    RectL wandTargetSeg      = {560, 326, 264, 28};
-    RectL wandTargetHdr      = {561, 327, 130, 26};
-    RectL wandTargetSdr      = {693, 327, 130, 26};
-    RectL wandScopeSeg       = {560, 376, 264, 28};
-    RectL wandScopeContig    = {561, 377, 130, 26};
-    RectL wandScopeGlobal    = {693, 377, 130, 26};
-    RectL sliderWandTol      = {560, 434, 264, 20};
-    RectL sliderWandFeather  = {560, 484, 264, 20};
-    RectL btnWandFullscreen  = {560, 524, 264, 36};
+    // Brush Inspector Controls
+    RectL brushSizeLabel      = {};
+    RectL brushSizePill       = {};
+    RectL sliderBrushSize     = {};
+    RectL brushFeatherLabel   = {};
+    RectL brushFeatherPill    = {};
+    RectL sliderBrushFeather  = {};
+    RectL brushStrengthLabel  = {};
+    RectL brushStrengthPill   = {};
+    RectL sliderBrushStrength = {};
+    RectL brushLumaLabel      = {};
+    RectL brushLumaPill       = {};
+    RectL sliderBrushLuma     = {};
+    RectL btnBrushFullscreen  = {};
+    RectL brushTipBox         = {};
+
+    // Magic Wand Inspector Controls
+    RectL wandTargetSeg     = {};
+    RectL wandTargetHdr     = {};
+    RectL wandTargetSdr     = {};
+    RectL wandScopeSeg      = {};
+    RectL wandScopeContig   = {};
+    RectL wandScopeGlobal   = {};
+    RectL sliderWandTol     = {};
+    RectL sliderWandFeather = {};
+    RectL btnWandFullscreen = {};
+    RectL wandTipBox        = {};
 };
 
 // ---------------- Shared state (definitions live in the owning module) ----------------
@@ -615,13 +694,28 @@ extern std::wstring g_weDir;
 extern std::wstring g_toastText;
 extern DWORD g_toastExpire;
 
-// Smooth Ease-Out Cubic window resize animation (500 <-> 860)
+// Smooth Ease-Out Cubic window resize animation
 extern float g_animStartW;
 extern float g_animTargetW;
+extern float g_animStartH;
+extern float g_animTargetH;
 extern DWORD g_animStartTick;
 extern int g_animAnchorCenterX;
 extern int g_animTop;
 extern RECT g_animWork;
+
+// Hierarchical Region HDR studio state (Tab 2)
+extern int g_regionView;         // RVIEW_MASK_LIST (0) or RVIEW_MASK_EDIT (1)
+extern int g_maskTarget;         // MTARGET_LAYER (0), MTARGET_BRUSH (1), MTARGET_WAND (2)
+extern int g_createMenuMode;     // CMENU_NONE (0), CMENU_NEW_MASK (1), CMENU_CHANGE_SHAPE (2)
+extern float g_inspScrollY;      // right-panel vertical scroll offset (logical px)
+extern float g_inspMaxScrollY;   // maximum scroll offset computed by ComputeStudioLayout()
+extern bool g_secEffectOpen;     // Level 2 collapsible section: 效果与羽化
+extern bool g_secShapeOpen;      // Level 2 collapsible section: 形状微调
+extern bool g_secRangeOpen;      // Level 2 collapsible section: 范围限定
+extern bool g_secColorOpen;      // Level 2 collapsible section: 局部调色
+extern DWORD g_layerLastClickTick;
+extern int g_layerLastClickId;
 
 // Region editor state (Tab 2)
 extern int g_activeRegion;       // 0..RegionCount()-1
@@ -792,7 +886,10 @@ void SetActiveRegionShape(int newShape);
 void SetActiveGradientDir(int dir);
 void InvertActiveGradient();
 void SetActivePolygonPreset(int kind);
-void ApplySceneTemplate(int t);
+bool CreateTypedMaskLayer(int kind);
+void ResetActiveMaskLayer();
+bool IsRangeOnlyMask(const HdrRegion& r);
+std::wstring MaskKindDisplayName(const HdrRegion& r);
 
 // ---------------- GDI+ rendering primitives / full panel (panel_render.cpp) ----------------
 void AddRoundedRect(GraphicsPath& path, const RectF& r, float radius);
@@ -826,10 +923,14 @@ bool IsOverlayActive();
 // ---------------- Window / UI message routing (panel_main.cpp) ----------------
 RectL DynTabBarRect();
 RectL DynTabItemRect(int i);
+float DynFooterY();
 RectL DynFooterRepairRect();
 RectL DynFooterSaveRect();
 RectL DynFooterCloseRect();
 void ComputeMonitorStrip();
+void ComputeStudioLayout();
+void EnterMaskEditView(int target);
+void ReturnToMaskListView();
 ControlId HitTest(float lx, float ly);
 void UpdateSliderFromX(ControlId ctl, float lx, bool liveSave);
 int CurvePointHitTest(float ox, float cy);
