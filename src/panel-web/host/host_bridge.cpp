@@ -194,13 +194,18 @@ bool ApplyConfigPatchJson(const std::string& payloadJson, bool& outSaveToWallpap
         outErr = "invalid JSON object";
         return false;
     }
-    const JVal* patch = root.Get("config");
-    if (patch && patch->kind == JVal::K_OBJ) {
-        // setConfig with a nested "config" object.
-    } else if (root.Get("payload") && root.Get("payload")->kind == JVal::K_OBJ &&
-               (root.Get("payload")->Get("hdrEnabled") || root.Get("payload")->Get("regions") ||
-                root.Get("payload")->Get("contrast"))) {
-        patch = root.Get("payload");
+    const JVal* payloadObj = root.Get("payload");
+    const JVal* cfg = root.Get("config");
+    const JVal* patch = nullptr;
+    if (cfg && cfg->kind == JVal::K_OBJ) {
+        patch = cfg;
+    } else if (payloadObj && payloadObj->kind == JVal::K_OBJ) {
+        const JVal* nestedCfg = payloadObj->Get("config");
+        if (nestedCfg && nestedCfg->kind == JVal::K_OBJ) {
+            patch = nestedCfg;
+        } else {
+            patch = payloadObj;
+        }
     } else {
         patch = &root;
     }
@@ -213,7 +218,7 @@ bool ApplyConfigPatchJson(const std::string& payloadJson, bool& outSaveToWallpap
     if (g_brushMask.size() != kMaskPixels) g_brushMask.assign(kMaskPixels, 0);
 
     bool saveFlag = false;
-    outSaveToWallpaper = root.GetBool("saveToWallpaper", &saveFlag) ? saveFlag : g_wpHasProfile;
+    outSaveToWallpaper = GetBoolField(root, "saveToWallpaper", &saveFlag) ? saveFlag : g_wpHasProfile;
     return true;
 }
 
@@ -284,7 +289,6 @@ std::string HandleBridgeMessage(const std::string& rawJson, HWND hwnd) {
         if (!ApplyConfigPatchJson(rawJson, saveToWallpaper, err)) return ErrorReply(err);
         if (saveToWallpaper && !g_wpId.empty()) SaveAsWallpaperProfile();
         else SaveCurrentSettings();
-        HostBumpPreviewRev();
         return PushState();
     }
 
@@ -294,7 +298,6 @@ std::string HandleBridgeMessage(const std::string& rawJson, HWND hwnd) {
         if (!g_wpId.empty()) {
             SetWallpaperHdr(g_wpId, enabled ? 1 : 0);
             g_wpHdrOn = enabled;
-            HostBumpPreviewRev();
         }
         return PushState();
     }
@@ -347,7 +350,6 @@ std::string HandleBridgeMessage(const std::string& rawJson, HWND hwnd) {
         bool enableBrush = false;
         if (!GetBoolField(root, "enableBrush", &enableBrush)) enableBrush = true;
         if (!WriteMaskAndCommit(buf, enableBrush)) return ErrorReply("failed to write mask");
-        HostBumpPreviewRev();
         return PushState();
     }
 
@@ -355,7 +357,6 @@ std::string HandleBridgeMessage(const std::string& rawJson, HWND hwnd) {
         double ch = 3.0;
         if (!GetNumField(root, "channels", &ch)) ch = 3.0;
         if (!ClearBrushMaskChannels((int)std::llround(ch))) return ErrorReply("failed to clear mask");
-        HostBumpPreviewRev();
         return PushState();
     }
 
@@ -390,7 +391,6 @@ std::string HandleBridgeMessage(const std::string& rawJson, HWND hwnd) {
                                                    contiguous,
                                                    (int)std::llround(feather));
         if (!CommitBrushMask()) return ErrorReply("failed to commit magic wand mask");
-        HostBumpPreviewRev();
         return StateWithChangedPixels(changed);
     }
 
@@ -463,6 +463,7 @@ std::string HandleBridgeMessage(const std::string& rawJson, HWND hwnd) {
         const bool dark = g_uiPrefs.theme == "dark" ? true :
                           (g_uiPrefs.theme == "light" ? false : systemDark);
         HostSetWindowTheme(dark);
+        if (!g_uiPrefs.ghostDrag) HostSetGhostAlpha(false, 255);
         (void)changed;
         return PushState();
     }
@@ -471,14 +472,16 @@ std::string HandleBridgeMessage(const std::string& rawJson, HWND hwnd) {
         std::string mode;
         if (!GetStrField(root, "mode", &mode)) return ErrorReply("missing mode");
         if (mode != "compact" && mode != "studio") return ErrorReply("invalid mode");
-        // Persist the current window's logical client size before switching.
+        // Persist the current window's logical client size before switching (skip when maximized/minimized).
         RECT cr{};
-        if (hwnd && IsWindow(hwnd)) {
+        if (hwnd && IsWindow(hwnd) && !IsZoomed(hwnd) && !IsIconic(hwnd)) {
             GetClientRect(hwnd, &cr);
             const int cw = (int)std::lround((double)(cr.right - cr.left) * (96.0 / (double)g_dpi));
             const int ch = (int)std::lround((double)(cr.bottom - cr.top) * (96.0 / (double)g_dpi));
-            if (g_uiPrefs.mode == "compact") { g_uiPrefs.compactW = cw; g_uiPrefs.compactH = ch; }
-            else { g_uiPrefs.studioW = cw; g_uiPrefs.studioH = ch; }
+            if (cw > 0 && ch > 0) {
+                if (g_uiPrefs.mode == "compact") { g_uiPrefs.compactW = cw; g_uiPrefs.compactH = ch; }
+                else { g_uiPrefs.studioW = cw; g_uiPrefs.studioH = ch; }
+            }
         }
         g_uiPrefs.mode = mode;
         SanitizePanelUiPrefs(g_uiPrefs);

@@ -42,7 +42,7 @@ static bool EffectiveDark() {
 }
 
 void HostSetWindowTheme(bool dark) {
-    HostSetSystemDark(dark);
+    HostWebviewSetTheme(dark);
     if (!g_hwnd || !IsWindow(g_hwnd)) return;
     BOOL useDark = dark ? TRUE : FALSE;
     DwmSetWindowAttribute(g_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &useDark, sizeof(useDark));
@@ -50,10 +50,21 @@ void HostSetWindowTheme(bool dark) {
     DwmSetWindowAttribute(g_hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
     DWORD backdrop = DWMSBT_TRANSIENTWINDOW;
     DwmSetWindowAttribute(g_hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
-    COLORREF caption = dark ? RGB(18, 22, 30) : RGB(245, 247, 251);
-    COLORREF text = dark ? RGB(232, 237, 245) : RGB(28, 34, 45);
+    COLORREF caption = dark ? RGB(24, 24, 27) : RGB(243, 243, 243);
+    COLORREF text = dark ? RGB(244, 244, 245) : RGB(24, 24, 27);
     DwmSetWindowAttribute(g_hwnd, DWMWA_CAPTION_COLOR, &caption, sizeof(caption));
     DwmSetWindowAttribute(g_hwnd, DWMWA_TEXT_COLOR, &text, sizeof(text));
+}
+
+static void AdjustRectForCurrentDpi(RECT& rc, DWORD style, DWORD exStyle) {
+    typedef BOOL(WINAPI* PFN_AdjustDpi)(LPRECT, DWORD, BOOL, DWORD, UINT);
+    if (HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
+        if (auto fn = (PFN_AdjustDpi)GetProcAddress(u32, "AdjustWindowRectExForDpi")) {
+            fn(&rc, style, FALSE, exStyle, g_dpi);
+            return;
+        }
+    }
+    AdjustWindowRectEx(&rc, style, FALSE, exStyle);
 }
 
 void HostSetGhostAlpha(bool active, int alpha) {
@@ -63,7 +74,7 @@ void HostSetGhostAlpha(bool active, int alpha) {
 }
 
 static void SaveWindowGeometry() {
-    if (!g_hwnd || !IsWindow(g_hwnd) || IsIconic(g_hwnd)) return;
+    if (!g_hwnd || !IsWindow(g_hwnd) || IsIconic(g_hwnd) || IsZoomed(g_hwnd)) return;
     RECT cr{};
     GetClientRect(g_hwnd, &cr);
     const int w = (int)std::lround((double)(cr.right - cr.left) * (96.0 / (double)g_dpi));
@@ -77,20 +88,37 @@ static void SaveWindowGeometry() {
 
 void HostApplyWindowMode(const std::string& mode) {
     if (!g_hwnd || !IsWindow(g_hwnd)) return;
+    if (IsZoomed(g_hwnd)) ShowWindow(g_hwnd, SW_RESTORE);
     SanitizePanelUiPrefs(g_uiPrefs);
     const int logW = (mode == "studio") ? g_uiPrefs.studioW : g_uiPrefs.compactW;
     const int logH = (mode == "studio") ? g_uiPrefs.studioH : g_uiPrefs.compactH;
-    DWORD style = (DWORD)GetWindowLongPtrW(g_hwnd, GWL_STYLE);
+    const DWORD style = (DWORD)GetWindowLongPtrW(g_hwnd, GWL_STYLE);
+    const DWORD exStyle = (DWORD)GetWindowLongPtrW(g_hwnd, GWL_EXSTYLE);
     RECT wr = { 0, 0, (int)std::lround(logW * (g_dpi / 96.0f)),
                      (int)std::lround(logH * (g_dpi / 96.0f)) };
-    AdjustWindowRectEx(&wr, style, FALSE, 0);
-    const int newW = wr.right - wr.left;
-    const int newH = wr.bottom - wr.top;
+    AdjustRectForCurrentDpi(wr, style, exStyle);
+    int newW = wr.right - wr.left;
+    int newH = wr.bottom - wr.top;
     RECT old{};
     GetWindowRect(g_hwnd, &old);
     const int cx = (old.left + old.right) / 2;
     const int cy = (old.top + old.bottom) / 2;
-    SetWindowPos(g_hwnd, nullptr, cx - newW / 2, cy - newH / 2, newW, newH,
+    int nx = cx - newW / 2;
+    int ny = cy - newH / 2;
+    HMONITOR hmon = MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (hmon && GetMonitorInfoW(hmon, &mi)) {
+        const int workW = mi.rcWork.right - mi.rcWork.left;
+        const int workH = mi.rcWork.bottom - mi.rcWork.top;
+        if (newW > workW) newW = workW;
+        if (newH > workH) newH = workH;
+        if (nx < mi.rcWork.left) nx = mi.rcWork.left;
+        if (ny < mi.rcWork.top) ny = mi.rcWork.top;
+        if (nx + newW > mi.rcWork.right) nx = mi.rcWork.right - newW;
+        if (ny + newH > mi.rcWork.bottom) ny = mi.rcWork.bottom - newH;
+    }
+    SetWindowPos(g_hwnd, nullptr, nx, ny, newW, newH,
                  SWP_NOZORDER | SWP_NOACTIVATE);
     HostWebviewResize();
 }
@@ -110,7 +138,8 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const float scale = g_dpi / 96.0f;
         RECT wr = { 0, 0, (int)std::lround((studio ? 880 : 360) * scale),
                           (int)std::lround((studio ? 620 : 460) * scale) };
-        AdjustWindowRectEx(&wr, (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE), FALSE, 0);
+        AdjustRectForCurrentDpi(wr, (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE),
+                                (DWORD)GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
         mm->ptMinTrackSize.x = wr.right - wr.left;
         mm->ptMinTrackSize.y = wr.bottom - wr.top;
         return 0;
@@ -135,6 +164,7 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SETTINGCHANGE:
         if (lp && std::wcscmp((LPCWSTR)lp, L"ImmersiveColorSet") == 0) {
             g_systemDark = ReadSystemDark();
+            HostSetSystemDark(g_systemDark);
             HostSetWindowTheme(EffectiveDark());
             std::string payload = "{\"type\":\"themeChanged\",\"systemDark\":";
             payload += g_systemDark ? "true" : "false";
@@ -209,6 +239,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     GdiplusStartup(&gdipToken, &gsi, nullptr);
 
     g_systemDark = ReadSystemDark();
+    HostSetSystemDark(g_systemDark);
     QueryDisplay();
     RefreshWallpaperAndInstall(false);
     LoadConfigForCurrentWallpaper();
@@ -237,8 +268,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     const float scale = g_dpi / 96.0f;
     RECT wr = { 0, 0, (int)std::lround(logW * scale), (int)std::lround(logH * scale) };
     const DWORD style = WS_OVERLAPPEDWINDOW;
-    const DWORD exStyle = WS_EX_LAYERED | WS_EX_DLGMODALFRAME;
-    AdjustWindowRectEx(&wr, style, FALSE, exStyle);
+    const DWORD exStyle = WS_EX_LAYERED;
+    AdjustRectForCurrentDpi(wr, style, exStyle);
     const int winW = wr.right - wr.left;
     const int winH = wr.bottom - wr.top;
     const int x = (GetSystemMetrics(SM_CXSCREEN) - winW) / 2;
@@ -252,9 +283,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         if (mutex) CloseHandle(mutex);
         return 1;
     }
+    HostSetGhostAlpha(false, 255);
     ShowWindow(win, SW_SHOW);
     UpdateWindow(win);
-    HostSetGhostAlpha(false, 255);
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {

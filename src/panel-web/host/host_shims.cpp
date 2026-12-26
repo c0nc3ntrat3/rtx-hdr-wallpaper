@@ -79,7 +79,7 @@ static void OnOverlayClosed(bool applied, const std::wstring& msg) {
     payload += JsonEscape(WideToUtf8(msg));
     payload += "\"}";
     PostJsonToWeb(payload);
-    PostJsonToWeb("{\"type\":\"state\",\"state\":" + BuildStateJson(HostGetSystemDark(), HostGetPreviewRev()) + "}");
+    PostJsonToWeb(BuildStateJson(HostGetSystemDark(), HostGetPreviewRev()));
 }
 
 void HostInitShims() {
@@ -176,6 +176,7 @@ void ReleasePanelRenderCache() {}
 #ifdef RTX_WEB_BRIDGE_TEST
 void PostJsonToWeb(const std::string& json) { (void)json; }
 void HostSetWindowTheme(bool systemDark) { (void)systemDark; }
+void HostWebviewSetTheme(bool dark) { (void)dark; }
 void HostApplyWindowMode(const std::string& mode) { (void)mode; }
 void HostSetGhostAlpha(bool active, int alpha) { (void)active; (void)alpha; }
 #endif

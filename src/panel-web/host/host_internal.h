@@ -19,6 +19,7 @@ void HostInitShims();
 bool HostGetSystemDark();
 int HostGetPreviewRev();
 void HostBumpPreviewRev();
+void HostWebviewSetTheme(bool dark);
 HRESULT HostWebviewInit();
 void HostWebviewResize();
 void HostWebviewShutdown();

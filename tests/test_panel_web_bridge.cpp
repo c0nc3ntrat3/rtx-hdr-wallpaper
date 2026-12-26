@@ -530,6 +530,16 @@ static void TestBridgeMessages() {
     CHECK(ReplyType(HandleBridgeMessage(R"JSON({"type":"selectMonitor","index":99})JSON", nullptr)) == "error");
     CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"copyToOtherMonitors"})JSON", nullptr), root));
 
+    // setConfig single-field nested inside payload + saveToWallpaper must apply cleanly without bumping previewRev
+    {
+        const int revBefore = HostGetPreviewRev();
+        CHECK(ParseState(HandleBridgeMessage(
+            R"JSON({"type":"setConfig","payload":{"bloomStrength":65,"saveToWallpaper":true}})JSON", nullptr), root));
+        CHECK(g_cfg.bloomStrength == 65);
+        CHECK(g_wpHasProfile);
+        CHECK(HostGetPreviewRev() == revBefore);
+    }
+
     // openOverlay / pickLutFile are guarded in headless mode; runRepair / openDataDir are safe no-ops
     CHECK(ReplyType(HandleBridgeMessage(R"JSON({"type":"openOverlay","tool":0})JSON", nullptr)) == "ok");
     CHECK(ReplyType(HandleBridgeMessage(R"JSON({"type":"pickLutFile"})JSON", nullptr)) == "error");

@@ -59,17 +59,37 @@ static CLSID PngEncoderClsid() {
     return clsid;
 }
 
+static bool g_webviewDark = true;
+
+void HostWebviewSetTheme(bool dark) {
+    g_webviewDark = dark;
+    if (!g_controller) return;
+    ComPtr<ICoreWebView2Controller2> ctrl2;
+    if (SUCCEEDED(g_controller.As(&ctrl2)) && ctrl2) {
+        COREWEBVIEW2_COLOR bg = dark
+            ? COREWEBVIEW2_COLOR{ 255, 24, 24, 27 }
+            : COREWEBVIEW2_COLOR{ 255, 243, 243, 243 };
+        ctrl2->put_DefaultBackgroundColor(bg);
+    }
+}
+
 static std::string EncodePreviewPng() {
     Bitmap* src = nullptr;
-    Bitmap loaded(g_wpPreviewPath.c_str());
+    Bitmap* loaded = nullptr;
     if (g_wpBgBmp) {
         src = g_wpBgBmp;
-    } else if (!g_wpPreviewPath.empty() && loaded.GetLastStatus() == Ok) {
-        src = &loaded;
+    } else if (!g_wpPreviewPath.empty() && FileExistsW(g_wpPreviewPath)) {
+        loaded = new Bitmap(g_wpPreviewPath.c_str());
+        if (loaded->GetLastStatus() == Ok) {
+            src = loaded;
+        } else {
+            delete loaded;
+            loaded = nullptr;
+        }
     }
     if (!src) return "";
     const UINT sw = src->GetWidth(), sh = src->GetHeight();
-    if (sw == 0 || sh == 0) return "";
+    if (sw == 0 || sh == 0) { delete loaded; return ""; }
     // Cover-crop to 16:9, capped at 1280x720.
     double sx = 0.0, sy = 0.0, cropW = (double)sw, cropH = (double)sh;
     const double srcAsp = (double)sw / (double)sh;
@@ -83,14 +103,15 @@ static std::string EncodePreviewPng() {
     }
     const int outW = (std::min)(1280, (int)std::lround(cropW));
     const int outH = (std::min)(720, (int)std::lround(cropH));
-    if (outW <= 0 || outH <= 0) return "";
+    if (outW <= 0 || outH <= 0) { delete loaded; return ""; }
 
     Bitmap out(outW, outH, PixelFormat32bppARGB);
-    if (out.GetLastStatus() != Ok) return "";
+    if (out.GetLastStatus() != Ok) { delete loaded; return ""; }
     Graphics g(&out);
     g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
     g.DrawImage(src, RectF(0.0f, 0.0f, (REAL)outW, (REAL)outH),
                 (REAL)sx, (REAL)sy, (REAL)cropW, (REAL)cropH, UnitPixel);
+    delete loaded;
 
     IStream* stream = MakeMemoryStream(nullptr, 0);
     if (!stream) return "";
@@ -157,6 +178,8 @@ public:
             mime = L"image/png";
             body = MakeMemoryStream((const uint8_t*)owned.data(), owned.size());
         } else if (path == L"api/mask") {
+            EnsureBrushLoaded();
+            if (g_brushMask.size() != kMaskRawBytes) g_brushMask.assign(kMaskRawBytes, 0);
             mime = L"application/octet-stream";
             body = MakeMemoryStream(g_brushMask.data(), g_brushMask.size());
         } else if (path == L"api/lut") {
@@ -172,11 +195,13 @@ public:
             return S_OK;
         }
 
+        const bool isNotFound = (path != L"api/mask" && owned.empty());
         headers = std::wstring(L"Content-Type: ") + mime +
                   L"\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\n";
         ComPtr<ICoreWebView2WebResourceResponse> resp;
-        if (body && SUCCEEDED(g_env->CreateWebResourceResponse(body, owned.empty() && path != L"api/mask" ? 404 : 200,
-                                                               L"OK", headers.c_str(), &resp))) {
+        if (body && SUCCEEDED(g_env->CreateWebResourceResponse(body, isNotFound ? 404 : 200,
+                                                               isNotFound ? L"Not Found" : L"OK",
+                                                               headers.c_str(), &resp))) {
             args->put_Response(resp.Get());
         }
         if (body) body->Release();
@@ -241,10 +266,23 @@ public:
         if (SUCCEEDED(result) && controller) {
             g_controller = controller;
             if (SUCCEEDED(g_controller->get_CoreWebView2(&g_webview)) && g_webview) {
+                HostWebviewSetTheme(g_webviewDark);
+                ComPtr<ICoreWebView2Settings> settings;
+                if (SUCCEEDED(g_webview->get_Settings(&settings)) && settings) {
+                    const bool isDev = (url_.rfind(L"http://", 0) == 0);
+                    settings->put_AreDefaultContextMenusEnabled(isDev ? TRUE : FALSE);
+                    settings->put_AreDevToolsEnabled(isDev ? TRUE : FALSE);
+                    settings->put_IsZoomControlEnabled(FALSE);
+                    settings->put_IsStatusBarEnabled(FALSE);
+                }
                 g_webview->AddWebResourceRequestedFilter(L"https://rtxhdr.local/*",
                                                          COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
-                g_webview->add_WebResourceRequested(new WebResourceHandler(), &g_resToken);
-                g_webview->add_WebMessageReceived(new WebMessageHandler(), &g_msgToken);
+                ComPtr<WebResourceHandler> resHandler;
+                resHandler.Attach(new WebResourceHandler());
+                g_webview->add_WebResourceRequested(resHandler.Get(), &g_resToken);
+                ComPtr<WebMessageHandler> msgHandler;
+                msgHandler.Attach(new WebMessageHandler());
+                g_webview->add_WebMessageReceived(msgHandler.Get(), &g_msgToken);
                 RECT rc{};
                 if (g_hwnd && IsWindow(g_hwnd)) GetClientRect(g_hwnd, &rc);
                 g_controller->put_Bounds(rc);
@@ -254,8 +292,6 @@ public:
             MessageBoxW(g_hwnd, L"无法初始化 WebView2 控制器，请检查 WebView2 Runtime 安装。",
                         L"RTX HDR 1.2.5", MB_OK | MB_ICONERROR);
         }
-        ULONG n = --ref_;
-        if (n == 0) delete this;
         return S_OK;
     }
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
@@ -285,8 +321,9 @@ public:
     STDMETHODIMP Invoke(HRESULT result, ICoreWebView2Environment* env) override {
         if (SUCCEEDED(result) && env) {
             g_env = env;
-            HRESULT hr = g_env->CreateCoreWebView2Controller(g_hwnd,
-                                                            new ControllerCompletedHandler(url_));
+            ComPtr<ControllerCompletedHandler> ctrlHandler;
+            ctrlHandler.Attach(new ControllerCompletedHandler(url_));
+            HRESULT hr = g_env->CreateCoreWebView2Controller(g_hwnd, ctrlHandler.Get());
             if (FAILED(hr)) {
                 MessageBoxW(g_hwnd, L"无法创建 WebView2 窗口控制器。", L"RTX HDR 1.2.5",
                             MB_OK | MB_ICONERROR);
@@ -298,8 +335,6 @@ public:
                         L"可从 https://developer.microsoft.com/microsoft-edge/webview2/ 下载。",
                         L"RTX HDR for Wallpaper Engine 1.2.5", MB_OK | MB_ICONERROR);
         }
-        ULONG n = --ref_;
-        if (n == 0) delete this;
         return S_OK;
     }
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
@@ -345,8 +380,10 @@ static std::wstring ResolveDevUrl() {
 HRESULT HostWebviewInit() {
     const std::wstring userData = DataDir() + L"\\webview2";
     CreateDirectoryW(userData.c_str(), nullptr);
+    ComPtr<EnvironmentCompletedHandler> envHandler;
+    envHandler.Attach(new EnvironmentCompletedHandler(ResolveDevUrl()));
     return CreateCoreWebView2EnvironmentWithOptions(nullptr, userData.c_str(), nullptr,
-                                                    new EnvironmentCompletedHandler(ResolveDevUrl()));
+                                                    envHandler.Get());
 }
 
 void HostWebviewResize() {
