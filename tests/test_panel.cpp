@@ -1,0 +1,1291 @@
+// tests/test_panel.cpp
+// Permanent regression tests for the modularized RTX HDR control panel (phase 2A).
+//
+// The panel modules are compiled into separate object files with
+// /DRTX_PANEL_TEST and linked against this white-box test. That flag removes
+// wWinMain while keeping every shared state definition and module boundary
+// identical to the production executable.
+//
+// IMPORTANT: before calling any panel function, main() points LOCALAPPDATA at
+// a unique directory under %TEMP%. The test never reads or writes the real
+// %LOCALAPPDATA%\RtxHdrWallpaper user data directory.
+//
+// Coverage:
+//   1. Wallpaper-profile/global isolation, auto-promotion, mask isolation and
+//      undo-stack reset when loading another wallpaper.
+//   2. Multi-monitor partial override preservation (other raw monitor blocks
+//      must survive a save byte-for-byte).
+//   3. Eyedropper RGB->hue maths, average sampling, magic-wand connectivity,
+//      global selection, tolerance, feather and R/G channel writes.
+//   4. Panel EvalCurve vs rtxhdr::BakeCurveLut on all 256 LUT samples.
+//   5. 200 offscreen RenderPanelToDC calls across all three tabs, including
+//      the professional-grade sub-tab, local colour inspector, magic wand and
+//      all three brush tools; GDI and USER handle counts must not increase.
+
+#ifndef RTX_PANEL_TEST
+#error "tests/test_panel.cpp must be compiled with /DRTX_PANEL_TEST"
+#endif
+
+#include "../src/panel/panel_internal.h"
+
+#include <limits>
+
+// ============================================================ test harness
+static int g_checks = 0;
+static int g_failures = 0;
+
+static void ReportFailure(const char* file, int line, const char* expr) {
+    ++g_failures;
+    std::printf("  FAIL %s:%d: %s\n", file, line, expr);
+}
+
+#define CHECK(cond) do { \
+    ++g_checks; \
+    if (!(cond)) ReportFailure(__FILE__, __LINE__, #cond); \
+} while (0)
+
+#define CHECK_NEAR(actual, expected, eps) do { \
+    ++g_checks; \
+    const double a_ = (double)(actual); \
+    const double e_ = (double)(expected); \
+    const double t_ = (double)(eps); \
+    if (!(std::fabs(a_ - e_) <= t_)) { \
+        ++g_failures; \
+        std::printf("  FAIL %s:%d: %s = %.9g, expected %.9g (tol %.3g)\n", \
+                    __FILE__, __LINE__, #actual, a_, e_, t_); \
+    } \
+} while (0)
+
+// ============================================================ isolated data dir
+static std::wstring g_tempRoot;
+static std::wstring g_prevLocalAppData;
+static bool g_hadPrevLocalAppData = false;
+
+static bool RemoveDirTree(const std::wstring& dir) {
+    const std::wstring pattern = dir + L"\\*";
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    bool ok = true;
+    do {
+        if (std::wcscmp(fd.cFileName, L".") == 0 || std::wcscmp(fd.cFileName, L"..") == 0) continue;
+        const std::wstring child = dir + L"\\" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (!RemoveDirTree(child)) ok = false;
+        } else if (!DeleteFileW(child.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) {
+            ok = false;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    if (!RemoveDirectoryW(dir.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) ok = false;
+    return ok;
+}
+
+static void RestoreLocalAppDataEnv() {
+    SetEnvironmentVariableW(L"LOCALAPPDATA",
+                            g_hadPrevLocalAppData ? g_prevLocalAppData.c_str() : nullptr);
+    g_prevLocalAppData.clear();
+    g_hadPrevLocalAppData = false;
+}
+
+static std::wstring TestExeDir() {
+    wchar_t exe[MAX_PATH] = {};
+    const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return L"";
+    std::wstring path(exe, (size_t)n);
+    const size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? L"" : path.substr(0, slash);
+}
+
+static bool SetupIsolatedDataDir() {
+    wchar_t tmp[MAX_PATH] = {};
+    const DWORD n = GetTempPathW(MAX_PATH, tmp);
+    if (n == 0 || n >= MAX_PATH) {
+        std::printf("  SETUP: GetTempPathW failed (%lu)\n", (unsigned long)GetLastError());
+        return false;
+    }
+    std::wstring base(tmp, (size_t)n);
+    wchar_t longTmp[MAX_PATH] = {};
+    const DWORD m = GetLongPathNameW(base.c_str(), longTmp, MAX_PATH);
+    if (m > 0 && m < MAX_PATH) base.assign(longTmp, (size_t)m);
+
+    const DWORD pid = GetCurrentProcessId();
+    const ULONGLONG tick = GetTickCount64();
+    std::wstring dir;
+    bool created = false;
+    DWORD lastError = 0;
+    // Prefer %TEMP%; some locked-down/CFA test hosts deny a freshly built test
+    // executable write access there. The fallback is still an independent
+    // temporary directory (next to the test executable), never the user's real
+    // %LOCALAPPDATA%\RtxHdrWallpaper directory.
+    const std::pair<std::wstring, std::wstring> candidates[2] = {
+        { base, L"rtxhdr_panel_tests_" },
+        { TestExeDir(), L"test_panel_tmp_data_" }
+    };
+    for (const auto& candidate : candidates) {
+        if (candidate.first.empty()) continue;
+        std::wstring b = candidate.first;
+        if (b.back() != L'\\') b.push_back(L'\\');
+        for (int attempt = 0; attempt < 100 && !created; ++attempt) {
+            dir = b + candidate.second + std::to_wstring(pid) + L"_" + std::to_wstring(tick);
+            if (attempt > 0) dir += L"_" + std::to_wstring(attempt);
+            if (CreateDirectoryW(dir.c_str(), nullptr)) {
+                created = true;
+                break;
+            }
+            lastError = GetLastError();
+            if (lastError != ERROR_ALREADY_EXISTS) break;
+        }
+        if (created) break;
+    }
+    if (!created) {
+        std::printf("  SETUP: CreateDirectoryW failed in TEMP and next to the test exe (%lu)\n",
+                    (unsigned long)lastError);
+        return false;
+    }
+
+    wchar_t prev[32767] = {};
+    const DWORD pn = GetEnvironmentVariableW(L"LOCALAPPDATA", prev, 32767);
+    if (pn > 0) {
+        g_prevLocalAppData.assign(prev, (size_t)pn);
+        g_hadPrevLocalAppData = true;
+    }
+    if (!SetEnvironmentVariableW(L"LOCALAPPDATA", dir.c_str())) {
+        std::printf("  SETUP: SetEnvironmentVariableW failed (%lu)\n", (unsigned long)GetLastError());
+        RemoveDirTree(dir);
+        return false;
+    }
+
+    g_tempRoot = dir;
+    const std::wstring expectedDataDir = dir + L"\\RtxHdrWallpaper";
+    if (DataDir() != expectedDataDir) {
+        std::printf("  SETUP: DataDir mismatch: got %ls, expected %ls\n",
+                    DataDir().c_str(), expectedDataDir.c_str());
+        RestoreLocalAppDataEnv();
+        RemoveDirTree(dir);
+        g_tempRoot.clear();
+        return false;
+    }
+    return true;
+}
+
+static void ClearAllTestData() {
+    const std::wstring dir = DataDir();
+    RemoveDirTree(dir);
+    CreateDirectoryW(dir.c_str(), nullptr);
+}
+
+static bool WriteTestFile(const std::wstring& path, const std::string& text) {
+    WriteAll(path, text);
+    return ReadAll(path) == text;
+}
+
+static bool SameBlock(const std::map<std::string, std::string>& a,
+                      const std::map<std::string, std::string>& b,
+                      const std::string& key) {
+    const auto ia = a.find(key);
+    const auto ib = b.find(key);
+    return ia != a.end() && ib != b.end() && ia->second == ib->second;
+}
+
+static bool ProfileBlockFor(const std::string& id, std::string& out) {
+    const auto profiles = ReadProfilesMap();
+    const auto it = profiles.find(id);
+    if (it == profiles.end()) return false;
+    out = it->second;
+    return true;
+}
+
+// ============================================================ shared fixtures
+static void ResetPanelState() {
+    g_cfg = Config();
+    g_activeMonKey.clear();
+    g_multiMon = false;
+    g_postSubTab = 0;
+    g_inspSubTab = 0;
+    g_curveDragPoint = -1;
+    g_sdrWhite = 200.0;
+    g_maxLum = 1000.0;
+    g_wpId.clear();
+    g_wpTitle.clear();
+    g_wpPreviewPath.clear();
+    g_wpHdrOn = true;
+    g_wpHasProfile = false;
+    g_installOk = false;
+    g_weDir.clear();
+    g_activeTab = 0;
+    g_toastText.clear();
+    g_toastExpire = 0;
+    g_dpi = 96;
+    g_animActive = false;
+    g_animStartW = 500.0f;
+    g_animTargetW = 500.0f;
+    g_animCurW = 500.0f;
+    g_animStartTick = 0;
+    g_animAnchorCenterX = 0;
+    g_animTop = 0;
+    g_animWork = RECT{};
+
+    g_activeRegion = 0;
+    g_regionTool = TOOL_SELECT;
+    g_inspTab = 0;
+    g_brushMode = 0;
+    g_brushRadius = 24;
+    g_brushFeather = 55;
+    g_showCanvasBg = true;
+    ReleaseWallpaperBackdrop();
+    g_wpBgIsDesktopCapture = false;
+    g_canvasMouseLx = 0.0f;
+    g_canvasMouseLy = 0.0f;
+    g_canvasMouseIn = false;
+    g_eyedropperActive = false;
+    g_wandTarget = 0;
+    g_wandTolerance = 22;
+    g_wandContiguous = true;
+    g_wandFeather = 2;
+    g_canvasMaskUndo.clear();
+    g_brushMask.assign(kMaskPixels, 0);
+    g_brushLoadedFile.clear();
+
+    g_monitors.clear();
+    g_L = Layout();
+    g_R = LayoutV2();
+    g_hover = CTL_NONE;
+    g_drag = CTL_NONE;
+    g_trackingMouse = false;
+    g_lastDragSave = 0;
+    g_monShift = 0.0f;
+    for (int i = 0; i < 8; ++i) g_monPills[i] = RectL{ 0.0f, 0.0f, 0.0f, 0.0f };
+    g_monPillCount = 0;
+    g_monCopyRect = RectL{ 0.0f, 0.0f, 0.0f, 0.0f };
+
+    g_canvasMode = CD_NONE;
+    g_canvasHandle = -1;
+    g_canvasHoverCode = -1;
+    g_canvasStartNx = 0.0f;
+    g_canvasStartNy = 0.0f;
+    g_canvasStartLx = 0.0f;
+    g_canvasStartLy = 0.0f;
+    g_canvasOrig = HdrRegion();
+    g_canvasLastSave = 0;
+    g_canvasMoved = false;
+    g_canvasLastClickTick = 0;
+    g_canvasLastClickLx = 0.0f;
+    g_canvasLastClickLy = 0.0f;
+    g_canvasBrushMode = 0;
+    g_canvasBrushLastX = 0.0f;
+    g_canvasBrushLastY = 0.0f;
+}
+
+static std::string MakeBaseGlobalJson() {
+    return R"JSON({
+  "hdrEnabled": true,
+  "vsrEnabled": false,
+  "contrast": 0.510,
+  "saturation": 0.520,
+  "middleGrayAuto": false,
+  "middleGrayNits": 42,
+  "peakAuto": false,
+  "peakNits": 900,
+  "postEnabled": false,
+  "highlightRolloff": 3,
+  "shadowLift": -2,
+  "vibrance": 4,
+  "skinProtect": true,
+  "lutPath": "",
+  "lutStrength": 100,
+  "whiteBalanceTemp": 0,
+  "whiteBalanceTint": 0,
+  "curveEnabled": false,
+  "curvePoints": [0.000000, 0.250000, 0.500000, 0.750000, 1.000000],
+  "bloomStrength": 0,
+  "bloomThreshold": 150,
+  "bloomRadius": 50,
+  "regionEnabled": true,
+  "regionBaseHdr": false,
+  "regionShowBorder": false,
+  "regionBrushEnabled": false,
+  "regionBrushStrength": 90,
+  "regionBrushLumaMin": 0,
+  "regionBrushExcludeStrength": 100,
+  "regionMaskFile": "global.rhm",
+  "regionMaskRev": 2,
+  "regionFeather": 3,
+  "regions": [
+    {"mode": 0, "shape": 0, "x": 0.111111, "y": 0.122222, "w": 0.333333, "h": 0.444444, "angle": 0.00, "radius": 0.00, "feather": 3.00, "strength": 81.00, "lumaMin": 9.00, "hueEnabled": false, "hueCenter": 180.00, "hueRange": 35.00, "temp": 1, "contrast": 2, "saturation": 3, "pts": []}
+  ],
+  "monitors": {
+    "Monitor1": {"contrast": 0.530, "postEnabled": false, "regionEnabled": true, "regionMaskFile": "monitor1.rhm", "regionMaskRev": 4, "bloomStrength": 5},
+    "Monitor2": {"contrast": 0.678, "vibrance": 12},
+    "Monitor3": {"regionEnabled": true, "regionMaskFile": "monitor3.rhm", "regionMaskRev": 9, "regions": [{"mode": 1, "shape": 0, "x": 0.200000, "y": 0.200000, "w": 0.300000, "h": 0.300000, "strength": 70.00, "feather": 4.00}]}
+  }
+}
+)JSON";
+}
+
+static Config MakeProfileConfig() {
+    Config c;
+    c.hdrEnabled = false;
+    c.contrast = 0.63;
+    c.saturation = 0.57;
+    c.postEnabled = true;
+    c.highlightRolloff = 42;
+    c.shadowLift = 17;
+    c.vibrance = 23;
+    c.skinProtect = false;
+    c.lutPath = "C:\\wallpapers\\profile-only.cube";
+    c.lutStrength = 37;
+    c.whiteBalanceTemp = 19;
+    c.whiteBalanceTint = -11;
+    c.curveEnabled = true;
+    const double cp[5] = { 0.03, 0.18, 0.47, 0.79, 0.96 };
+    for (int i = 0; i < 5; ++i) c.curvePoints[i] = cp[i];
+    c.bloomStrength = 31;
+    c.bloomThreshold = 187;
+    c.bloomRadius = 77;
+
+    c.regionEnabled = true;
+    c.regionBaseHdr = true;
+    c.regionShowBorder = true;
+    c.regionBrushEnabled = true;
+    c.regionBrushStrength = 121;
+    c.regionBrushLumaMin = 38;
+    c.regionBrushExcludeStrength = 67;
+    c.regionMaskFile = "wp_wpA.rhm";
+    c.regionMaskRev = 37;
+    c.regionFeather = 5;
+
+    HdrRegion r;
+    r.mode = 0;
+    r.shape = 2;
+    r.x = 0.612345;
+    r.y = 0.212345;
+    r.w = 0.312345;
+    r.h = 0.712345;
+    r.angle = 12.0;
+    r.radius = 33.0;
+    r.feather = 7.0;
+    r.strength = 123.0;
+    r.lumaMin = 44.0;
+    r.hueEnabled = true;
+    r.hueCenter = 123.0;
+    r.hueRange = 55.0;
+    r.temp = 14;
+    r.contrast = -9;
+    r.saturation = 21;
+    c.regions.clear();
+    c.regions.push_back(r);
+    NormalizeRegions(c.regions);
+    NormalizeCurvePoints(c.curvePoints);
+    return c;
+}
+
+static void CheckCleanGlobalTop(const Config& c, bool expectedHdrEnabled) {
+    CHECK(c.hdrEnabled == expectedHdrEnabled);
+    CHECK_NEAR(c.contrast, 0.510, 1e-9);
+    CHECK_NEAR(c.saturation, 0.520, 1e-9);
+    CHECK(!c.middleGrayAuto);
+    CHECK(c.middleGrayNits == 42);
+    CHECK(!c.peakAuto);
+    CHECK(c.peakNits == 900);
+    CHECK(!c.postEnabled);
+    CHECK(c.highlightRolloff == 3);
+    CHECK(c.shadowLift == -2);
+    CHECK(c.vibrance == 4);
+    CHECK(c.skinProtect);
+    CHECK(c.lutPath.empty());
+    CHECK(c.lutStrength == 100);
+    CHECK(c.whiteBalanceTemp == 0);
+    CHECK(c.whiteBalanceTint == 0);
+    CHECK(!c.curveEnabled);
+    CHECK(c.bloomStrength == 0);
+    CHECK(c.bloomThreshold == 150);
+    CHECK(c.bloomRadius == 50);
+    CHECK(c.regionEnabled);
+    CHECK(!c.regionBaseHdr);
+    CHECK(!c.regionShowBorder);
+    CHECK(!c.regionBrushEnabled);
+    CHECK(c.regionBrushStrength == 90);
+    CHECK(c.regionBrushLumaMin == 0);
+    CHECK(c.regionBrushExcludeStrength == 100);
+    CHECK(c.regionMaskFile == "global.rhm");
+    CHECK(c.regionMaskRev == 2);
+    CHECK(c.regionFeather == 3);
+    CHECK(c.regions.size() == 1);
+    if (c.regions.size() == 1) {
+        const HdrRegion& r = c.regions[0];
+        CHECK(r.mode == 0);
+        CHECK(r.shape == 0);
+        CHECK_NEAR(r.x, 0.111111, 1e-6);
+        CHECK_NEAR(r.y, 0.122222, 1e-6);
+        CHECK_NEAR(r.w, 0.333333, 1e-6);
+        CHECK_NEAR(r.h, 0.444444, 1e-6);
+        CHECK_NEAR(r.strength, 81.0, 1e-6);
+        CHECK_NEAR(r.lumaMin, 9.0, 1e-6);
+        CHECK(!r.hueEnabled);
+        CHECK_NEAR(r.hueCenter, 180.0, 1e-6);
+        CHECK_NEAR(r.hueRange, 35.0, 1e-6);
+        CHECK(r.temp == 1);
+        CHECK(r.contrast == 2);
+        CHECK(r.saturation == 3);
+    }
+}
+
+static void CheckProfilePayload(const Config& c, const std::string& expectedMask) {
+    CHECK(c.postEnabled);
+    CHECK(c.highlightRolloff == 42);
+    CHECK(c.shadowLift == 17);
+    CHECK(c.vibrance == 23);
+    CHECK(!c.skinProtect);
+    CHECK(c.lutPath == "C:\\wallpapers\\profile-only.cube");
+    CHECK(c.lutStrength == 37);
+    CHECK(c.whiteBalanceTemp == 19);
+    CHECK(c.whiteBalanceTint == -11);
+    CHECK(c.curveEnabled);
+    CHECK_NEAR(c.curvePoints[0], 0.03, 1e-5);
+    CHECK_NEAR(c.curvePoints[1], 0.18, 1e-5);
+    CHECK_NEAR(c.curvePoints[2], 0.47, 1e-5);
+    CHECK_NEAR(c.curvePoints[3], 0.79, 1e-5);
+    CHECK_NEAR(c.curvePoints[4], 0.96, 1e-5);
+    CHECK(c.bloomStrength == 31);
+    CHECK(c.bloomThreshold == 187);
+    CHECK(c.bloomRadius == 77);
+    CHECK(c.regionEnabled);
+    CHECK(c.regionBaseHdr);
+    CHECK(c.regionShowBorder);
+    CHECK(c.regionBrushEnabled);
+    CHECK(c.regionBrushStrength == 121);
+    CHECK(c.regionBrushLumaMin == 38);
+    CHECK(c.regionBrushExcludeStrength == 67);
+    CHECK(c.regionMaskFile == expectedMask);
+    CHECK(c.regionMaskRev == 37);
+    CHECK(c.regionFeather == 5);
+    CHECK(c.regions.size() == 1);
+    if (c.regions.size() == 1) {
+        const HdrRegion& r = c.regions[0];
+        CHECK(r.mode == 0);
+        CHECK(r.shape == 2);
+        CHECK_NEAR(r.x, 0.612345, 1e-6);
+        CHECK_NEAR(r.y, 0.212345, 1e-6);
+        CHECK_NEAR(r.w, 0.312345, 1e-6);
+        CHECK_NEAR(r.h, 0.712345, 1e-6);
+        CHECK_NEAR(r.angle, 12.0, 1e-6);
+        CHECK_NEAR(r.radius, 33.0, 1e-6);
+        CHECK_NEAR(r.feather, 7.0, 1e-6);
+        CHECK_NEAR(r.strength, 123.0, 1e-6);
+        CHECK_NEAR(r.lumaMin, 44.0, 1e-6);
+        CHECK(r.hueEnabled);
+        CHECK_NEAR(r.hueCenter, 123.0, 1e-6);
+        CHECK_NEAR(r.hueRange, 55.0, 1e-6);
+        CHECK(r.temp == 14);
+        CHECK(r.contrast == -9);
+        CHECK(r.saturation == 21);
+    }
+}
+
+static void CheckNoProfileLeak(const std::string& globalJson) {
+    const char* const tokens[] = {
+        "profile-only.cube",
+        "wp_wpA.rhm",
+        "0.612345",
+        "0.712345",
+        "\"regionMaskRev\": 37",
+        "\"bloomRadius\": 77",
+        "\"highlightRolloff\": 42",
+        "\"vibrance\": 23"
+    };
+    for (const char* token : tokens) {
+        CHECK(globalJson.find(token) == std::string::npos);
+    }
+}
+
+// ============================================================ 1. config / wallpaper isolation
+static void TestWallpaperProfileIsolation() {
+    ResetPanelState();
+    ClearAllTestData();
+    const std::string base = MakeBaseGlobalJson();
+    CHECK(WriteTestFile(ConfigPath(), base));
+    const auto beforeMons = ReadMonitorBlockMap(base);
+    CHECK(beforeMons.size() == 3);
+
+    // ---- 1a. Existing wallpaper profile: multi-monitor save.
+    // Only the master hdrEnabled switch may be synchronised; every other field
+    // in config.json (top level and monitors[key]) must stay untouched.
+    g_activeMonKey = "Monitor1";
+    g_multiMon = true;
+    g_wpId = "wpA";
+    g_wpHasProfile = true;
+    g_activeTab = 0;
+    g_cfg = MakeProfileConfig();
+    CHECK(!g_cfg.hdrEnabled);
+    SaveCurrentSettings();
+
+    const std::string afterA = ReadAll(ConfigPath());
+    Config topA;
+    ParseConfigFields(afterA, topA, true);
+    CheckCleanGlobalTop(topA, true);
+    CheckNoProfileLeak(afterA);
+
+    const auto monsA = ReadMonitorBlockMap(afterA);
+    CHECK(monsA.size() == 3);
+    if (beforeMons.size() == 3 && monsA.size() == 3) {
+        CHECK(beforeMons.at("Monitor1") != monsA.at("Monitor1")); // only hdr sync rewrote it
+        CHECK(SameBlock(beforeMons, monsA, "Monitor2"));
+        CHECK(SameBlock(beforeMons, monsA, "Monitor3"));
+    }
+    const auto m1It = monsA.find("Monitor1");
+    CHECK(m1It != monsA.end());
+    if (m1It != monsA.end()) {
+        Config m1 = topA;
+        ParseConfigFields(m1It->second, m1, true);
+        CHECK(!m1.hdrEnabled); // master switch sync is allowed
+        CHECK_NEAR(m1.contrast, 0.530, 1e-9);
+        CHECK(!m1.postEnabled);
+        CHECK_NEAR(m1.vibrance, 4.0, 1e-9); // inherited top-level value, not the profile's 23
+        CHECK(m1.regionEnabled);
+        CHECK(m1.regionMaskFile == "monitor1.rhm"); // not wp_wpA.rhm
+        CHECK(m1.regionMaskRev == 4);
+        CHECK(m1.bloomStrength == 5);
+        CHECK(!m1.regionBrushEnabled);
+        CHECK_NEAR(m1.highlightRolloff, 3.0, 1e-9);
+        CHECK(m1.regions.size() == 1);
+        if (m1.regions.size() == 1) {
+            CHECK_NEAR(m1.regions[0].x, 0.111111, 1e-6); // global region, not 0.612345
+            CHECK_NEAR(m1.regions[0].strength, 81.0, 1e-6);
+        }
+    }
+    {
+        std::string block;
+        const bool found = ProfileBlockFor("wpA", block);
+        CHECK(found);
+        if (found) {
+            Config parsed;
+            ParseConfigFields(block, parsed, false);
+            CheckProfilePayload(parsed, "wp_wpA.rhm");
+        }
+    }
+
+    // ---- 1b. Existing wallpaper profile: single-monitor save path.
+    // The profile master switch may sync the top-level hdrEnabled (the only
+    // allowed global write). Every other global field and every monitor block
+    // must stay clean; Monitor1 already carries the matching hdrEnabled=false.
+    g_multiMon = false;
+    Config singleCfg = MakeProfileConfig();
+    singleCfg.hdrEnabled = false;
+    g_cfg = singleCfg;
+    const std::string beforeB = ReadAll(ConfigPath());
+    SaveCurrentSettings();
+    const std::string afterB = ReadAll(ConfigPath());
+    CHECK(afterB != beforeB);
+    CheckNoProfileLeak(afterB);
+    Config topB;
+    ParseConfigFields(afterB, topB, true);
+    CheckCleanGlobalTop(topB, false);
+    const auto monsB = ReadMonitorBlockMap(afterB);
+    CHECK(monsB.size() == 3);
+    if (monsB.size() == 3) {
+        CHECK(SameBlock(beforeMons, monsB, "Monitor2"));
+        CHECK(SameBlock(beforeMons, monsB, "Monitor3"));
+        CHECK(SameBlock(monsA, monsB, "Monitor1")); // no monitor rewrite needed this time
+    }
+    const auto m1bIt = monsB.find("Monitor1");
+    CHECK(m1bIt != monsB.end());
+    if (m1bIt != monsB.end()) {
+        Config m1b = topB;
+        ParseConfigFields(m1bIt->second, m1b, true);
+        CHECK(!m1b.hdrEnabled);
+        CHECK_NEAR(m1b.contrast, 0.530, 1e-9);
+        CHECK(m1b.regionMaskFile == "monitor1.rhm");
+        CHECK(m1b.regionMaskRev == 4);
+        CHECK(m1b.bloomStrength == 5);
+        CHECK(!m1b.regionBrushEnabled);
+    }
+}
+
+static void TestAutoPromotionToWallpaperProfile() {
+    ResetPanelState();
+    ClearAllTestData();
+    const std::string base = MakeBaseGlobalJson();
+    CHECK(WriteTestFile(ConfigPath(), base));
+
+    g_activeMonKey = "Monitor1";
+    g_multiMon = true;
+    g_activeTab = 2;
+    g_wpId = "123456";
+    g_wpHasProfile = false;
+    Config c = MakeProfileConfig();
+    c.hdrEnabled = true; // equal to the inherited global master switch
+    c.regionMaskFile = "wp_123456.rhm";
+    g_cfg = c;
+    CHECK(!g_wpHasProfile);
+
+    SaveCurrentSettings();
+
+    CHECK(g_wpHasProfile); // auto-promoted by the Tab-2 save
+    CHECK(ReadAll(ConfigPath()) == base); // no global or monitor write happened
+    CHECK(ReadProfilesMap().size() == 1);
+    std::string block;
+    const bool found = ProfileBlockFor("123456", block);
+    CHECK(found);
+    if (found) {
+        Config parsed;
+        ParseConfigFields(block, parsed, false);
+        CheckProfilePayload(parsed, "wp_123456.rhm");
+    }
+}
+
+static void TestMaskIsolationAndLoadUndo() {
+    ResetPanelState();
+    ClearAllTestData();
+    g_activeTab = 2;
+    g_wpId = "wpA";
+    g_wpHasProfile = false;
+    g_cfg = Config();
+    g_cfg.regionMaskFile = "wp_wpA.rhm";
+    CHECK(EnsureMaskFileNameW() == L"wp_wpA.rhm");
+
+    std::vector<uint8_t> bufA(kMaskPixels, 0);
+    std::vector<uint8_t> bufB(kMaskPixels, 0);
+    const size_t total = (size_t)kMaskW * (size_t)kMaskH;
+    for (size_t p = 0; p < total; ++p) {
+        bufA[p * 2] = (uint8_t)((p * 7 + 3) % 256);
+        bufA[p * 2 + 1] = (uint8_t)((p * 5 + 11) % 251);
+        bufB[p * 2] = (uint8_t)((p * 13 + 17) % 251);
+        bufB[p * 2 + 1] = (uint8_t)((p * 11 + 7) % 256);
+    }
+    CHECK(bufA != bufB);
+
+    CHECK(WriteMaskAndCommit(bufA, true));
+    CHECK(g_wpHasProfile); // Tab-2 edit was auto-promoted and saved with its own mask
+    const std::wstring maskA = MaskDir() + L"\\wp_wpA.rhm";
+    const std::wstring maskB = MaskDir() + L"\\wp_wpB.rhm";
+    std::vector<uint8_t> diskA;
+    CHECK(ReadMaskFile(maskA, diskA));
+    CHECK(diskA == bufA);
+
+    // Simulate switching wallpaper while the old mask basename is still in
+    // memory. The mask name must follow the new wallpaper immediately.
+    g_wpId = "wpB";
+    g_wpHasProfile = false;
+    g_cfg.regionMaskFile = "wp_wpA.rhm";
+    g_activeTab = 2;
+    CHECK(EnsureMaskFileNameW() == L"wp_wpB.rhm");
+    CHECK(g_cfg.regionMaskFile == "wp_wpB.rhm");
+    CHECK(WriteMaskAndCommit(bufB, true));
+
+    // Writing wallpaper B must not overwrite wallpaper A's mask.
+    std::vector<uint8_t> diskB;
+    CHECK(ReadMaskFile(maskB, diskB));
+    CHECK(diskB == bufB);
+    CHECK(ReadMaskFile(maskA, diskA));
+    CHECK(diskA == bufA);
+    const auto profiles = ReadProfilesMap();
+    CHECK(profiles.size() == 2);
+    CHECK(profiles.find("wpA") != profiles.end());
+    CHECK(profiles.find("wpB") != profiles.end());
+
+    // The independent-profile branch must also force the per-wallpaper name
+    // even when the editor is not on Tab 2.
+    g_activeTab = 0;
+    g_wpHasProfile = true;
+    g_wpId = "wpC";
+    g_cfg.regionMaskFile = "wp_wpA.rhm";
+    CHECK(EnsureMaskFileNameW() == L"wp_wpC.rhm");
+    CHECK(g_cfg.regionMaskFile == "wp_wpC.rhm");
+
+    // Loading another wallpaper must discard the old canvas undo history.
+    g_activeTab = 2;
+    g_wpId = "wpA";
+    g_wpHasProfile = true;
+    g_activeMonKey.clear();
+    g_activeRegion = 2;
+    g_brushLoadedFile = L"wp_wpA.rhm";
+    g_canvasMaskUndo.clear();
+    g_canvasMaskUndo.push_back(bufA);
+    g_canvasMaskUndo.push_back(bufB);
+    CHECK(g_canvasMaskUndo.size() == 2);
+    LoadConfigForCurrentWallpaper();
+    CHECK(g_canvasMaskUndo.empty());
+    CHECK(g_activeRegion == 0);
+    CHECK(g_brushLoadedFile.empty());
+    CHECK(g_wpHasProfile);
+    CHECK(g_cfg.regionMaskFile == "wp_wpA.rhm");
+}
+
+// ============================================================ 2. multi-monitor partial overrides
+static void TestMultiMonitorPartialOverridePreserved() {
+    ResetPanelState();
+    ClearAllTestData();
+    const std::string base = MakeBaseGlobalJson();
+    CHECK(WriteTestFile(ConfigPath(), base));
+    const auto beforeMons = ReadMonitorBlockMap(base);
+    CHECK(beforeMons.size() == 3);
+    if (beforeMons.size() == 3) {
+        CHECK(beforeMons.at("Monitor2") == "{\"contrast\": 0.678, \"vibrance\": 12}");
+    }
+
+    g_activeMonKey = "Monitor1";
+    g_multiMon = true;
+    g_wpId.clear();
+    g_wpHasProfile = false;
+    g_activeTab = 0;
+    LoadConfigForCurrentWallpaper();
+    CHECK_NEAR(g_cfg.contrast, 0.530, 1e-9);
+    CHECK_NEAR(g_cfg.vibrance, 4.0, 1e-9);
+    CHECK(g_cfg.regionMaskFile == "monitor1.rhm");
+    CHECK(g_cfg.regionMaskRev == 4);
+
+    g_cfg.contrast = 0.61;
+    g_cfg.postEnabled = true;
+    SaveCurrentSettings();
+
+    const std::string after = ReadAll(ConfigPath());
+    const auto afterMons = ReadMonitorBlockMap(after);
+    CHECK(afterMons.size() == 3);
+    if (afterMons.size() == 3) {
+        CHECK(SameBlock(beforeMons, afterMons, "Monitor2"));
+        CHECK(SameBlock(beforeMons, afterMons, "Monitor3"));
+        CHECK(beforeMons.count("Monitor1") && afterMons.count("Monitor1"));
+        CHECK(beforeMons.at("Monitor1") != afterMons.at("Monitor1"));
+    }
+
+    Config top;
+    ParseConfigFields(after, top, true);
+    CheckCleanGlobalTop(top, true);
+    {
+        const auto it = afterMons.find("Monitor1");
+        CHECK(it != afterMons.end());
+        if (it != afterMons.end()) {
+            Config m1 = top;
+            ParseConfigFields(it->second, m1, true);
+            CHECK_NEAR(m1.contrast, 0.61, 1e-9);
+            CHECK(m1.postEnabled);
+            CHECK_NEAR(m1.vibrance, 4.0, 1e-9);
+            CHECK(m1.regionMaskFile == "monitor1.rhm");
+            CHECK(m1.regionMaskRev == 4);
+            CHECK(m1.bloomStrength == 5);
+        }
+    }
+
+    // Monitor2 only overrides contrast+vibrance. All other fields must still
+    // inherit the top-level defaults rather than a fully expanded block or
+    // Monitor1's saved values.
+    g_activeMonKey = "Monitor2";
+    LoadConfigForCurrentWallpaper();
+    CHECK_NEAR(g_cfg.contrast, 0.678, 1e-9);
+    CHECK(g_cfg.vibrance == 12);
+    CHECK(g_cfg.highlightRolloff == 3);
+    CHECK(g_cfg.bloomStrength == 0);
+    CHECK(!g_cfg.postEnabled);
+    CHECK(g_cfg.regionMaskFile == "global.rhm");
+    CHECK(g_cfg.regionMaskRev == 2);
+
+    // Monitor3 overrides a nested region block; it must also survive intact.
+    g_activeMonKey = "Monitor3";
+    LoadConfigForCurrentWallpaper();
+    CHECK_NEAR(g_cfg.contrast, 0.510, 1e-9);
+    CHECK(g_cfg.vibrance == 4);
+    CHECK(g_cfg.regionEnabled);
+    CHECK(g_cfg.regionMaskFile == "monitor3.rhm");
+    CHECK(g_cfg.regionMaskRev == 9);
+    CHECK(g_cfg.regions.size() == 1);
+    if (g_cfg.regions.size() == 1) {
+        const HdrRegion& r = g_cfg.regions[0];
+        CHECK(r.mode == 1);
+        CHECK(r.shape == 0);
+        CHECK_NEAR(r.x, 0.2, 1e-6);
+        CHECK_NEAR(r.y, 0.2, 1e-6);
+        CHECK_NEAR(r.w, 0.3, 1e-6);
+        CHECK_NEAR(r.h, 0.3, 1e-6);
+        CHECK_NEAR(r.strength, 70.0, 1e-6);
+        CHECK_NEAR(r.feather, 4.0, 1e-6);
+    }
+}
+
+// ============================================================ 3. eyedropper + magic wand
+static size_t MaskOffset(int x, int y) {
+    return ((size_t)y * (size_t)kMaskW + (size_t)x) * 2;
+}
+
+static std::vector<uint8_t> MaskFilled(uint8_t r, uint8_t g) {
+    std::vector<uint8_t> mask(kMaskPixels, 0);
+    for (size_t i = 0; i < kMaskPixels; i += 2) {
+        mask[i] = r;
+        mask[i + 1] = g;
+    }
+    return mask;
+}
+
+static Bitmap* MakeWandFixtureBitmap() {
+    std::vector<uint32_t> pixels((size_t)kMaskW * (size_t)kMaskH, 0);
+    auto fillRect = [&](int x0, int x1, uint8_t r, uint8_t g, uint8_t b) {
+        const uint32_t argb = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+        for (int y = 0; y < kMaskH; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                pixels[(size_t)y * (size_t)kMaskW + (size_t)x] = argb;
+            }
+        }
+    };
+    // A (left) + near-A (tolerance match) + far barrier + a disconnected A block.
+    fillRect(0, 180, 204, 60, 60);
+    fillRect(180, 260, 212, 64, 62);
+    fillRect(260, 320, 60, 170, 220);
+    fillRect(320, 512, 204, 60, 60);
+
+    Bitmap* bmp = new Bitmap(kMaskW, kMaskH, PixelFormat32bppARGB);
+    if (!bmp || bmp->GetLastStatus() != Ok) {
+        delete bmp;
+        return nullptr;
+    }
+    Rect rc(0, 0, kMaskW, kMaskH);
+    BitmapData bd{};
+    if (bmp->LockBits(&rc, ImageLockModeWrite, PixelFormat32bppARGB, &bd) != Ok) {
+        delete bmp;
+        return nullptr;
+    }
+    for (int y = 0; y < kMaskH; ++y) {
+        uint32_t* row = (uint32_t*)((uint8_t*)bd.Scan0 + (size_t)y * (size_t)bd.Stride);
+        std::memcpy(row, &pixels[(size_t)y * (size_t)kMaskW], (size_t)kMaskW * sizeof(uint32_t));
+    }
+    bmp->UnlockBits(&bd);
+    return bmp;
+}
+
+static Bitmap* MakeEyedropperFixtureBitmap() {
+    Bitmap* bmp = new Bitmap(4, 4, PixelFormat32bppARGB);
+    if (!bmp || bmp->GetLastStatus() != Ok) {
+        delete bmp;
+        return nullptr;
+    }
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            const Color c = (x == 1 && y == 1) ? Color(255, 100, 110, 120)
+                                               : Color(255, 10, 20, 30);
+            bmp->SetPixel(x, y, c);
+        }
+    }
+    return bmp;
+}
+
+static void TestEyedropperAndMagicWand() {
+    // Primary + secondary hues.
+    double sat = 0.0;
+    CHECK_NEAR(RgbToHueDeg(255, 0, 0, &sat), 0.0, 1e-9);
+    CHECK_NEAR(sat, 1.0, 1e-9);
+    CHECK_NEAR(RgbToHueDeg(0, 255, 0), 120.0, 1e-9);
+    CHECK_NEAR(RgbToHueDeg(0, 0, 255), 240.0, 1e-9);
+    CHECK_NEAR(RgbToHueDeg(0, 255, 255), 180.0, 1e-9);
+    CHECK_NEAR(RgbToHueDeg(255, 255, 0), 60.0, 1e-9);
+    CHECK_NEAR(RgbToHueDeg(255, 0, 255), 300.0, 1e-9);
+    CHECK_NEAR(RgbToHueDeg(128, 128, 128, &sat), 0.0, 1e-9);
+    CHECK_NEAR(sat, 0.0, 1e-9);
+    CHECK_NEAR(RgbToHueDeg(0, 0, 0, &sat), 0.0, 1e-9);
+    CHECK_NEAR(sat, 0.0, 1e-9);
+
+    // 3x3 average with clamping.
+    {
+        Bitmap* ave = MakeEyedropperFixtureBitmap();
+        CHECK(ave != nullptr);
+        if (ave) {
+            uint8_t r = 0, g = 0, b = 0;
+            CHECK(SampleBitmapAvgRgb(ave, 0.5, 0.5, r, g, b));
+            CHECK(r == 20 && g == 30 && b == 40);
+            r = g = b = 0;
+            CHECK(SampleBitmapAvgRgb(ave, 1.0, 1.0, r, g, b));
+            CHECK(r == 10 && g == 20 && b == 30);
+            r = g = b = 0;
+            CHECK(SampleBitmapAvgRgb(ave, -100.0, -100.0, r, g, b));
+            CHECK(r == 20 && g == 30 && b == 40);
+            CHECK(!SampleBitmapAvgRgb(nullptr, 0.5, 0.5, r, g, b));
+            delete ave;
+        }
+    }
+
+    Bitmap* bmp = MakeWandFixtureBitmap();
+    CHECK(bmp != nullptr);
+    if (!bmp) return;
+
+    // ---- contiguous selection, tolerance 5, target R (HDR 点亮)
+    std::vector<uint8_t> mContig = MaskFilled(20, 190);
+    const int affectedContig = ApplyMagicWandOnBitmap(bmp, mContig, 0.10, 0.50, 0, 5, true, 0);
+    CHECK(affectedContig > 0);
+    CHECK(mContig[MaskOffset(51, 144) + 0] == 255);
+    CHECK(mContig[MaskOffset(51, 144) + 1] == 0);
+    CHECK(mContig[MaskOffset(220, 144) + 0] == 255); // near-A is inside tolerance, connected
+    CHECK(mContig[MaskOffset(290, 144) + 0] == 20);  // far barrier rejected by tolerance
+    CHECK(mContig[MaskOffset(290, 144) + 1] == 190);
+    CHECK(mContig[MaskOffset(400, 144) + 0] == 20);  // remote same-colour block is disconnected
+    CHECK(mContig[MaskOffset(400, 144) + 1] == 190);
+
+    // Invalid mask size is rejected without touching the buffer.
+    std::vector<uint8_t> wrongMask(16, 7);
+    CHECK(ApplyMagicWandOnBitmap(bmp, wrongMask, 0.10, 0.50, 0, 5, true, 0) == 0);
+    CHECK(wrongMask.size() == 16 && wrongMask[0] == 7);
+
+    // ---- same-colour full-image selection, target G (SDR 排除)
+    std::vector<uint8_t> mGlobal = MaskFilled(190, 20);
+    const int affectedGlobal = ApplyMagicWandOnBitmap(bmp, mGlobal, 0.10, 0.50, 1, 5, false, 0);
+    CHECK(affectedGlobal > affectedContig);
+    CHECK(mGlobal[MaskOffset(51, 144) + 1] == 255);
+    CHECK(mGlobal[MaskOffset(51, 144) + 0] == 0);
+    CHECK(mGlobal[MaskOffset(400, 144) + 1] == 255); // remote same-colour block selected
+    CHECK(mGlobal[MaskOffset(400, 144) + 0] == 0);
+    CHECK(mGlobal[MaskOffset(290, 144) + 0] == 190); // barrier still excluded
+    CHECK(mGlobal[MaskOffset(290, 144) + 1] == 20);
+
+    // ---- soft edge feathering passes
+    std::vector<uint8_t> mFeather = MaskFilled(20, 190);
+    const int affectedFeather = ApplyMagicWandOnBitmap(bmp, mFeather, 0.10, 0.50, 0, 5, true, 4);
+    CHECK(affectedFeather > affectedContig);
+    bool sawSoftEdge = false;
+    for (int x = 258; x <= 266; ++x) {
+        const uint8_t rv = mFeather[MaskOffset(x, 144) + 0];
+        if (rv > 20 && rv < 255) sawSoftEdge = true;
+    }
+    CHECK(sawSoftEdge);
+    CHECK(mFeather[MaskOffset(290, 144) + 0] == 20); // interior of barrier remains untouched
+    CHECK(mFeather[MaskOffset(400, 144) + 0] == 20);
+
+    // ---- raised tolerance lets the BFS cross the formerly rejected barrier
+    std::vector<uint8_t> mHighTol = MaskFilled(20, 190);
+    const int affectedHighTol = ApplyMagicWandOnBitmap(bmp, mHighTol, 0.10, 0.50, 0, 60, true, 0);
+    CHECK(affectedHighTol > affectedContig);
+    CHECK(mHighTol[MaskOffset(290, 144) + 0] > 20);  // barrier passes the wider tolerance
+    CHECK(mHighTol[MaskOffset(400, 144) + 0] == 255); // now reachable through the barrier
+
+    delete bmp;
+}
+
+// ============================================================ 4. 5-point curve consistency
+static void CheckCurveMatchesLut(const double pts[5], const char* name) {
+    float f[5];
+    for (int i = 0; i < 5; ++i) f[i] = (float)pts[i];
+    float lut[256];
+    rtxhdr::BakeCurveLut(f, lut);
+
+    int firstBad = -1;
+    double firstActual = 0.0;
+    for (int k = 0; k < 256; ++k) {
+        const double actual = EvalCurve(pts, (double)k / 255.0);
+        if (actual != (double)lut[k]) {
+            firstBad = k;
+            firstActual = actual;
+            break;
+        }
+    }
+    ++g_checks;
+    if (firstBad >= 0) {
+        ++g_failures;
+        std::printf("  FAIL curve %s: sample %d EvalCurve=%.9g BakeCurveLut=%.9g\n",
+                    name, firstBad, firstActual, (double)lut[firstBad]);
+    }
+}
+
+static void TestCurveConsistency() {
+    for (int i = 0; i < 4; ++i) {
+        static const char* const names[4] = { "preset-identity", "preset-cinemaS", "preset-soft", "preset-night" };
+        CheckCurveMatchesLut(kCurvePreset[i], names[i]);
+    }
+    const double extra[][5] = {
+        { 0.0, 0.10, 0.50, 0.90, 1.0 },   // S-curve
+        { 0.0, 0.50, 0.50, 0.50, 1.0 },   // flat mid section
+        { 0.0, 0.0, 0.0, 0.50, 1.0 },     // crushed shadows
+        { 0.0, 0.20, 0.20, 0.20, 1.0 },   // long plateau
+        { 0.10, 0.40, 0.90, 0.95, 1.0 },  // bright lift
+        { 1.0, 1.0, 1.0, 1.0, 1.0 },      // all white
+        { 0.0, 0.0, 0.0, 0.0, 0.0 }       // all black
+    };
+    for (size_t i = 0; i < sizeof(extra) / sizeof(extra[0]); ++i) {
+        CheckCurveMatchesLut(extra[i], "extra");
+    }
+
+    // Dirty input must normalise identically on both sides of the shared spline.
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double dirty[5] = { 0.0, qnan, 0.50, 2.0, 0.75 };
+    CheckCurveMatchesLut(dirty, "dirty-nan-clamp");
+
+    const double identity[5] = { 0.0, 0.25, 0.50, 0.75, 1.0 };
+    float identityF[5] = { 0.0f, 0.25f, 0.50f, 0.75f, 1.0f };
+    float identityLut[256];
+    rtxhdr::BakeCurveLut(identityF, identityLut);
+    CHECK(EvalCurve(identity, -0.5) == (double)identityLut[0]);
+    CHECK(EvalCurve(identity, 1.5) == (double)identityLut[255]);
+    CHECK(EvalCurve(identity, qnan) == (double)identityLut[0]);
+}
+
+// ============================================================ 5. offscreen rendering stability
+static void InitRenderFixture() {
+    ResetPanelState();
+    g_cfg = Config();
+    g_cfg.postEnabled = true;
+    g_cfg.highlightRolloff = 25;
+    g_cfg.shadowLift = 8;
+    g_cfg.vibrance = 14;
+    g_cfg.skinProtect = true;
+    g_cfg.lutPath = "C:\\test\\demo.cube";
+    g_cfg.lutStrength = 65;
+    g_cfg.whiteBalanceTemp = 17;
+    g_cfg.whiteBalanceTint = -9;
+    g_cfg.curveEnabled = true;
+    const double cp[5] = { 0.0, 0.20, 0.46, 0.80, 1.0 };
+    for (int i = 0; i < 5; ++i) g_cfg.curvePoints[i] = cp[i];
+    g_cfg.bloomStrength = 27;
+    g_cfg.bloomThreshold = 175;
+    g_cfg.bloomRadius = 64;
+
+    g_cfg.regionEnabled = true;
+    g_cfg.regionBaseHdr = false;
+    g_cfg.regionShowBorder = true;
+    g_cfg.regionBrushEnabled = true;
+    g_cfg.regionBrushStrength = 110;
+    g_cfg.regionBrushLumaMin = 20;
+    g_cfg.regionBrushExcludeStrength = 75;
+    g_cfg.regionMaskFile = "wp_render.rhm";
+    g_cfg.regionMaskRev = 11;
+    g_cfg.regionFeather = 4;
+    g_cfg.regions.clear();
+
+    HdrRegion rect;
+    rect.mode = 0;
+    rect.shape = 0;
+    rect.x = 0.05;
+    rect.y = 0.08;
+    rect.w = 0.40;
+    rect.h = 0.35;
+    rect.angle = -12.0;
+    rect.radius = 18.0;
+    rect.feather = 5.0;
+    rect.strength = 110.0;
+    rect.lumaMin = 20.0;
+    rect.hueEnabled = true;
+    rect.hueCenter = 120.0;
+    rect.hueRange = 40.0;
+    rect.temp = 8;
+    rect.contrast = 5;
+    rect.saturation = -7;
+    g_cfg.regions.push_back(rect);
+
+    HdrRegion ellipse;
+    ellipse.mode = 1;
+    ellipse.shape = 1;
+    ellipse.x = 0.55;
+    ellipse.y = 0.12;
+    ellipse.w = 0.30;
+    ellipse.h = 0.40;
+    ellipse.angle = 25.0;
+    ellipse.feather = 8.0;
+    ellipse.strength = 70.0;
+    ellipse.temp = -5;
+    ellipse.contrast = -3;
+    ellipse.saturation = 6;
+    g_cfg.regions.push_back(ellipse);
+
+    HdrRegion grad;
+    grad.mode = 2;
+    grad.shape = 2;
+    grad.x = 0.5;
+    grad.y = 0.0;
+    grad.w = 0.5;
+    grad.h = 0.65;
+    grad.feather = 6.0;
+    grad.strength = 55.0;
+    g_cfg.regions.push_back(grad);
+
+    HdrRegion poly;
+    poly.mode = 0;
+    poly.shape = 3;
+    poly.x = 0.20;
+    poly.y = 0.55;
+    poly.w = 0.34;
+    poly.h = 0.30;
+    poly.feather = 4.0;
+    poly.strength = 125.0;
+    poly.lumaMin = 30.0;
+    poly.pts.push_back(PtNorm(0.22, 0.58));
+    poly.pts.push_back(PtNorm(0.48, 0.55));
+    poly.pts.push_back(PtNorm(0.52, 0.82));
+    poly.pts.push_back(PtNorm(0.25, 0.85));
+    g_cfg.regions.push_back(poly);
+    NormalizeRegions(g_cfg.regions);
+
+    g_wpId = "render";
+    g_wpTitle = L"离线渲染回归测试壁纸";
+    g_wpPreviewPath.clear();
+    g_wpHdrOn = true;
+    g_wpHasProfile = true;
+    g_installOk = true;
+    g_activeMonKey = "Monitor1";
+    g_multiMon = false;
+    g_monitors.clear();
+    g_showCanvasBg = true;
+    g_activeTab = 2;
+    g_postSubTab = 0;
+    g_inspSubTab = 0;
+    g_regionTool = TOOL_SELECT;
+    g_brushMode = 0;
+    g_brushRadius = 36;
+    g_brushFeather = 55;
+    g_activeRegion = 0;
+
+    g_brushMask.assign(kMaskPixels, 0);
+    for (int y = 20; y < 268; ++y) {
+        for (int x = 20; x < 492; ++x) {
+            const size_t o = MaskOffset(x, y);
+            g_brushMask[o] = (uint8_t)((x * 255) / kMaskW);
+            g_brushMask[o + 1] = (uint8_t)((y * 255) / kMaskH);
+        }
+    }
+    const std::wstring maskPath = MaskDir() + L"\\wp_render.rhm";
+    CHECK(WriteMaskFileAtomic(maskPath, g_brushMask));
+    g_brushLoadedFile.clear();
+    CHECK(g_cfg.regions.size() == 4);
+}
+
+static void PrepareRenderCase(int slot, int iteration) {
+    g_animActive = false;
+    g_dpi = 96;
+    g_hover = CTL_NONE;
+    g_drag = CTL_NONE;
+    g_canvasHoverCode = -1;
+    g_canvasMode = CD_NONE;
+    g_canvasMouseIn = false;
+    g_eyedropperActive = false;
+    g_postSubTab = 0;
+    g_inspSubTab = 0;
+    g_regionTool = TOOL_SELECT;
+    g_brushMode = 0;
+    g_inspTab = 0;
+    g_activeRegion = 0;
+
+    if (slot == 0) {
+        g_activeTab = 0;
+    } else if (slot == 1) {
+        g_activeTab = 1;
+        g_postSubTab = 0;
+    } else if (slot == 2) {
+        g_activeTab = 1;
+        g_postSubTab = 1; // 专业光影: curve editor + white balance + bloom
+    } else if (slot == 3) {
+        g_activeTab = 2;
+        g_regionTool = TOOL_WAND;
+        g_inspTab = 3;
+        g_inspSubTab = 0;
+        g_wandContiguous = (iteration % 2 == 0);
+        g_canvasMaskUndo.clear();
+        g_canvasMaskUndo.push_back(g_brushMask);
+    } else if (slot >= 4 && slot <= 6) {
+        g_activeTab = 2;
+        g_brushMode = slot - 4; // 0 点亮笔, 1 排除笔, 2 橡皮
+        g_regionTool = TOOL_BRUSH_HDR + g_brushMode;
+        g_inspTab = 3;
+        g_inspSubTab = 0;
+        g_canvasMouseIn = true;
+        g_canvasMouseLx = g_R.regionCanvas.x + g_R.regionCanvas.w * 0.45f;
+        g_canvasMouseLy = g_R.regionCanvas.y + g_R.regionCanvas.h * 0.55f;
+    } else if (slot == 7) {
+        g_activeTab = 2;
+        g_regionTool = TOOL_RECT;
+        g_inspSubTab = 0;
+        g_activeRegion = 0;
+    } else if (slot == 8) {
+        g_activeTab = 2;
+        g_regionTool = TOOL_SELECT;
+        g_inspSubTab = 1; // 局部调色; cycle through ellipse / gradient / polygon layers
+        g_activeRegion = 1 + (iteration % 3);
+    } else {
+        g_activeTab = 2;
+        g_regionTool = TOOL_POLYGON;
+        g_inspSubTab = 0;
+        g_activeRegion = 3;
+    }
+}
+
+static void TestOffscreenRenderStability() {
+    InitRenderFixture();
+    if (g_cfg.regions.size() != 4) return;
+
+    HDC screenDc = GetDC(nullptr);
+    CHECK(screenDc != nullptr);
+    if (!screenDc) return;
+    HDC dstDc = CreateCompatibleDC(screenDc);
+    HBITMAP dstBmp = CreateCompatibleBitmap(screenDc, LOGICAL_W_WIDE, LOGICAL_H);
+    ReleaseDC(nullptr, screenDc);
+    CHECK(dstDc != nullptr && dstBmp != nullptr);
+    if (!dstDc || !dstBmp) {
+        if (dstBmp) DeleteObject(dstBmp);
+        if (dstDc) DeleteDC(dstDc);
+        return;
+    }
+    HGDIOBJ oldBmp = SelectObject(dstDc, dstBmp);
+    CHECK(oldBmp != nullptr && oldBmp != HGDI_ERROR);
+
+    // Warm up GDI+/GDI caches and every layout branch before measuring handles.
+    for (int i = 0; i < 10; ++i) {
+        PrepareRenderCase(i, i);
+        RenderPanelToDC(dstDc, CurrentLogicalW(), LogicalH());
+    }
+    const COLORREF corner = GetPixel(dstDc, 4, 4);
+    CHECK(corner != CLR_INVALID);
+
+    GdiFlush();
+    const DWORD gdiBefore = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    const DWORD userBefore = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+
+    for (int i = 0; i < 200; ++i) {
+        PrepareRenderCase(i % 10, i / 10);
+        RenderPanelToDC(dstDc, CurrentLogicalW(), LogicalH());
+    }
+
+    GdiFlush();
+    const DWORD gdiAfter = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    const DWORD userAfter = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+    if (gdiAfter != gdiBefore || userAfter != userBefore) {
+        std::printf("  GDI handles %lu -> %lu, USER handles %lu -> %lu\n",
+                    (unsigned long)gdiBefore, (unsigned long)gdiAfter,
+                    (unsigned long)userBefore, (unsigned long)userAfter);
+    }
+    CHECK(gdiAfter == gdiBefore);
+    CHECK(userAfter == userBefore);
+
+    SelectObject(dstDc, oldBmp);
+    DeleteObject(dstBmp);
+    DeleteDC(dstDc);
+}
+
+// ============================================================ main
+int main() {
+    std::printf("RTX HDR panel regression tests (isolated temporary data directory)\n");
+    if (!SetupIsolatedDataDir()) {
+        std::printf("FATAL: could not create an isolated LOCALAPPDATA test directory\n");
+        return 1;
+    }
+
+    GdiplusStartupInput gsi;
+    ULONG_PTR gdipToken = 0;
+    const Status gdipStatus = GdiplusStartup(&gdipToken, &gsi, nullptr);
+    CHECK(gdipStatus == Ok);
+
+    if (gdipStatus == Ok) {
+        std::printf("[1/5] config/profile/global isolation + wallpaper mask switching\n");
+        TestWallpaperProfileIsolation();
+        TestAutoPromotionToWallpaperProfile();
+        TestMaskIsolationAndLoadUndo();
+        std::printf("[2/5] multi-monitor partial override preservation\n");
+        TestMultiMonitorPartialOverridePreserved();
+        std::printf("[3/5] eyedropper + magic wand (connectivity/tolerance/feather/channels)\n");
+        TestEyedropperAndMagicWand();
+        std::printf("[4/5] 5-point curve consistency (all 256 samples)\n");
+        TestCurveConsistency();
+        std::printf("[5/5] offscreen rendering (200 iterations, GDI/USER handles)\n");
+        TestOffscreenRenderStability();
+    }
+
+    if (gdipStatus == Ok) GdiplusShutdown(gdipToken);
+    RestoreLocalAppDataEnv();
+    const bool cleaned = RemoveDirTree(g_tempRoot);
+    CHECK(cleaned);
+    g_tempRoot.clear();
+
+    std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+}
