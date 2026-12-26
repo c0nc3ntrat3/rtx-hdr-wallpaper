@@ -327,6 +327,16 @@ private:
 };
 
 bool ParseJson(const std::string& text, JVal& out) {
+    if (text.size() >= 3 &&
+        (unsigned char)text[0] == 0xEF &&
+        (unsigned char)text[1] == 0xBB &&
+        (unsigned char)text[2] == 0xBF) {
+        // JReader holds a const std::string&; keep the stripped string alive
+        // until parsing finishes instead of binding to a temporary.
+        std::string stripped = text.substr(3);
+        JReader r(stripped);
+        return r.Parse(out);
+    }
     JReader r(text);
     return r.Parse(out);
 }

@@ -1,0 +1,684 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BrushToolState,
+  Config,
+  HdrRegion,
+  HostState,
+  MASK_RAW_BYTES,
+  MaskCreateKind,
+  MaskEditTarget,
+  MAX_REGIONS,
+  StudioInspectorTab,
+  ThemeMode,
+  WandToolState,
+} from './types';
+import {
+  apiUrl,
+  BridgeEvent,
+  createMockState,
+  encodeMaskBase64,
+  fetchLutText,
+  fetchMaskBinary,
+  isWebViewHost,
+  sendBridge,
+  subscribeBridge,
+} from './lib/bridge';
+import {
+  clamp,
+  createDefaultRegion,
+  defaultDiamondPts,
+  maskHasInk,
+  parseCubeLut,
+  ParsedCubeLut,
+} from './lib/hdrMath';
+import { CompactView } from './components/CompactView';
+import { ShareCodeModal } from './components/ShareCodeModal';
+import { StudioView } from './components/StudioView';
+
+const MAX_UNDO = 50;
+
+function cloneConfig(c: Config): Config {
+  return {
+    ...c,
+    curvePoints: [...c.curvePoints] as [number, number, number, number, number],
+    regions: c.regions.map((r) => ({ ...r, pts: r.pts ? r.pts.map((p) => ({ ...p })) : [] })),
+  };
+}
+
+export const App: React.FC = () => {
+  const [state, setState] = useState<HostState>(() => createMockState());
+  const [maskBuf, setMaskBuf] = useState<Uint8Array>(() => new Uint8Array(MASK_RAW_BYTES));
+  const [maskRevision, setMaskRevision] = useState(0);
+  const [parsedLut, setParsedLut] = useState<ParsedCubeLut | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const [inspectorTab, setInspectorTab] = useState<StudioInspectorTab>('grade');
+  const [maskTarget, setMaskTarget] = useState<MaskEditTarget>('none');
+  const [activeRegionIdx, setActiveRegionIdx] = useState(0);
+  const [eyedropperActive, setEyedropperActive] = useState(false);
+  const [compareOriginal, setCompareOriginal] = useState(false);
+  const [showRedOverlay, setShowRedOverlay] = useState(false);
+  const [shareModalOpen, setShareModalOpen] = useState(false);
+
+  const [brushTool, setBrushTool] = useState<BrushToolState>({
+    mode: 0,
+    radius: 22,
+    feather: 0.55,
+  });
+  const [wandTool, setWandTool] = useState<WandToolState>({
+    target: 0,
+    tolerance: 22,
+    contiguous: true,
+    feather: 2,
+  });
+
+  // 50-step Undo / Redo stack for Config
+  const undoStackRef = useRef<Config[]>([]);
+  const redoStackRef = useRef<Config[]>([]);
+  const [undoMeta, setUndoMeta] = useState({ canUndo: false, canRedo: false });
+  const dragSnapshotRef = useRef<Config | null>(null);
+  const liveSaveTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const comparePrevHdrRef = useRef<boolean | null>(null);
+  const stateRef = useRef(state);
+  stateRef.current = state;
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2600);
+  }, []);
+
+  const syncUndoMeta = useCallback(() => {
+    setUndoMeta({
+      canUndo: undoStackRef.current.length > 0,
+      canRedo: redoStackRef.current.length > 0,
+    });
+  }, []);
+
+  const pushUndoSnapshot = useCallback(
+    (snap: Config) => {
+      undoStackRef.current.push(cloneConfig(snap));
+      if (undoStackRef.current.length > MAX_UNDO) undoStackRef.current.shift();
+      redoStackRef.current = [];
+      syncUndoMeta();
+    },
+    [syncUndoMeta]
+  );
+
+  // Subscribe to native C++ WebView2 host messages
+  useEffect(() => {
+    const unsub = subscribeBridge((ev: BridgeEvent) => {
+      if (ev.type === 'state') {
+        setState(ev);
+      } else if (ev.type === 'toast') {
+        showToast(ev.message);
+      } else if (ev.type === 'themeChanged') {
+        setState((prev) => ({
+          ...prev,
+          systemDark: ev.systemDark,
+          uiPrefs: {
+            ...prev.uiPrefs,
+            theme:
+              ev.theme === 'dark' || ev.theme === 'light' || ev.theme === 'system'
+                ? ev.theme
+                : prev.uiPrefs.theme,
+          },
+        }));
+      } else if (ev.type === 'overlayClosed') {
+        if (ev.message) showToast(ev.message);
+      } else if (ev.type === 'error') {
+        showToast(`错误：${ev.error}`);
+      }
+    });
+    sendBridge('ready');
+    return unsub;
+  }, [showToast]);
+
+  // Fetch RG8 brush mask whenever host maskRev changes
+  useEffect(() => {
+    let cancelled = false;
+    fetchMaskBinary(state.maskRev).then((buf) => {
+      if (!cancelled) {
+        setMaskBuf(buf);
+        setMaskRevision((r) => r + 1);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [state.maskRev, state.wallpaper.id]);
+
+  // Fetch and parse .cube 3D LUT when lutPath changes
+  useEffect(() => {
+    let cancelled = false;
+    if (!state.config.lutPath) {
+      setParsedLut(null);
+      return;
+    }
+    fetchLutText(state.config.lutPath).then((text) => {
+      if (!cancelled) {
+        setParsedLut(text ? parseCubeLut(text) : null);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [state.config.lutPath]);
+
+  // Keep activeRegionIdx within bounds
+  useEffect(() => {
+    if (state.config.regions.length === 0) {
+      if (maskTarget === 'layer') setMaskTarget('none');
+      setActiveRegionIdx(-1);
+    } else if (activeRegionIdx < 0 || activeRegionIdx >= state.config.regions.length) {
+      setActiveRegionIdx(state.config.regions.length - 1);
+    }
+  }, [state.config.regions.length, activeRegionIdx, maskTarget]);
+
+  // Ghost Drag native window alpha
+  const handleDragStateChange = useCallback((dragging: boolean) => {
+    if (dragging) {
+      if (!dragSnapshotRef.current) {
+        dragSnapshotRef.current = cloneConfig(stateRef.current.config);
+      }
+      if (stateRef.current.uiPrefs.ghostDrag) {
+        sendBridge('setGhostAlpha', { active: true, alpha: 84 });
+      }
+    } else {
+      sendBridge('setGhostAlpha', { active: false, alpha: 255 });
+    }
+  }, []);
+
+  // Core config update with throttled live write + clean Undo snapshot on commit
+  const patchConfig = useCallback(
+    (patch: Partial<Config>, opts?: { commit?: boolean; saveToWallpaper?: boolean }) => {
+      const commit = Boolean(opts?.commit);
+      const saveToWallpaper = opts?.saveToWallpaper ?? stateRef.current.wallpaper.hasProfile;
+      const beforeSnap = dragSnapshotRef.current ?? stateRef.current.config;
+
+      const nextCfg: Config = { ...stateRef.current.config, ...patch };
+      setState((prev) => ({
+        ...prev,
+        wallpaper: {
+          ...prev.wallpaper,
+          hasProfile: saveToWallpaper && prev.wallpaper.id ? true : prev.wallpaper.hasProfile,
+        },
+        config: nextCfg,
+      }));
+
+      if (commit) {
+        pushUndoSnapshot(beforeSnap);
+        dragSnapshotRef.current = null;
+        if (liveSaveTimerRef.current) {
+          window.clearTimeout(liveSaveTimerRef.current);
+          liveSaveTimerRef.current = null;
+        }
+        sendBridge('setConfig', { config: nextCfg, saveToWallpaper });
+      } else {
+        if (!dragSnapshotRef.current) {
+          dragSnapshotRef.current = cloneConfig(stateRef.current.config);
+        }
+        if (liveSaveTimerRef.current) window.clearTimeout(liveSaveTimerRef.current);
+        liveSaveTimerRef.current = window.setTimeout(() => {
+          liveSaveTimerRef.current = null;
+          sendBridge('setConfig', { config: stateRef.current.config, saveToWallpaper });
+        }, 45);
+      }
+    },
+    [pushUndoSnapshot]
+  );
+
+  // Undo / Redo handlers
+  const handleUndo = useCallback(() => {
+    const prev = undoStackRef.current.pop();
+    if (!prev) return;
+    redoStackRef.current.push(cloneConfig(stateRef.current.config));
+    syncUndoMeta();
+    setState((s) => ({ ...s, config: prev }));
+    sendBridge('setConfig', {
+      config: prev,
+      saveToWallpaper: stateRef.current.wallpaper.hasProfile,
+    });
+    showToast('已撤销上一步调整');
+  }, [syncUndoMeta, showToast]);
+
+  const handleRedo = useCallback(() => {
+    const next = redoStackRef.current.pop();
+    if (!next) return;
+    undoStackRef.current.push(cloneConfig(stateRef.current.config));
+    syncUndoMeta();
+    setState((s) => ({ ...s, config: next }));
+    sendBridge('setConfig', {
+      config: next,
+      saveToWallpaper: stateRef.current.wallpaper.hasProfile,
+    });
+    showToast('已重做调整');
+  }, [syncUndoMeta, showToast]);
+
+  // Real desktop before/after comparison in Compact mode (temporarily toggles hdrEnabled)
+  const handleCompactCompareHold = useCallback((active: boolean) => {
+    setCompareOriginal(active);
+    if (active) {
+      if (comparePrevHdrRef.current === null) {
+        comparePrevHdrRef.current = stateRef.current.config.hdrEnabled;
+        if (comparePrevHdrRef.current) {
+          sendBridge('setConfig', { config: { hdrEnabled: false }, saveToWallpaper: stateRef.current.wallpaper.hasProfile });
+        }
+      }
+    } else if (comparePrevHdrRef.current !== null) {
+      const restore = comparePrevHdrRef.current;
+      comparePrevHdrRef.current = null;
+      sendBridge('setConfig', { config: { hdrEnabled: restore }, saveToWallpaper: stateRef.current.wallpaper.hasProfile });
+    }
+  }, []);
+
+  // Mask layer operations
+  const handleCreateMask = useCallback(
+    (kind: MaskCreateKind) => {
+      setInspectorTab('masks');
+      if (kind === 'brush') {
+        patchConfig({ regionEnabled: true, regionBrushEnabled: true }, { commit: true, saveToWallpaper: true });
+        setMaskTarget('brush');
+        return;
+      }
+      if (kind === 'wand') {
+        patchConfig({ regionEnabled: true, regionBrushEnabled: true }, { commit: true, saveToWallpaper: true });
+        setMaskTarget('wand');
+        return;
+      }
+      const curRegs = stateRef.current.config.regions;
+      if (curRegs.length >= MAX_REGIONS) {
+        showToast(`最多支持 ${MAX_REGIONS} 个几何/范围蒙版`);
+        return;
+      }
+      let nextReg: HdrRegion;
+      switch (kind) {
+        case 'gradient':
+          nextReg = createDefaultRegion({ shape: 2, x: 0.5, y: 0.12, w: 0.5, h: 0.86, feather: 0 });
+          break;
+        case 'radial':
+          nextReg = createDefaultRegion({ shape: 1, x: 0.25, y: 0.2, w: 0.5, h: 0.6, feather: 6 });
+          break;
+        case 'polygon':
+          nextReg = createDefaultRegion({ shape: 3, pts: defaultDiamondPts(0.24, 0.18, 0.52, 0.64), feather: 3 });
+          break;
+        case 'colorRange':
+          nextReg = createDefaultRegion({
+            shape: 0,
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+            feather: 0,
+            hueEnabled: true,
+            hueCenter: 200,
+            hueRange: 35,
+          });
+          break;
+        case 'lumaRange':
+          nextReg = createDefaultRegion({
+            shape: 0,
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+            feather: 0,
+            lumaMin: 55,
+          });
+          break;
+        default:
+          nextReg = createDefaultRegion({ shape: 0, x: 0.25, y: 0.2, w: 0.5, h: 0.6, feather: 3 });
+      }
+      const nextRegions = [...curRegs, nextReg];
+      patchConfig({ regionEnabled: true, regions: nextRegions }, { commit: true, saveToWallpaper: true });
+      setActiveRegionIdx(nextRegions.length - 1);
+      setMaskTarget('layer');
+    },
+    [patchConfig, showToast]
+  );
+
+  const handleUpdateRegion = useCallback(
+    (idx: number, patch: Partial<HdrRegion>, commit = false) => {
+      const regs = stateRef.current.config.regions;
+      if (idx < 0 || idx >= regs.length) return;
+      const nextRegs = regs.map((r, i) => (i === idx ? { ...r, ...patch } : r));
+      patchConfig({ regions: nextRegs }, { commit, saveToWallpaper: true });
+    },
+    [patchConfig]
+  );
+
+  const handleDeleteRegion = useCallback(
+    (idx: number) => {
+      const regs = stateRef.current.config.regions;
+      if (idx < 0 || idx >= regs.length) return;
+      const nextRegs = regs.filter((_, i) => i !== idx);
+      const nextEnabled = nextRegs.length > 0 || stateRef.current.config.regionBrushEnabled;
+      patchConfig(
+        { regions: nextRegs, regionEnabled: nextEnabled ? stateRef.current.config.regionEnabled : false },
+        { commit: true, saveToWallpaper: true }
+      );
+      if (nextRegs.length === 0) setMaskTarget('none');
+      else setActiveRegionIdx(Math.min(idx, nextRegs.length - 1));
+    },
+    [patchConfig]
+  );
+
+  const handleDuplicateRegion = useCallback(
+    (idx: number) => {
+      const regs = stateRef.current.config.regions;
+      if (idx < 0 || idx >= regs.length || regs.length >= MAX_REGIONS) return;
+      const src = regs[idx];
+      const copy: HdrRegion = {
+        ...src,
+        x: clamp(src.x + 0.03, 0, 0.9),
+        y: clamp(src.y + 0.03, 0, 0.9),
+        pts: src.pts ? src.pts.map((p) => ({ x: clamp(p.x + 0.03, 0, 1), y: clamp(p.y + 0.03, 0, 1) })) : [],
+      };
+      const nextRegs = [...regs, copy];
+      patchConfig({ regions: nextRegs }, { commit: true, saveToWallpaper: true });
+      setActiveRegionIdx(nextRegs.length - 1);
+    },
+    [patchConfig]
+  );
+
+  const handleReorderRegion = useCallback(
+    (fromIdx: number, toIdx: number) => {
+      const regs = [...stateRef.current.config.regions];
+      if (fromIdx < 0 || fromIdx >= regs.length || toIdx < 0 || toIdx >= regs.length) return;
+      const [moved] = regs.splice(fromIdx, 1);
+      regs.splice(toIdx, 0, moved);
+      patchConfig({ regions: regs }, { commit: true, saveToWallpaper: true });
+      setActiveRegionIdx(toIdx);
+      showToast('已更新蒙版叠加顺序');
+    },
+    [patchConfig, showToast]
+  );
+
+  const handleClearAllMasks = useCallback(() => {
+    const emptyBuf = new Uint8Array(MASK_RAW_BYTES);
+    setMaskBuf(emptyBuf);
+    setMaskRevision((r) => r + 1);
+    setMaskTarget('none');
+    setActiveRegionIdx(-1);
+    sendBridge('clearMask', { channels: 3 });
+    patchConfig(
+      { regions: [], regionBrushEnabled: false, regionEnabled: false },
+      { commit: true, saveToWallpaper: true }
+    );
+    showToast('已清空全部蒙版（0 层）');
+  }, [patchConfig, showToast]);
+
+  const handleBrushStrokePreview = useCallback((nextBuf: Uint8Array) => {
+    setMaskBuf(nextBuf);
+    setMaskRevision((r) => r + 1);
+  }, []);
+
+  const handleBrushStrokeCommit = useCallback((nextBuf: Uint8Array) => {
+    setMaskBuf(nextBuf);
+    setMaskRevision((r) => r + 1);
+    sendBridge('updateMask', {
+      dataBase64: encodeMaskBase64(nextBuf),
+      enableBrush: true,
+    });
+  }, []);
+
+  const handleWandClick = useCallback(
+    (nx: number, ny: number) => {
+      sendBridge('magicWand', {
+        nx,
+        ny,
+        target: wandTool.target,
+        tolerance: wandTool.tolerance,
+        contiguous: wandTool.contiguous,
+        feather: wandTool.feather,
+      });
+    },
+    [wandTool]
+  );
+
+  // Global PS / Lightroom Keyboard Shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+
+      // Undo / Redo
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+
+      // Hold '\' for Before/After original comparison
+      if (e.key === '\\' && !e.repeat) {
+        e.preventDefault();
+        if (stateRef.current.uiPrefs.mode === 'compact') handleCompactCompareHold(true);
+        else setCompareOriginal(true);
+        return;
+      }
+
+      // 'O' toggles Lightroom ruby red mask overlay
+      if (!e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'o') {
+        e.preventDefault();
+        setShowRedOverlay((v) => !v);
+        return;
+      }
+
+      // '[' and ']' resize brush
+      if (e.key === '[') {
+        setBrushTool((b) => ({ ...b, radius: clamp(b.radius - 3, 6, 64) }));
+        return;
+      }
+      if (e.key === ']') {
+        setBrushTool((b) => ({ ...b, radius: clamp(b.radius + 3, 6, 64) }));
+        return;
+      }
+
+      // Escape exits eyedropper / modal / mask edit
+      if (e.key === 'Escape') {
+        if (shareModalOpen) setShareModalOpen(false);
+        else if (eyedropperActive) setEyedropperActive(false);
+        else if (maskTarget !== 'none') setMaskTarget('none');
+        return;
+      }
+
+      // Studio Mask Creation Shortcuts (K/W/M/Shift+M/R/P/Shift+J/Shift+Q)
+      if (stateRef.current.uiPrefs.mode === 'studio' && !e.ctrlKey && !e.altKey) {
+        const k = e.key.toLowerCase();
+        if (!e.shiftKey && k === 'k') { e.preventDefault(); handleCreateMask('brush'); }
+        else if (!e.shiftKey && k === 'w') { e.preventDefault(); handleCreateMask('wand'); }
+        else if (!e.shiftKey && k === 'm') { e.preventDefault(); handleCreateMask('gradient'); }
+        else if (e.shiftKey && k === 'm') { e.preventDefault(); handleCreateMask('radial'); }
+        else if (!e.shiftKey && k === 'r') { e.preventDefault(); handleCreateMask('rect'); }
+        else if (!e.shiftKey && k === 'p') { e.preventDefault(); handleCreateMask('polygon'); }
+        else if (e.shiftKey && k === 'j') { e.preventDefault(); handleCreateMask('colorRange'); }
+        else if (e.shiftKey && k === 'q') { e.preventDefault(); handleCreateMask('lumaRange'); }
+        else if (e.key === 'Delete' && inspectorTab === 'masks' && maskTarget === 'layer' && activeRegionIdx >= 0) {
+          e.preventDefault();
+          handleDeleteRegion(activeRegionIdx);
+        }
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === '\\') {
+        if (stateRef.current.uiPrefs.mode === 'compact') handleCompactCompareHold(false);
+        else setCompareOriginal(false);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [
+    handleUndo,
+    handleRedo,
+    handleCompactCompareHold,
+    handleCreateMask,
+    handleDeleteRegion,
+    shareModalOpen,
+    eyedropperActive,
+    inspectorTab,
+    maskTarget,
+    activeRegionIdx,
+  ]);
+
+  const effectiveDark =
+    state.uiPrefs.theme === 'dark'
+      ? true
+      : state.uiPrefs.theme === 'light'
+      ? false
+      : state.systemDark;
+
+  const previewUrl = useMemo(() => {
+    if (!isWebViewHost()) return null;
+    if (!state.wallpaper.hasPreview && !state.wallpaper.isDesktopCapture) return null;
+    return apiUrl(`/api/preview?rev=${state.wallpaper.previewRev}`);
+  }, [state.wallpaper.hasPreview, state.wallpaper.isDesktopCapture, state.wallpaper.previewRev]);
+
+  const hasInk = useMemo(() => state.maskHasInk || maskHasInk(maskBuf), [state.maskHasInk, maskBuf]);
+
+  const handleSetTheme = (theme: ThemeMode) => {
+    sendBridge('setUiPrefs', { theme });
+  };
+  const handleSetGhostDrag = (ghostDrag: boolean) => {
+    sendBridge('setUiPrefs', { ghostDrag });
+  };
+
+  return (
+    <div className="app-root" data-theme={effectiveDark ? 'dark' : 'light'}>
+      {state.uiPrefs.mode === 'compact' ? (
+        <CompactView
+          state={state}
+          comparing={compareOriginal}
+          onCompareHold={handleCompactCompareHold}
+          onPatchConfig={patchConfig}
+          onSelectMonitor={(index) => sendBridge('selectMonitor', { index })}
+          onSetWallpaperHdr={(enabled) => sendBridge('setWallpaperHdr', { enabled })}
+          onOpenStudio={() => sendBridge('setWindowMode', { mode: 'studio' })}
+          onOpenShareModal={() => setShareModalOpen(true)}
+          onSetTheme={handleSetTheme}
+          onSetGhostDrag={handleSetGhostDrag}
+          onOpenDataDir={() => sendBridge('openDataDir')}
+          onRunRepair={() => sendBridge('runRepair')}
+          onDragStateChange={handleDragStateChange}
+        />
+      ) : (
+        <StudioView
+          state={state}
+          previewUrl={previewUrl}
+          maskBuf={maskBuf}
+          maskRevision={maskRevision}
+          hasBrushInk={hasInk}
+          parsedLut={parsedLut}
+          inspectorTab={inspectorTab}
+          maskTarget={maskTarget}
+          activeRegionIdx={activeRegionIdx}
+          brushTool={brushTool}
+          wandTool={wandTool}
+          eyedropperActive={eyedropperActive}
+          compareOriginal={compareOriginal}
+          showRedOverlay={showRedOverlay}
+          canUndo={undoMeta.canUndo}
+          canRedo={undoMeta.canRedo}
+          onUndo={handleUndo}
+          onRedo={handleRedo}
+          onSetInspectorTab={setInspectorTab}
+          onPatchConfig={patchConfig}
+          onSelectMonitor={(index) => sendBridge('selectMonitor', { index })}
+          onCopyToOtherMonitors={() => sendBridge('copyToOtherMonitors')}
+          onSetWallpaperHdr={(enabled) => sendBridge('setWallpaperHdr', { enabled })}
+          onSaveWallpaperProfile={() => sendBridge('saveWallpaperProfile')}
+          onClearWallpaperProfile={() => sendBridge('clearWallpaperProfile')}
+          onPickLutFile={() => sendBridge('pickLutFile')}
+          onOpenCompact={() => sendBridge('setWindowMode', { mode: 'compact' })}
+          onOpenShareModal={() => setShareModalOpen(true)}
+          onSetTheme={handleSetTheme}
+          onSetGhostDrag={handleSetGhostDrag}
+          onOpenDataDir={() => sendBridge('openDataDir')}
+          onRunRepair={() => sendBridge('runRepair')}
+          onDragStateChange={handleDragStateChange}
+          onToggleCompare={() => setCompareOriginal((v) => !v)}
+          onToggleRedOverlay={() => setShowRedOverlay((v) => !v)}
+          onCaptureDesktop={() => sendBridge('captureDesktop')}
+          onOpenNativeOverlay={(tool) => {
+            const t =
+              tool !== undefined
+                ? tool
+                : maskTarget === 'brush'
+                ? 4
+                : maskTarget === 'wand'
+                ? 5
+                : activeRegionIdx >= 0 && state.config.regions[activeRegionIdx]
+                ? state.config.regions[activeRegionIdx].shape
+                : 0;
+            sendBridge('openOverlay', { tool: t });
+          }}
+          onCreateMask={handleCreateMask}
+          onSelectRegion={(idx) => setActiveRegionIdx(idx)}
+          onSelectEditLayer={(idx) => {
+            setActiveRegionIdx(idx);
+            setMaskTarget('layer');
+          }}
+          onEnterBrushEdit={() => {
+            patchConfig({ regionEnabled: true, regionBrushEnabled: true }, { commit: true, saveToWallpaper: true });
+            setMaskTarget('brush');
+          }}
+          onEnterWandEdit={() => {
+            patchConfig({ regionEnabled: true, regionBrushEnabled: true }, { commit: true, saveToWallpaper: true });
+            setMaskTarget('wand');
+          }}
+          onBackToList={() => {
+            setEyedropperActive(false);
+            setMaskTarget('none');
+          }}
+          onUpdateRegion={handleUpdateRegion}
+          onDeleteRegion={handleDeleteRegion}
+          onDuplicateRegion={handleDuplicateRegion}
+          onReorderRegion={handleReorderRegion}
+          onClearAllMasks={handleClearAllMasks}
+          onClearBrushChannels={(channels) => {
+            sendBridge('clearMask', { channels });
+            showToast('已清空手绘画笔通道');
+          }}
+          onBrushStrokePreview={handleBrushStrokePreview}
+          onBrushStrokeCommit={handleBrushStrokeCommit}
+          onWandClick={handleWandClick}
+          onBrushToolChange={(p) => setBrushTool((b) => ({ ...b, ...p }))}
+          onWandToolChange={(p) => setWandTool((w) => ({ ...w, ...p }))}
+          onToggleEyedropper={() => setEyedropperActive((v) => !v)}
+          onEyedropperPick={(hueDeg) => {
+            setEyedropperActive(false);
+            if (activeRegionIdx >= 0) {
+              handleUpdateRegion(activeRegionIdx, { hueEnabled: true, hueCenter: hueDeg }, true);
+              showToast(`已拾取目标色相：${hueDeg}°`);
+            }
+          }}
+        />
+      )}
+
+      <ShareCodeModal
+        open={shareModalOpen}
+        config={state.config}
+        wallpaperTitle={state.wallpaper.title}
+        onClose={() => setShareModalOpen(false)}
+        onApplyPatch={(patch, name) => {
+          patchConfig(patch, { commit: true });
+          showToast(`✓ 已套用分享配方：${name}`);
+        }}
+      />
+
+      {toast && <div className="toast-banner">{toast}</div>}
+    </div>
+  );
+};

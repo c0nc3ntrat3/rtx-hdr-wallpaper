@@ -69,8 +69,18 @@ static void AdjustRectForCurrentDpi(RECT& rc, DWORD style, DWORD exStyle) {
 
 void HostSetGhostAlpha(bool active, int alpha) {
     if (!g_hwnd || !IsWindow(g_hwnd)) return;
-    const BYTE a = (BYTE)ClampI(alpha, 0, 255);
-    SetLayeredWindowAttributes(g_hwnd, 0, active ? a : 255, LWA_ALPHA);
+    LONG_PTR ex = GetWindowLongPtrW(g_hwnd, GWL_EXSTYLE);
+    if (active) {
+        if (!(ex & WS_EX_LAYERED)) {
+            SetWindowLongPtrW(g_hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+        }
+        const BYTE a = (BYTE)ClampI(alpha, 32, 255);
+        SetLayeredWindowAttributes(g_hwnd, 0, a, LWA_ALPHA);
+    } else if (ex & WS_EX_LAYERED) {
+        SetLayeredWindowAttributes(g_hwnd, 0, 255, LWA_ALPHA);
+        SetWindowLongPtrW(g_hwnd, GWL_EXSTYLE, ex & ~WS_EX_LAYERED);
+        RedrawWindow(g_hwnd, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+    }
 }
 
 static void SaveWindowGeometry() {
@@ -129,8 +139,21 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_hwnd = hwnd;
         HostSetWindowTheme(EffectiveDark());
         SetTimer(hwnd, kTimerPoll, 1500, nullptr);
+        return 0;
+
+    case WM_APP + 1:
         HostWebviewInit();
         return 0;
+
+    case WM_ERASEBKGND: {
+        HDC hdc = (HDC)wp;
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        HBRUSH br = CreateSolidBrush(EffectiveDark() ? RGB(24, 24, 27) : RGB(243, 244, 246));
+        FillRect(hdc, &rc, br);
+        DeleteObject(br);
+        return 1;
+    }
 
     case WM_GETMINMAXINFO: {
         MINMAXINFO* mm = (MINMAXINFO*)lp;
@@ -268,7 +291,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     const float scale = g_dpi / 96.0f;
     RECT wr = { 0, 0, (int)std::lround(logW * scale), (int)std::lround(logH * scale) };
     const DWORD style = WS_OVERLAPPEDWINDOW;
-    const DWORD exStyle = WS_EX_LAYERED;
+    const DWORD exStyle = 0;
     AdjustRectForCurrentDpi(wr, style, exStyle);
     const int winW = wr.right - wr.left;
     const int winH = wr.bottom - wr.top;
@@ -283,9 +306,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         if (mutex) CloseHandle(mutex);
         return 1;
     }
-    HostSetGhostAlpha(false, 255);
     ShowWindow(win, SW_SHOW);
     UpdateWindow(win);
+    PostMessageW(win, WM_APP + 1, 0, 0);
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {

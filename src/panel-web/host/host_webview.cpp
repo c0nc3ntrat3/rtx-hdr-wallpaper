@@ -2,6 +2,7 @@
 #include "host_internal.h"
 
 #include <webview2.h>
+#include <WebView2EnvironmentOptions.h>
 #include <wrl/client.h>
 #include <objidl.h>
 #include <shlwapi.h>
@@ -21,6 +22,12 @@ void PostJsonToWeb(const std::string& json) {
     if (!g_webview) return;
     std::wstring w = Utf8ToWide(json);
     if (!w.empty()) g_webview->PostWebMessageAsString(w.c_str());
+}
+
+static std::wstring HrText(HRESULT hr) {
+    wchar_t buf[64];
+    swprintf(buf, 64, L"0x%08X", (unsigned)hr);
+    return buf;
 }
 
 // ---------------- Embedded HTML bundle ----------------
@@ -275,6 +282,9 @@ public:
                     settings->put_IsZoomControlEnabled(FALSE);
                     settings->put_IsStatusBarEnabled(FALSE);
                 }
+                // Serve the embedded bundle and virtual API endpoints exclusively through
+                // WebResourceRequested. Do NOT map the host name to a folder: folder mapping
+                // intercepts requests before WebResourceRequested and returns 404 for virtual APIs.
                 g_webview->AddWebResourceRequestedFilter(L"https://rtxhdr.local/*",
                                                          COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
                 ComPtr<WebResourceHandler> resHandler;
@@ -286,10 +296,13 @@ public:
                 RECT rc{};
                 if (g_hwnd && IsWindow(g_hwnd)) GetClientRect(g_hwnd, &rc);
                 g_controller->put_Bounds(rc);
+                g_controller->put_IsVisible(TRUE);
                 g_webview->Navigate(url_.c_str());
             }
         } else {
-            MessageBoxW(g_hwnd, L"无法初始化 WebView2 控制器，请检查 WebView2 Runtime 安装。",
+            MessageBoxW(g_hwnd,
+                        (L"无法初始化 WebView2 控制器（" + HrText(result) +
+                         L"），请确认 WebView2 Runtime 正常且数据目录可写。").c_str(),
                         L"RTX HDR 1.2.5", MB_OK | MB_ICONERROR);
         }
         return S_OK;
@@ -325,15 +338,18 @@ public:
             ctrlHandler.Attach(new ControllerCompletedHandler(url_));
             HRESULT hr = g_env->CreateCoreWebView2Controller(g_hwnd, ctrlHandler.Get());
             if (FAILED(hr)) {
-                MessageBoxW(g_hwnd, L"无法创建 WebView2 窗口控制器。", L"RTX HDR 1.2.5",
+                MessageBoxW(g_hwnd,
+                            (L"无法创建 WebView2 窗口控制器（" + HrText(hr) + L"）。").c_str(),
+                            L"RTX HDR 1.2.5",
                             MB_OK | MB_ICONERROR);
             }
         } else {
-            MessageBoxW(g_hwnd,
-                        L"未检测到 Microsoft Edge WebView2 Runtime。\n\n"
-                        L"请安装 \"Evergreen WebView2 Runtime\" 后重新启动本面板。\n"
-                        L"可从 https://developer.microsoft.com/microsoft-edge/webview2/ 下载。",
-                        L"RTX HDR for Wallpaper Engine 1.2.5", MB_OK | MB_ICONERROR);
+            std::wstring msg =
+                L"未检测到 Microsoft Edge WebView2 Runtime，或其启动失败（" + HrText(result) +
+                L"）。\n\n请安装 \"Evergreen WebView2 Runtime\" 后重新启动本面板。\n"
+                L"可从 https://developer.microsoft.com/microsoft-edge/webview2/ 下载。";
+            MessageBoxW(g_hwnd, msg.c_str(), L"RTX HDR for Wallpaper Engine 1.2.5",
+                        MB_OK | MB_ICONERROR);
         }
         return S_OK;
     }
@@ -379,10 +395,25 @@ static std::wstring ResolveDevUrl() {
 
 HRESULT HostWebviewInit() {
     const std::wstring userData = DataDir() + L"\\webview2";
-    CreateDirectoryW(userData.c_str(), nullptr);
+    if (!CreateDirectoryW(userData.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+        const DWORD err = GetLastError();
+        MessageBoxW(g_hwnd,
+                    (L"无法创建 WebView2 数据目录：\n" + userData +
+                     L"\n错误码 " + HrText(HRESULT_FROM_WIN32(err)) +
+                     L"。\n请检查当前程序与目录权限（不要以低完整性级别运行）。").c_str(),
+                    L"RTX HDR 1.2.5", MB_OK | MB_ICONERROR);
+        return HRESULT_FROM_WIN32(err);
+    }
+    // Ensure the virtual origin bypasses any system proxy so WebResourceRequested
+    // always delivers the embedded bundle and virtual API endpoints.
+    ComPtr<ICoreWebView2EnvironmentOptions> opts =
+        Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
+    if (opts) {
+        opts->put_AdditionalBrowserArguments(L"--proxy-bypass-list=rtxhdr.local");
+    }
     ComPtr<EnvironmentCompletedHandler> envHandler;
     envHandler.Attach(new EnvironmentCompletedHandler(ResolveDevUrl()));
-    return CreateCoreWebView2EnvironmentWithOptions(nullptr, userData.c_str(), nullptr,
+    return CreateCoreWebView2EnvironmentWithOptions(nullptr, userData.c_str(), opts.Get(),
                                                     envHandler.Get());
 }
 
@@ -400,6 +431,7 @@ void HostWebviewShutdown() {
         g_resToken = {};
         g_msgToken = {};
     }
+    if (g_controller) g_controller->Close();
     g_webview.Reset();
     g_controller.Reset();
     g_env.Reset();

@@ -44,6 +44,11 @@ cl /nologo /W4 /WX /EHsc /O2 /MT /utf-8 /DUNICODE /D_UNICODE ^
    shell32.lib ole32.lib oleaut32.lib advapi32.lib runtimeobject.lib ^
    /Fe:RtxHdrPanelWeb.exe /link /SUBSYSTEM:WINDOWS
 set "RC=%ERRORLEVEL%"
+if "%RC%"=="0" (
+   rem Build directories under sandboxed workspaces can carry a Low mandatory label;
+   rem an EXE inheriting Low integrity cannot write its WebView2 user-data directory.
+   icacls RtxHdrPanelWeb.exe /setintegritylevel Medium >nul 2>&1
+)
 
 del /q *.obj *.res ui_bundle.html 2>nul
 exit /b %RC%

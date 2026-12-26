@@ -170,7 +170,31 @@ void PaintWindow(HWND hwnd) {
     ReleaseDC(hwnd, hdc);
 }
 
-HICON CreateAppIcon() { return nullptr; }
+HICON CreateAppIcon() {
+    Bitmap bmp(32, 32, PixelFormat32bppARGB);
+    Graphics g(&bmp);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.Clear(Color(0, 0, 0, 0));
+    LinearGradientBrush lg(PointF(0, 0), PointF(32, 32), Color(255, 118, 185, 0), Color(255, 0, 120, 212));
+    GraphicsPath path;
+    const float r = 7.5f, d = r * 2.0f;
+    path.AddArc(1.0f, 1.0f, d, d, 180.0f, 90.0f);
+    path.AddArc(31.0f - d, 1.0f, d, d, 270.0f, 90.0f);
+    path.AddArc(31.0f - d, 31.0f - d, d, d, 0.0f, 90.0f);
+    path.AddArc(1.0f, 31.0f - d, d, d, 90.0f, 90.0f);
+    path.CloseFigure();
+    g.FillPath(&lg, &path);
+    FontFamily ff(L"Segoe UI");
+    Font f(&ff, 11.0f, FontStyleBold, UnitPixel);
+    SolidBrush tb(Color(255, 255, 255, 255));
+    StringFormat sf;
+    sf.SetAlignment(StringAlignmentCenter);
+    sf.SetLineAlignment(StringAlignmentCenter);
+    g.DrawString(L"HDR", -1, &f, RectF(0, 1, 32, 30), &sf, &tb);
+    HICON hIcon = nullptr;
+    bmp.GetHICON(&hIcon);
+    return hIcon;
+}
 void ReleasePanelRenderCache() {}
 
 #ifdef RTX_WEB_BRIDGE_TEST
