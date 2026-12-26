@@ -1130,6 +1130,13 @@ static void TestPanelUiPrefs() {
 
     // Missing file => defaults.
     LoadPanelUiPrefs();
+    CHECK(g_uiPrefs.theme == "system");
+    CHECK(g_uiPrefs.mode == "compact");
+    CHECK(g_uiPrefs.ghostDrag);
+    CHECK(g_uiPrefs.compactW == 420);
+    CHECK(g_uiPrefs.compactH == 600);
+    CHECK(g_uiPrefs.studioW == 1120);
+    CHECK(g_uiPrefs.studioH == 740);
     CHECK(g_uiPrefs.narrowW == LOGICAL_W);
     CHECK(g_uiPrefs.narrowH == LOGICAL_H);
     CHECK(g_uiPrefs.wideW == LOGICAL_W_WIDE);
@@ -1139,6 +1146,13 @@ static void TestPanelUiPrefs() {
     // Save/load round-trip; config.json must not be touched (no proxy hot-reload).
     CHECK(WriteTestFile(ConfigPath(), MakeBaseGlobalJson()));
     const std::string cfgBefore = ReadAll(ConfigPath());
+    g_uiPrefs.theme = "dark";
+    g_uiPrefs.mode = "studio";
+    g_uiPrefs.ghostDrag = false;
+    g_uiPrefs.compactW = 480;
+    g_uiPrefs.compactH = 720;
+    g_uiPrefs.studioW = 1440;
+    g_uiPrefs.studioH = 900;
     g_uiPrefs.narrowW = 640;
     g_uiPrefs.narrowH = 800;
     g_uiPrefs.wideW = 1200;
@@ -1148,9 +1162,23 @@ static void TestPanelUiPrefs() {
     CHECK(ReadAll(ConfigPath()) == cfgBefore);
     const std::string uiJson = ReadAll(UiPrefsPath());
     CHECK(!uiJson.empty());
+    CHECK(uiJson.find("\"theme\": \"dark\"") != std::string::npos);
+    CHECK(uiJson.find("\"mode\": \"studio\"") != std::string::npos);
+    CHECK(uiJson.find("\"ghostDrag\": false") != std::string::npos);
+    CHECK(uiJson.find("\"compactW\": 480") != std::string::npos);
+    CHECK(uiJson.find("\"compactH\": 720") != std::string::npos);
+    CHECK(uiJson.find("\"studioW\": 1440") != std::string::npos);
+    CHECK(uiJson.find("\"studioH\": 900") != std::string::npos);
     CHECK(uiJson.find("\"narrowW\": 640") != std::string::npos);
     CHECK(uiJson.find("\"showOverlay\": false") != std::string::npos);
     LoadPanelUiPrefs();
+    CHECK(g_uiPrefs.theme == "dark");
+    CHECK(g_uiPrefs.mode == "studio");
+    CHECK(!g_uiPrefs.ghostDrag);
+    CHECK(g_uiPrefs.compactW == 480);
+    CHECK(g_uiPrefs.compactH == 720);
+    CHECK(g_uiPrefs.studioW == 1440);
+    CHECK(g_uiPrefs.studioH == 900);
     CHECK(g_uiPrefs.narrowW == 640);
     CHECK(g_uiPrefs.narrowH == 800);
     CHECK(g_uiPrefs.wideW == 1200);
@@ -1159,8 +1187,14 @@ static void TestPanelUiPrefs() {
 
     // Out-of-range values on load are clamped to the safe ranges.
     CHECK(WriteTestFile(UiPrefsPath(),
-        R"JSON({"narrowW":100,"narrowH":9999,"wideW":10,"wideH":9999,"showOverlay":true})JSON"));
+        R"JSON({"theme":"invalid","mode":"invalid","compactW":1,"compactH":9999,"studioW":1,"studioH":9999,"narrowW":100,"narrowH":9999,"wideW":10,"wideH":9999,"showOverlay":true})JSON"));
     LoadPanelUiPrefs();
+    CHECK(g_uiPrefs.theme == "system");
+    CHECK(g_uiPrefs.mode == "compact");
+    CHECK(g_uiPrefs.compactW == 360);
+    CHECK(g_uiPrefs.compactH == 1000);
+    CHECK(g_uiPrefs.studioW == 860);
+    CHECK(g_uiPrefs.studioH == 1500);
     CHECK(g_uiPrefs.narrowW == 460);
     CHECK(g_uiPrefs.narrowH == 1400);
     CHECK(g_uiPrefs.wideW == 780);
@@ -1168,10 +1202,16 @@ static void TestPanelUiPrefs() {
     CHECK(g_uiPrefs.showOverlay);
 
     // Out-of-range values on save are clamped as well.
+    g_uiPrefs.compactW = 9999; g_uiPrefs.compactH = 10;
+    g_uiPrefs.studioW = 9999; g_uiPrefs.studioH = 10;
     g_uiPrefs.narrowW = 5000; g_uiPrefs.narrowH = 10;
     g_uiPrefs.wideW = 5000; g_uiPrefs.wideH = 10;
     SavePanelUiPrefs();
     LoadPanelUiPrefs();
+    CHECK(g_uiPrefs.compactW == 640);
+    CHECK(g_uiPrefs.compactH == 420);
+    CHECK(g_uiPrefs.studioW == 2400);
+    CHECK(g_uiPrefs.studioH == 620);
     CHECK(g_uiPrefs.narrowW == 1600);
     CHECK(g_uiPrefs.narrowH == 620);
     CHECK(g_uiPrefs.wideW == 2400);
@@ -1182,11 +1222,19 @@ static void TestPanelUiPrefs() {
         "{not valid json",
         "[]",
         R"JSON({"narrowW":"bad","showOverlay":1})JSON",
+        R"JSON({"theme":123,"mode":true,"ghostDrag":1,"compactW":"bad"})JSON",
         ""
     };
     for (const char* text : kCorrupt) {
         CHECK(WriteTestFile(UiPrefsPath(), text));
         LoadPanelUiPrefs();
+        CHECK(g_uiPrefs.theme == "system");
+        CHECK(g_uiPrefs.mode == "compact");
+        CHECK(g_uiPrefs.ghostDrag);
+        CHECK(g_uiPrefs.compactW == 420);
+        CHECK(g_uiPrefs.compactH == 600);
+        CHECK(g_uiPrefs.studioW == 1120);
+        CHECK(g_uiPrefs.studioH == 740);
         CHECK(g_uiPrefs.narrowW == LOGICAL_W);
         CHECK(g_uiPrefs.narrowH == LOGICAL_H);
         CHECK(g_uiPrefs.wideW == LOGICAL_W_WIDE);
@@ -1200,6 +1248,9 @@ static void TestPanelUiPrefs() {
     CHECK(FileExistsW(UiPrefsPath()));
     CHECK(!FileExistsW(ConfigPath()));
     LoadPanelUiPrefs();
+    CHECK(g_uiPrefs.theme == "system" && g_uiPrefs.mode == "compact" && g_uiPrefs.ghostDrag);
+    CHECK(g_uiPrefs.compactW == 420 && g_uiPrefs.compactH == 600);
+    CHECK(g_uiPrefs.studioW == 1120 && g_uiPrefs.studioH == 740);
     CHECK(g_uiPrefs.narrowW == LOGICAL_W && g_uiPrefs.showOverlay);
 }
 

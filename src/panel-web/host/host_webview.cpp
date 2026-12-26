@@ -1,0 +1,369 @@
+// RTX HDR for Wallpaper Engine v1.2.5 — WebView2 controller and virtual resource host.
+#include "host_internal.h"
+
+#include <webview2.h>
+#include <wrl/client.h>
+#include <objidl.h>
+#include <shlwapi.h>
+
+using Microsoft::WRL::ComPtr;
+
+#pragma comment(lib, "shlwapi.lib")
+
+static const wchar_t* kVirtualOrigin = L"https://rtxhdr.local/";
+static ComPtr<ICoreWebView2Environment> g_env;
+static ComPtr<ICoreWebView2Controller> g_controller;
+static ComPtr<ICoreWebView2> g_webview;
+static EventRegistrationToken g_resToken = {};
+static EventRegistrationToken g_msgToken = {};
+
+void PostJsonToWeb(const std::string& json) {
+    if (!g_webview) return;
+    std::wstring w = Utf8ToWide(json);
+    if (!w.empty()) g_webview->PostWebMessageAsString(w.c_str());
+}
+
+// ---------------- Embedded HTML bundle ----------------
+static std::string LoadEmbeddedHtml() {
+    HMODULE mod = GetModuleHandleW(nullptr);
+    HRSRC res = FindResourceW(mod, MAKEINTRESOURCEW(kResUiHtml), RT_RCDATA);
+    if (!res) return "";
+    HGLOBAL hg = LoadResource(mod, res);
+    DWORD sz = SizeofResource(mod, res);
+    void* ptr = hg ? LockResource(hg) : nullptr;
+    if (!ptr || sz == 0) return "";
+    return std::string((const char*)ptr, (size_t)sz);
+}
+
+// ---------------- Preview / mask / LUT virtual endpoints ----------------
+static IStream* MakeMemoryStream(const uint8_t* data, size_t len) {
+    IStream* stream = nullptr;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream))) return nullptr;
+    ULONG written = 0;
+    if (len > 0) stream->Write(data, (ULONG)len, &written);
+    LARGE_INTEGER zero = {};
+    stream->Seek(zero, STREAM_SEEK_SET, nullptr);
+    return stream;
+}
+
+static CLSID PngEncoderClsid() {
+    CLSID clsid = {};
+    UINT count = 0, size = 0;
+    if (GetImageEncodersSize(&count, &size) != Ok || size == 0) return clsid;
+    std::vector<uint8_t> buf(size);
+    ImageCodecInfo* info = (ImageCodecInfo*)buf.data();
+    if (GetImageEncoders(count, size, info) != Ok) return clsid;
+    for (UINT i = 0; i < count; ++i) {
+        if (std::wcscmp(info[i].MimeType, L"image/png") == 0) return info[i].Clsid;
+    }
+    return clsid;
+}
+
+static std::string EncodePreviewPng() {
+    Bitmap* src = nullptr;
+    Bitmap loaded(g_wpPreviewPath.c_str());
+    if (g_wpBgBmp) {
+        src = g_wpBgBmp;
+    } else if (!g_wpPreviewPath.empty() && loaded.GetLastStatus() == Ok) {
+        src = &loaded;
+    }
+    if (!src) return "";
+    const UINT sw = src->GetWidth(), sh = src->GetHeight();
+    if (sw == 0 || sh == 0) return "";
+    // Cover-crop to 16:9, capped at 1280x720.
+    double sx = 0.0, sy = 0.0, cropW = (double)sw, cropH = (double)sh;
+    const double srcAsp = (double)sw / (double)sh;
+    const double dstAsp = 16.0 / 9.0;
+    if (srcAsp > dstAsp) {
+        cropW = (double)sh * dstAsp;
+        sx = ((double)sw - cropW) * 0.5;
+    } else if (srcAsp < dstAsp) {
+        cropH = (double)sw / dstAsp;
+        sy = ((double)sh - cropH) * 0.5;
+    }
+    const int outW = (std::min)(1280, (int)std::lround(cropW));
+    const int outH = (std::min)(720, (int)std::lround(cropH));
+    if (outW <= 0 || outH <= 0) return "";
+
+    Bitmap out(outW, outH, PixelFormat32bppARGB);
+    if (out.GetLastStatus() != Ok) return "";
+    Graphics g(&out);
+    g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+    g.DrawImage(src, RectF(0.0f, 0.0f, (REAL)outW, (REAL)outH),
+                (REAL)sx, (REAL)sy, (REAL)cropW, (REAL)cropH, UnitPixel);
+
+    IStream* stream = MakeMemoryStream(nullptr, 0);
+    if (!stream) return "";
+    const CLSID clsid = PngEncoderClsid();
+    const Status st = out.Save(stream, &clsid, nullptr);
+    std::string bytes;
+    if (st == Ok) {
+        STATSTG stat{};
+        if (SUCCEEDED(stream->Stat(&stat, STATFLAG_NONAME))) {
+            ULONG sz = (ULONG)stat.cbSize.QuadPart;
+            bytes.resize(sz);
+            LARGE_INTEGER zero = {};
+            stream->Seek(zero, STREAM_SEEK_SET, nullptr);
+            ULONG got = 0;
+            if (FAILED(stream->Read(&bytes[0], sz, &got))) bytes.clear();
+            else bytes.resize(got);
+        }
+    }
+    stream->Release();
+    return bytes;
+}
+
+static std::string ReadLutText() {
+    if (g_cfg.lutPath.size() < 5) return "";
+    const std::wstring path = Utf8ToWide(g_cfg.lutPath);
+    if (path.size() < 5 || _wcsicmp(path.c_str() + path.size() - 5, L".cube") != 0) return "";
+    if (!FileExistsW(path)) return "";
+    WIN32_FILE_ATTRIBUTE_DATA attr{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attr)) return "";
+    const ULONGLONG size = ((ULONGLONG)attr.nFileSizeHigh << 32) | (ULONGLONG)attr.nFileSizeLow;
+    if (size == 0 || size > 8ULL * 1024ULL * 1024ULL) return "";
+    return ReadAll(path);
+}
+
+class WebResourceHandler final : public ICoreWebView2WebResourceRequestedEventHandler {
+public:
+    STDMETHODIMP Invoke(ICoreWebView2* sender, ICoreWebView2WebResourceRequestedEventArgs* args) override {
+        (void)sender;
+        ComPtr<ICoreWebView2WebResourceRequest> request;
+        if (FAILED(args->get_Request(&request))) return S_OK;
+        wchar_t* rawUri = nullptr;
+        if (FAILED(request->get_Uri(&rawUri))) return S_OK;
+        std::wstring full(rawUri);
+        CoTaskMemFree(rawUri);
+
+        const size_t baseLen = std::wcslen(kVirtualOrigin);
+        if (full.size() < baseLen || _wcsnicmp(full.c_str(), kVirtualOrigin, baseLen) != 0)
+            return S_OK;
+        std::wstring path = full.substr(baseLen);
+        const size_t q = path.find_first_of(L"?#");
+        if (q != std::wstring::npos) path.resize(q);
+
+        const wchar_t* mime = nullptr;
+        IStream* body = nullptr;
+        std::string owned;
+        std::wstring headers;
+
+        if (path.empty() || path == L"index.html") {
+            owned = LoadEmbeddedHtml();
+            mime = L"text/html; charset=utf-8";
+            body = MakeMemoryStream((const uint8_t*)owned.data(), owned.size());
+        } else if (path == L"api/preview") {
+            owned = EncodePreviewPng();
+            mime = L"image/png";
+            body = MakeMemoryStream((const uint8_t*)owned.data(), owned.size());
+        } else if (path == L"api/mask") {
+            mime = L"application/octet-stream";
+            body = MakeMemoryStream(g_brushMask.data(), g_brushMask.size());
+        } else if (path == L"api/lut") {
+            owned = ReadLutText();
+            mime = L"text/plain; charset=utf-8";
+            body = MakeMemoryStream((const uint8_t*)owned.data(), owned.size());
+        } else {
+            ComPtr<ICoreWebView2WebResourceResponse> nf;
+            if (SUCCEEDED(g_env->CreateWebResourceResponse(nullptr, 404, L"Not Found",
+                                                           L"Access-Control-Allow-Origin: *\r\n", &nf))) {
+                args->put_Response(nf.Get());
+            }
+            return S_OK;
+        }
+
+        headers = std::wstring(L"Content-Type: ") + mime +
+                  L"\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\n";
+        ComPtr<ICoreWebView2WebResourceResponse> resp;
+        if (body && SUCCEEDED(g_env->CreateWebResourceResponse(body, owned.empty() && path != L"api/mask" ? 404 : 200,
+                                                               L"OK", headers.c_str(), &resp))) {
+            args->put_Response(resp.Get());
+        }
+        if (body) body->Release();
+        return S_OK;
+    }
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(ICoreWebView2WebResourceRequestedEventHandler)) {
+            *ppv = static_cast<ICoreWebView2WebResourceRequestedEventHandler*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return ++ref_; }
+    STDMETHODIMP_(ULONG) Release() override {
+        ULONG n = --ref_;
+        if (n == 0) delete this;
+        return n;
+    }
+private:
+    ULONG ref_ = 1;
+};
+
+class WebMessageHandler final : public ICoreWebView2WebMessageReceivedEventHandler {
+public:
+    STDMETHODIMP Invoke(ICoreWebView2* sender, ICoreWebView2WebMessageReceivedEventArgs* args) override {
+        (void)sender;
+        PWSTR raw = nullptr;
+        if (FAILED(args->TryGetWebMessageAsString(&raw))) return S_OK;
+        std::string msg = WideToUtf8(std::wstring(raw));
+        CoTaskMemFree(raw);
+        std::string reply = HandleBridgeMessage(msg, g_hwnd);
+        if (!reply.empty()) PostJsonToWeb(reply);
+        return S_OK;
+    }
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(ICoreWebView2WebMessageReceivedEventHandler)) {
+            *ppv = static_cast<ICoreWebView2WebMessageReceivedEventHandler*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return ++ref_; }
+    STDMETHODIMP_(ULONG) Release() override {
+        ULONG n = --ref_;
+        if (n == 0) delete this;
+        return n;
+    }
+private:
+    ULONG ref_ = 1;
+};
+
+class ControllerCompletedHandler final : public ICoreWebView2CreateCoreWebView2ControllerCompletedHandler {
+public:
+    explicit ControllerCompletedHandler(std::wstring url) : url_(std::move(url)) {}
+    STDMETHODIMP Invoke(HRESULT result, ICoreWebView2Controller* controller) override {
+        if (SUCCEEDED(result) && controller) {
+            g_controller = controller;
+            if (SUCCEEDED(g_controller->get_CoreWebView2(&g_webview)) && g_webview) {
+                g_webview->AddWebResourceRequestedFilter(L"https://rtxhdr.local/*",
+                                                         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+                g_webview->add_WebResourceRequested(new WebResourceHandler(), &g_resToken);
+                g_webview->add_WebMessageReceived(new WebMessageHandler(), &g_msgToken);
+                RECT rc{};
+                if (g_hwnd && IsWindow(g_hwnd)) GetClientRect(g_hwnd, &rc);
+                g_controller->put_Bounds(rc);
+                g_webview->Navigate(url_.c_str());
+            }
+        } else {
+            MessageBoxW(g_hwnd, L"无法初始化 WebView2 控制器，请检查 WebView2 Runtime 安装。",
+                        L"RTX HDR 1.2.5", MB_OK | MB_ICONERROR);
+        }
+        ULONG n = --ref_;
+        if (n == 0) delete this;
+        return S_OK;
+    }
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(ICoreWebView2CreateCoreWebView2ControllerCompletedHandler)) {
+            *ppv = static_cast<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return ++ref_; }
+    STDMETHODIMP_(ULONG) Release() override {
+        ULONG n = --ref_;
+        if (n == 0) delete this;
+        return n;
+    }
+private:
+    ULONG ref_ = 1;
+    std::wstring url_;
+};
+
+class EnvironmentCompletedHandler final : public ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler {
+public:
+    explicit EnvironmentCompletedHandler(std::wstring url) : url_(std::move(url)) {}
+    STDMETHODIMP Invoke(HRESULT result, ICoreWebView2Environment* env) override {
+        if (SUCCEEDED(result) && env) {
+            g_env = env;
+            HRESULT hr = g_env->CreateCoreWebView2Controller(g_hwnd,
+                                                            new ControllerCompletedHandler(url_));
+            if (FAILED(hr)) {
+                MessageBoxW(g_hwnd, L"无法创建 WebView2 窗口控制器。", L"RTX HDR 1.2.5",
+                            MB_OK | MB_ICONERROR);
+            }
+        } else {
+            MessageBoxW(g_hwnd,
+                        L"未检测到 Microsoft Edge WebView2 Runtime。\n\n"
+                        L"请安装 \"Evergreen WebView2 Runtime\" 后重新启动本面板。\n"
+                        L"可从 https://developer.microsoft.com/microsoft-edge/webview2/ 下载。",
+                        L"RTX HDR for Wallpaper Engine 1.2.5", MB_OK | MB_ICONERROR);
+        }
+        ULONG n = --ref_;
+        if (n == 0) delete this;
+        return S_OK;
+    }
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler)) {
+            *ppv = static_cast<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return ++ref_; }
+    STDMETHODIMP_(ULONG) Release() override {
+        ULONG n = --ref_;
+        if (n == 0) delete this;
+        return n;
+    }
+private:
+    ULONG ref_ = 1;
+    std::wstring url_;
+};
+
+static std::wstring ResolveDevUrl() {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    std::wstring dev;
+    if (argv) {
+        for (int i = 1; i < argc; ++i) {
+            const std::wstring a(argv[i]);
+            if (a.rfind(L"--dev-url=", 0) == 0) {
+                const std::wstring u = a.substr(10);
+                if (u.rfind(L"http://localhost:", 0) == 0 || u.rfind(L"http://127.0.0.1:", 0) == 0) {
+                    dev = u;
+                }
+            }
+        }
+        LocalFree(argv);
+    }
+    return dev.empty() ? std::wstring(kVirtualOrigin) + L"index.html" : dev;
+}
+
+HRESULT HostWebviewInit() {
+    const std::wstring userData = DataDir() + L"\\webview2";
+    CreateDirectoryW(userData.c_str(), nullptr);
+    return CreateCoreWebView2EnvironmentWithOptions(nullptr, userData.c_str(), nullptr,
+                                                    new EnvironmentCompletedHandler(ResolveDevUrl()));
+}
+
+void HostWebviewResize() {
+    if (!g_controller || !g_hwnd || !IsWindow(g_hwnd)) return;
+    RECT rc{};
+    GetClientRect(g_hwnd, &rc);
+    g_controller->put_Bounds(rc);
+}
+
+void HostWebviewShutdown() {
+    if (g_webview) {
+        if (g_resToken.value) g_webview->remove_WebResourceRequested(g_resToken);
+        if (g_msgToken.value) g_webview->remove_WebMessageReceived(g_msgToken);
+        g_resToken = {};
+        g_msgToken = {};
+    }
+    g_webview.Reset();
+    g_controller.Reset();
+    g_env.Reset();
+}

@@ -1,0 +1,510 @@
+// RTX HDR for Wallpaper Engine v1.2.5 — WebView2 JSON bridge.
+// Compiles both into the native host and into headless unit tests
+// (/DRTX_WEB_BRIDGE_TEST) with no GUI or WebView2 dependency.
+#include "host_internal.h"
+
+#include <tlhelp32.h>
+
+// ---------------- Small JSON building helpers ----------------
+static std::string JBool(bool b) { return b ? "true" : "false"; }
+static std::string JInt(int v) { char b[32]; std::snprintf(b, sizeof(b), "%d", v); return b; }
+static std::string JDouble(double v) {
+    char b[64];
+    std::snprintf(b, sizeof(b), "%.6f", std::isfinite(v) ? v : 0.0);
+    return b;
+}
+static std::string JStr(const std::string& s) { return "\"" + JsonEscape(s) + "\""; }
+static std::string JWStr(const std::wstring& w) { return JStr(WideToUtf8(w)); }
+static void Append(std::string& out, const char* key, const std::string& value, bool comma = true) {
+    out += "\"";
+    out += key;
+    out += "\": ";
+    out += value;
+    if (comma) out += ",\n";
+    else out += "\n";
+}
+static const JVal* PayloadObj(const JVal& root) {
+    const JVal* p = root.Get("payload");
+    return (p && p->kind == JVal::K_OBJ) ? p : &root;
+}
+static bool GetBoolField(const JVal& root, const char* key, bool* out) {
+    const JVal* p = PayloadObj(root);
+    return p->GetBool(key, out) || root.GetBool(key, out);
+}
+static bool GetNumField(const JVal& root, const char* key, double* out) {
+    const JVal* p = PayloadObj(root);
+    return p->GetNum(key, out) || root.GetNum(key, out);
+}
+static bool GetStrField(const JVal& root, const char* key, std::string* out) {
+    const JVal* p = PayloadObj(root);
+    return p->GetStr(key, out) || root.GetStr(key, out);
+}
+
+// ---------------- Base64 mask codec (strict 294,912-byte payload) ----------------
+static int Base64Val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+bool Base64DecodeMask(const std::string& b64, std::vector<uint8_t>& out) {
+    out.clear();
+    std::string clean;
+    clean.reserve(b64.size());
+    for (unsigned char c : b64) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        clean.push_back((char)c);
+    }
+    if (clean.size() != (kMaskRawBytes / 3) * 4) return false;
+    out.reserve(kMaskRawBytes);
+    for (size_t i = 0; i < clean.size(); i += 4) {
+        int a = Base64Val((unsigned char)clean[i]);
+        int b = Base64Val((unsigned char)clean[i + 1]);
+        int c = Base64Val((unsigned char)clean[i + 2]);
+        int d = Base64Val((unsigned char)clean[i + 3]);
+        if (a < 0 || b < 0 || c < 0 || d < 0) { out.clear(); return false; }
+        unsigned int v = ((unsigned int)a << 18) | ((unsigned int)b << 12) |
+                         ((unsigned int)c << 6) | (unsigned int)d;
+        out.push_back((uint8_t)((v >> 16) & 0xFF));
+        out.push_back((uint8_t)((v >> 8) & 0xFF));
+        out.push_back((uint8_t)(v & 0xFF));
+    }
+    if (out.size() != kMaskRawBytes) { out.clear(); return false; }
+    return true;
+}
+
+std::string Base64Encode(const uint8_t* data, size_t len) {
+    static const char* kAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    for (size_t i = 0; i < len; i += 3) {
+        unsigned int v = (unsigned int)data[i] << 16;
+        if (i + 1 < len) v |= (unsigned int)data[i + 1] << 8;
+        if (i + 2 < len) v |= (unsigned int)data[i + 2];
+        out.push_back(kAlphabet[(v >> 18) & 0x3F]);
+        out.push_back(kAlphabet[(v >> 12) & 0x3F]);
+        out.push_back(i + 1 < len ? kAlphabet[(v >> 6) & 0x3F] : '=');
+        out.push_back(i + 2 < len ? kAlphabet[v & 0x3F] : '=');
+    }
+    return out;
+}
+
+// ---------------- Full state serialization ----------------
+static bool IsWallpaperEngineRunning() {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    bool found = false;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"wallpaper64.exe") == 0 ||
+                _wcsicmp(pe.szExeFile, L"wallpaper32.exe") == 0) {
+                found = true;
+                break;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+std::string BuildStateJson(bool systemDark, int previewRev) {
+    PanelUiPrefs prefs = g_uiPrefs;
+    SanitizePanelUiPrefs(prefs);
+    std::string out;
+    out.reserve(4096);
+    out += "{\n";
+    Append(out, "type", JStr("state"));
+    Append(out, "version", JStr(kPanelVersion));
+    Append(out, "systemDark", JBool(systemDark));
+    Append(out, "proxyInstalled", JBool(g_installOk));
+    Append(out, "weRunning", JBool(IsWallpaperEngineRunning()));
+    Append(out, "activeMonitor", JStr(g_activeMonKey));
+
+    out += "\"monitors\": [\n";
+    for (size_t i = 0; i < g_monitors.size(); ++i) {
+        const MonitorEntry& m = g_monitors[i];
+        out += "  {\n";
+        Append(out, "key", JStr(m.key));
+        Append(out, "device", JWStr(m.device));
+        Append(out, "x", JInt(m.x));
+        Append(out, "y", JInt(m.y));
+        Append(out, "w", JInt(m.w));
+        Append(out, "h", JInt(m.h));
+        Append(out, "primary", JBool(m.primary));
+        Append(out, "hdrOn", JBool(m.hdrOn));
+        Append(out, "sdrWhite", JDouble(m.sdrWhite));
+        Append(out, "maxLum", JDouble(m.maxLum));
+        Append(out, "wpId", JStr(m.wpId));
+        Append(out, "wpTitle", JWStr(m.wpTitle));
+        Append(out, "hasPreview", JBool(!m.previewPath.empty() && FileExistsW(m.previewPath)), false);
+        out += "  }";
+        if (i + 1 < g_monitors.size()) out += ",";
+        out += "\n";
+    }
+    out += "],\n";
+
+    out += "\"wallpaper\": {\n";
+    Append(out, "id", JStr(g_wpId));
+    Append(out, "title", JWStr(g_wpTitle));
+    Append(out, "hasProfile", JBool(g_wpHasProfile));
+    Append(out, "hdrOn", JBool(g_wpHdrOn));
+    Append(out, "hasPreview", JBool(!g_wpPreviewPath.empty() && FileExistsW(g_wpPreviewPath)));
+    Append(out, "isDesktopCapture", JBool(g_wpBgIsDesktopCapture));
+    Append(out, "previewRev", JInt(previewRev), false);
+    out += "},\n";
+
+    // Reuse the exact config serializer (including every region field).
+    out += "\"config\": ";
+    out += SerializeConfigBody(g_cfg, true, "    ");
+    out += ",\n";
+
+    out += "\"uiPrefs\": {\n";
+    Append(out, "theme", JStr(prefs.theme));
+    Append(out, "mode", JStr(prefs.mode));
+    Append(out, "ghostDrag", JBool(prefs.ghostDrag));
+    Append(out, "compactW", JInt(prefs.compactW));
+    Append(out, "compactH", JInt(prefs.compactH));
+    Append(out, "studioW", JInt(prefs.studioW));
+    Append(out, "studioH", JInt(prefs.studioH));
+    Append(out, "narrowW", JInt(prefs.narrowW));
+    Append(out, "narrowH", JInt(prefs.narrowH));
+    Append(out, "wideW", JInt(prefs.wideW));
+    Append(out, "wideH", JInt(prefs.wideH));
+    Append(out, "showOverlay", JBool(prefs.showOverlay), false);
+    out += "},\n";
+
+    Append(out, "maskHasInk", JBool(MaskHasInk(g_brushMask)));
+    Append(out, "maskRev", JInt(g_cfg.regionMaskRev), false);
+    out += "}\n";
+    return out;
+}
+
+// ---------------- Config patch parsing ----------------
+bool ApplyConfigPatchJson(const std::string& payloadJson, bool& outSaveToWallpaper,
+                          std::string& outErr) {
+    outSaveToWallpaper = false;
+    outErr.clear();
+    JVal root;
+    if (!ParseJson(payloadJson, root) || root.kind != JVal::K_OBJ) {
+        outErr = "invalid JSON object";
+        return false;
+    }
+    const JVal* patch = root.Get("config");
+    if (patch && patch->kind == JVal::K_OBJ) {
+        // setConfig with a nested "config" object.
+    } else if (root.Get("payload") && root.Get("payload")->kind == JVal::K_OBJ &&
+               (root.Get("payload")->Get("hdrEnabled") || root.Get("payload")->Get("regions") ||
+                root.Get("payload")->Get("contrast"))) {
+        patch = root.Get("payload");
+    } else {
+        patch = &root;
+    }
+
+    Config next = g_cfg;
+    ParseConfigFields(*patch, next, true);
+    NormalizeCurvePoints(next.curvePoints);
+    NormalizeRegions(next.regions);
+    g_cfg = next;
+    if (g_brushMask.size() != kMaskPixels) g_brushMask.assign(kMaskPixels, 0);
+
+    bool saveFlag = false;
+    outSaveToWallpaper = root.GetBool("saveToWallpaper", &saveFlag) ? saveFlag : g_wpHasProfile;
+    return true;
+}
+
+static std::string StateWithChangedPixels(int changedPixels) {
+    std::string s = BuildStateJson(HostGetSystemDark(), HostGetPreviewRev());
+    const size_t open = s.find('{');
+    if (open != std::string::npos) {
+        s.insert(open + 1, std::string("\"changedPixels\": ") + JInt(changedPixels) + ",");
+    }
+    return s;
+}
+
+// ---------------- Bridge message dispatch ----------------
+static std::string PushState() {
+    return BuildStateJson(HostGetSystemDark(), HostGetPreviewRev());
+}
+
+static std::string ErrorReply(const std::string& msg) {
+    return "{\"type\":\"error\",\"error\":" + JStr(msg) + "}";
+}
+
+static std::string RunRepair(HWND hwnd) {
+    wchar_t self[MAX_PATH] = {0};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    std::wstring dir = self;
+    const size_t sl = dir.find_last_of(L'\\');
+    if (sl != std::wstring::npos) dir = dir.substr(0, sl);
+    const std::wstring script = dir + L"\\repair.ps1";
+    if (!FileExistsW(script)) {
+        ShowToast(hwnd, L"未找到 repair.ps1，请使用安装包修复");
+        return "{\"type\":\"ok\",\"ran\":false}";
+    }
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    std::wstring params = L"-NoProfile -ExecutionPolicy Bypass -File \"" + script + L"\"";
+    sei.lpVerb = L"runas";
+    sei.lpFile = L"powershell.exe";
+    sei.lpParameters = params.c_str();
+    sei.nShow = SW_SHOW;
+    if (!ShellExecuteExW(&sei)) {
+        ShowToast(hwnd, L"已取消管理员权限修复");
+        return "{\"type\":\"ok\",\"ran\":false}";
+    }
+    if (sei.hProcess) {
+        WaitForSingleObject(sei.hProcess, 60000);
+        CloseHandle(sei.hProcess);
+    }
+    RefreshWallpaperAndInstall(false);
+    ShowToast(hwnd, g_installOk ? L"✓ 修复完成，组件正常" : L"修复已执行，请检查 WE 路径");
+    return "{\"type\":\"ok\",\"ran\":true}";
+}
+
+std::string HandleBridgeMessage(const std::string& rawJson, HWND hwnd) {
+    JVal root;
+    if (!ParseJson(rawJson, root) || root.kind != JVal::K_OBJ) {
+        return ErrorReply("invalid JSON message");
+    }
+    std::string type;
+    if (!root.GetStr("type", &type)) return ErrorReply("missing message type");
+
+    if (type == "ready") {
+        return PushState();
+    }
+
+    if (type == "setConfig") {
+        bool saveToWallpaper = false;
+        std::string err;
+        if (!ApplyConfigPatchJson(rawJson, saveToWallpaper, err)) return ErrorReply(err);
+        if (saveToWallpaper && !g_wpId.empty()) SaveAsWallpaperProfile();
+        else SaveCurrentSettings();
+        HostBumpPreviewRev();
+        return PushState();
+    }
+
+    if (type == "setWallpaperHdr") {
+        bool enabled = false;
+        if (!GetBoolField(root, "enabled", &enabled)) return ErrorReply("missing enabled");
+        if (!g_wpId.empty()) {
+            SetWallpaperHdr(g_wpId, enabled ? 1 : 0);
+            g_wpHdrOn = enabled;
+            HostBumpPreviewRev();
+        }
+        return PushState();
+    }
+
+    if (type == "selectMonitor") {
+        double idxD = -1.0;
+        if (!GetNumField(root, "index", &idxD)) return ErrorReply("missing index");
+        const int idx = (int)std::llround(idxD);
+        if (idx < 0 || idx >= (int)g_monitors.size()) return ErrorReply("monitor index out of range");
+        const MonitorEntry m = g_monitors[(size_t)idx];
+        if (!m.key.empty() && m.key != g_activeMonKey) {
+            SaveCurrentSettings();
+            g_activeMonKey = m.key;
+            RefreshWallpaperAndInstall(false);
+            LoadConfigForCurrentWallpaper();
+            EnsureRegions();
+            EnsureBrushLoaded();
+            HostBumpPreviewRev();
+            ShowToast(hwnd, (m.primary ? L"✓ 已切换到主屏" : L"✓ 已切换到副屏"));
+        }
+        return PushState();
+    }
+
+    if (type == "copyToOtherMonitors") {
+        SaveCurrentSettings();
+        CopySettingsToOtherMonitors();
+        HostBumpPreviewRev();
+        ShowToast(hwnd, L"✓ 已把当前显示器的设置复制到其他屏");
+        return PushState();
+    }
+
+    if (type == "saveWallpaperProfile") {
+        SaveAsWallpaperProfile();
+        ShowToast(hwnd, L"✓ 已保存当前壁纸的独立配置");
+        return PushState();
+    }
+
+    if (type == "clearWallpaperProfile") {
+        ClearWallpaperProfile();
+        HostBumpPreviewRev();
+        ShowToast(hwnd, L"✓ 已清除当前壁纸独立配置，恢复全局设置");
+        return PushState();
+    }
+
+    if (type == "updateMask") {
+        std::string b64;
+        if (!GetStrField(root, "dataBase64", &b64)) return ErrorReply("missing dataBase64");
+        std::vector<uint8_t> buf;
+        if (!Base64DecodeMask(b64, buf)) return ErrorReply("mask size must be 294912 bytes");
+        bool enableBrush = false;
+        if (!GetBoolField(root, "enableBrush", &enableBrush)) enableBrush = true;
+        if (!WriteMaskAndCommit(buf, enableBrush)) return ErrorReply("failed to write mask");
+        HostBumpPreviewRev();
+        return PushState();
+    }
+
+    if (type == "clearMask") {
+        double ch = 3.0;
+        if (!GetNumField(root, "channels", &ch)) ch = 3.0;
+        if (!ClearBrushMaskChannels((int)std::llround(ch))) return ErrorReply("failed to clear mask");
+        HostBumpPreviewRev();
+        return PushState();
+    }
+
+    if (type == "magicWand") {
+        double nx = 0.0, ny = 0.0, target = 0.0, tolerance = 22.0, feather = 2.0;
+        bool contiguous = true;
+        if (!GetNumField(root, "nx", &nx) || !GetNumField(root, "ny", &ny))
+            return ErrorReply("missing nx/ny");
+        GetNumField(root, "target", &target);
+        GetNumField(root, "tolerance", &tolerance);
+        GetNumField(root, "feather", &feather);
+        GetBoolField(root, "contiguous", &contiguous);
+
+        if (!g_wpBgBmp) {
+            EnsureWallpaperBackdrop();
+            if (!g_wpBgBmp) {
+                Bitmap* cap = CapturePrimaryDesktopToBitmap(640, 360);
+                if (cap) {
+                    ReleaseWallpaperBackdrop();
+                    g_wpBgBmp = cap;
+                    g_wpBgLoadedPath.clear();
+                    g_wpBgIsDesktopCapture = true;
+                }
+            }
+        }
+        if (!g_wpBgBmp) return ErrorReply("no preview or desktop image available");
+        EnsureBrushLoaded();
+        PushCanvasMaskUndo();
+        const int changed = ApplyMagicWandOnBitmap(g_wpBgBmp, g_brushMask, nx, ny,
+                                                   (int)std::llround(target),
+                                                   (int)std::llround(tolerance),
+                                                   contiguous,
+                                                   (int)std::llround(feather));
+        if (!CommitBrushMask()) return ErrorReply("failed to commit magic wand mask");
+        HostBumpPreviewRev();
+        return StateWithChangedPixels(changed);
+    }
+
+    if (type == "captureDesktop") {
+        if (!CaptureDesktopBackdrop(hwnd)) return ErrorReply("desktop capture failed");
+        HostBumpPreviewRev();
+        return PushState();
+    }
+
+    if (type == "openOverlay") {
+        double toolD = 0.0;
+        GetNumField(root, "tool", &toolD);
+#ifndef RTX_WEB_BRIDGE_TEST
+        if (hwnd) StartRegionOverlay(hwnd, (int)std::llround(toolD));
+#endif
+        return "{\"type\":\"ok\"}";
+    }
+
+    if (type == "pickLutFile") {
+#ifndef RTX_WEB_BRIDGE_TEST
+        wchar_t buf[1024] = {0};
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd;
+        ofn.lpstrFilter = L"3D LUT (*.cube)\0*.cube\0All Files (*.*)\0*.*\0";
+        ofn.lpstrFile = buf;
+        ofn.nMaxFile = 1024;
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if (GetOpenFileNameW(&ofn)) {
+            std::wstring path(buf);
+            if (path.size() >= 5 && _wcsicmp(path.c_str() + path.size() - 5, L".cube") == 0) {
+                g_cfg.lutPath = WideToUtf8(path);
+                g_cfg.postEnabled = true;
+                SaveCurrentSettings();
+                ShowToast(hwnd, L"✓ 已加载 3D LUT 并应用");
+                HostBumpPreviewRev();
+                return PushState();
+            }
+        }
+        return ErrorReply("lut selection cancelled or unsupported");
+#else
+        (void)hwnd;
+        return ErrorReply("lut picker unavailable in headless test");
+#endif
+    }
+
+    if (type == "runRepair") {
+        return RunRepair(hwnd);
+    }
+
+    if (type == "setUiPrefs") {
+        std::string theme, mode;
+        bool ghostDrag = false, showOverlay = false;
+        bool changed = false;
+        if (GetStrField(root, "theme", &theme)) {
+            if (theme == "system" || theme == "dark" || theme == "light") {
+                g_uiPrefs.theme = theme; changed = true;
+            } else return ErrorReply("invalid theme");
+        }
+        if (GetStrField(root, "mode", &mode)) {
+            if (mode == "compact" || mode == "studio") {
+                g_uiPrefs.mode = mode; changed = true;
+            } else return ErrorReply("invalid mode");
+        }
+        if (GetBoolField(root, "ghostDrag", &ghostDrag)) { g_uiPrefs.ghostDrag = ghostDrag; changed = true; }
+        if (GetBoolField(root, "showOverlay", &showOverlay)) { g_uiPrefs.showOverlay = showOverlay; changed = true; }
+        SanitizePanelUiPrefs(g_uiPrefs);
+        SavePanelUiPrefs();
+        const bool systemDark = HostGetSystemDark();
+        const bool dark = g_uiPrefs.theme == "dark" ? true :
+                          (g_uiPrefs.theme == "light" ? false : systemDark);
+        HostSetWindowTheme(dark);
+        (void)changed;
+        return PushState();
+    }
+
+    if (type == "setWindowMode") {
+        std::string mode;
+        if (!GetStrField(root, "mode", &mode)) return ErrorReply("missing mode");
+        if (mode != "compact" && mode != "studio") return ErrorReply("invalid mode");
+        // Persist the current window's logical client size before switching.
+        RECT cr{};
+        if (hwnd && IsWindow(hwnd)) {
+            GetClientRect(hwnd, &cr);
+            const int cw = (int)std::lround((double)(cr.right - cr.left) * (96.0 / (double)g_dpi));
+            const int ch = (int)std::lround((double)(cr.bottom - cr.top) * (96.0 / (double)g_dpi));
+            if (g_uiPrefs.mode == "compact") { g_uiPrefs.compactW = cw; g_uiPrefs.compactH = ch; }
+            else { g_uiPrefs.studioW = cw; g_uiPrefs.studioH = ch; }
+        }
+        g_uiPrefs.mode = mode;
+        SanitizePanelUiPrefs(g_uiPrefs);
+        SavePanelUiPrefs();
+        HostApplyWindowMode(mode);
+        return PushState();
+    }
+
+    if (type == "setGhostAlpha") {
+        bool active = false;
+        if (!GetBoolField(root, "active", &active)) return ErrorReply("missing active");
+        double alphaD = 0.0;
+        const bool hasAlpha = GetNumField(root, "alpha", &alphaD);
+        const int alpha = hasAlpha ? ClampI((int)std::llround(alphaD), 0, 255) : (active ? 78 : 255);
+        if (g_uiPrefs.ghostDrag) HostSetGhostAlpha(active, alpha);
+        return "{\"type\":\"ok\",\"active\":" + JBool(active) + ",\"alpha\":" + JInt(alpha) + "}";
+    }
+
+    if (type == "openDataDir") {
+#ifndef RTX_WEB_BRIDGE_TEST
+        ShellExecuteW(hwnd, L"open", DataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#else
+        (void)hwnd;
+#endif
+        return "{\"type\":\"ok\"}";
+    }
+
+    return ErrorReply("unknown bridge type: " + type);
+}

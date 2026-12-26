@@ -156,40 +156,6 @@ std::string ExtractBraceBlock(const std::string& s, size_t openBrace) {
 // ---------------- Small strict JSON reader for our own config files ----------------
 // Handles arbitrarily long strings (LUT paths), all standard escapes and \uXXXX
 // surrogate pairs, so a serialized config can always be read back losslessly.
-struct JVal {
-    enum Kind { K_NULL, K_BOOL, K_NUM, K_STR, K_ARR, K_OBJ };
-    Kind kind = K_NULL;
-    bool boolean = false;
-    double number = 0.0;
-    std::string str;
-    std::vector<JVal> arr;
-    std::vector<std::pair<std::string, JVal>> obj;
-
-    const JVal* Get(const char* key) const {
-        if (kind != K_OBJ) return nullptr;
-        for (const auto& kv : obj) if (kv.first == key) return &kv.second;
-        return nullptr;
-    }
-    bool GetBool(const char* key, bool* out) const {
-        const JVal* v = Get(key);
-        if (!v || v->kind != K_BOOL) return false;
-        *out = v->boolean;
-        return true;
-    }
-    bool GetNum(const char* key, double* out) const {
-        const JVal* v = Get(key);
-        if (!v || v->kind != K_NUM || !std::isfinite(v->number)) return false;
-        *out = v->number;
-        return true;
-    }
-    bool GetStr(const char* key, std::string* out) const {
-        const JVal* v = Get(key);
-        if (!v || v->kind != K_STR) return false;
-        *out = v->str;
-        return true;
-    }
-};
-
 class JReader {
 public:
     explicit JReader(const std::string& s) : s_(s) {}
@@ -360,7 +326,7 @@ private:
     }
 };
 
-static bool ParseJson(const std::string& text, JVal& out) {
+bool ParseJson(const std::string& text, JVal& out) {
     JReader r(text);
     return r.Parse(out);
 }
@@ -676,6 +642,12 @@ static void AppendF(std::string& out, const char* fmt, ...) {
 // Stored separately from config.json so saving window geometry never triggers
 // the DXGI proxy's config hot-reload path.
 void SanitizePanelUiPrefs(PanelUiPrefs& p) {
+    if (p.theme != "system" && p.theme != "dark" && p.theme != "light") p.theme = "system";
+    if (p.mode != "compact" && p.mode != "studio") p.mode = "compact";
+    p.compactW = ClampI(p.compactW, 360, 640);
+    p.compactH = ClampI(p.compactH, 420, 1000);
+    p.studioW = ClampI(p.studioW, 860, 2400);
+    p.studioH = ClampI(p.studioH, 620, 1500);
     p.narrowW = ClampI(p.narrowW, 460, 1600);
     p.narrowH = ClampI(p.narrowH, 620, 1400);
     p.wideW = ClampI(p.wideW, 780, 2400);
@@ -687,9 +659,17 @@ void LoadPanelUiPrefs() {
     PanelUiPrefs p;
     const std::string j = ReadAll(UiPrefsPath());
     JVal root;
+    std::string str;
     if (!j.empty() && ParseJson(j, root) && root.kind == JVal::K_OBJ) {
         double v = 0.0;
         bool b = false;
+        if (root.GetStr("theme", &str)) p.theme = str;
+        if (root.GetStr("mode", &str)) p.mode = str;
+        if (root.GetBool("ghostDrag", &b)) p.ghostDrag = b;
+        if (root.GetNum("compactW", &v)) p.compactW = RoundClampI(v, 360, 640);
+        if (root.GetNum("compactH", &v)) p.compactH = RoundClampI(v, 420, 1000);
+        if (root.GetNum("studioW", &v)) p.studioW = RoundClampI(v, 860, 2400);
+        if (root.GetNum("studioH", &v)) p.studioH = RoundClampI(v, 620, 1500);
         if (root.GetNum("narrowW", &v)) p.narrowW = RoundClampI(v, 460, 1600);
         if (root.GetNum("narrowH", &v)) p.narrowH = RoundClampI(v, 620, 1400);
         if (root.GetNum("wideW", &v)) p.wideW = RoundClampI(v, 780, 2400);
@@ -708,12 +688,22 @@ void SavePanelUiPrefs() {
     if (slash != std::wstring::npos) CreateDirectoryW(path.substr(0, slash).c_str(), nullptr);
     std::string out;
     AppendF(out, "{\n"
+                 "  \"theme\": \"%s\",\n"
+                 "  \"mode\": \"%s\",\n"
+                 "  \"ghostDrag\": %s,\n"
+                 "  \"compactW\": %d,\n"
+                 "  \"compactH\": %d,\n"
+                 "  \"studioW\": %d,\n"
+                 "  \"studioH\": %d,\n"
                  "  \"narrowW\": %d,\n"
                  "  \"narrowH\": %d,\n"
                  "  \"wideW\": %d,\n"
                  "  \"wideH\": %d,\n"
                  "  \"showOverlay\": %s\n"
                  "}\n",
+            JsonEscape(p.theme).c_str(), JsonEscape(p.mode).c_str(),
+            p.ghostDrag ? "true" : "false",
+            p.compactW, p.compactH, p.studioW, p.studioH,
             p.narrowW, p.narrowH, p.wideW, p.wideH,
             p.showOverlay ? "true" : "false");
     WriteAll(path, out);

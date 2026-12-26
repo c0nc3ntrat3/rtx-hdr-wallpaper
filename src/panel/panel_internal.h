@@ -83,6 +83,15 @@ constexpr float kMonShift = 38.0f;
 // Window size / overlay preferences persisted separately in panel-ui.json so
 // they never touch config.json (which the DXGI proxy hot-reloads).
 struct PanelUiPrefs {
+    // v1.2.5 WebView2 host preferences (theme / mode / ghost drag / per-mode sizes).
+    std::string theme = "system";   // "system" | "dark" | "light"
+    std::string mode = "compact";   // "compact" | "studio"
+    bool ghostDrag = true;
+    int compactW = 420;
+    int compactH = 600;
+    int studioW = 1120;
+    int studioH = 740;
+    // Legacy GDI panel geometry kept for backward compatibility.
     int narrowW = LOGICAL_W;
     int narrowH = LOGICAL_H;
     int wideW = LOGICAL_W_WIDE;
@@ -799,6 +808,43 @@ inline bool IsBrushTool() { return g_regionTool >= TOOL_BRUSH_HDR; }
 extern const double kCurvePreset[4][5];
 extern const wchar_t* const kCurvePresetName[4];
 
+// Small strict JSON value reader shared with the WebView2 bridge so config patches
+// and bridge messages reuse the exact same parser without duplicating logic.
+struct JVal {
+    enum Kind { K_NULL, K_BOOL, K_NUM, K_STR, K_ARR, K_OBJ };
+    Kind kind = K_NULL;
+    bool boolean = false;
+    double number = 0.0;
+    std::string str;
+    std::vector<JVal> arr;
+    std::vector<std::pair<std::string, JVal>> obj;
+
+    const JVal* Get(const char* key) const {
+        if (kind != K_OBJ) return nullptr;
+        for (const auto& kv : obj) if (kv.first == key) return &kv.second;
+        return nullptr;
+    }
+    bool GetBool(const char* key, bool* out) const {
+        const JVal* v = Get(key);
+        if (!v || v->kind != K_BOOL) return false;
+        *out = v->boolean;
+        return true;
+    }
+    bool GetNum(const char* key, double* out) const {
+        const JVal* v = Get(key);
+        if (!v || v->kind != K_NUM || !std::isfinite(v->number)) return false;
+        *out = v->number;
+        return true;
+    }
+    bool GetStr(const char* key, std::string* out) const {
+        const JVal* v = Get(key);
+        if (!v || v->kind != K_STR) return false;
+        *out = v->str;
+        return true;
+    }
+};
+bool ParseJson(const std::string& text, JVal& out);
+
 std::wstring DataDir();
 std::wstring ConfigPath();
 std::wstring CachePath();
@@ -829,6 +875,7 @@ int MiddleGrayFromWhite(double whiteNits);
 HdrRegion SanitizeRegion(const HdrRegion& in);
 void NormalizeRegions(std::vector<HdrRegion>& regs);
 void ParseConfigFields(const std::string& j, Config& c, bool includeMaster);
+void ParseConfigFields(const JVal& root, Config& c, bool includeMaster);
 
 std::wstring EnsureMaskFileNameW();
 void EnsureBrushLoaded(bool force = false);
@@ -933,6 +980,7 @@ HICON CreateAppIcon();
 
 // ---------------- Fullscreen overlay (panel_overlay.cpp) ----------------
 void CloseOverlay(bool applied, const std::wstring& msg, bool restorePanel = true);
+void SetOverlayClosedHook(void (*fn)(bool, const std::wstring&));
 bool StartRegionOverlay(HWND panel, int tool);
 bool IsOverlayActive();
 

@@ -6,6 +6,11 @@ sdk/
 *.exp
 *.obj
 *.pdb
+*.res
+.build-cache/
+src/panel-web/ui/node_modules/
+src/panel-web/ui/dist/
+src/panel-web/host/ui_bundle.html
 
 # Release archives & local build/dist binaries
 app/release/

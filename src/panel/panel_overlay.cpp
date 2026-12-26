@@ -42,6 +42,11 @@ static DWORD g_overlayLastPaint = 0;
 static bool g_overlaySuppressCaptureChange = false;
 static std::wstring g_overlayError;
 static DWORD g_overlayErrorUntil = 0;
+static void (*g_overlayClosedHook)(bool, const std::wstring&) = nullptr;
+
+void SetOverlayClosedHook(void (*fn)(bool, const std::wstring&)) {
+    g_overlayClosedHook = fn;
+}
 
 static float OverlaySc() { return (float)g_overlayDpi / 96.0f; }
 
@@ -135,6 +140,7 @@ void CloseOverlay(bool applied, const std::wstring& msg, bool restorePanel) {
         InvalidateRect(panel, nullptr, FALSE);
         if (applied) ShowToast(panel, msg.empty() ? L"✓ 已应用屏幕绘制" : msg);
     }
+    if (g_overlayClosedHook) g_overlayClosedHook(applied, msg);
 }
 
 static bool ApplyOverlayRectEllipse() {

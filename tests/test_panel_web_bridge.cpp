@@ -1,0 +1,567 @@
+// tests/test_panel_web_bridge.cpp
+// Headless (/DRTX_WEB_BRIDGE_TEST) unit tests for the v1.2.5 WebView2 JSON bridge.
+// Uses an isolated LOCALAPPDATA directory and never launches a GUI or WebView2.
+#ifndef RTX_WEB_BRIDGE_TEST
+#error "tests/test_panel_web_bridge.cpp must be compiled with /DRTX_WEB_BRIDGE_TEST"
+#endif
+
+#include "../src/panel-web/host/host_internal.h"
+
+#include <tlhelp32.h>
+
+static int g_checks = 0;
+static int g_failures = 0;
+static std::wstring g_tempRoot;
+static std::wstring g_prevLocalAppData;
+static bool g_hadPrev = false;
+
+#define CHECK(cond) do { \
+    ++g_checks; \
+    if (!(cond)) ReportFailure(__FILE__, __LINE__, #cond); \
+} while (0)
+#define CHECK_NEAR(a, e, eps) do { \
+    ++g_checks; \
+    const double av_ = (double)(a), ev_ = (double)(e); \
+    if (!(std::fabs(av_ - ev_) <= (eps))) { \
+        ++g_failures; \
+        std::printf("  FAIL %s:%d: %s = %.9g, expected %.9g\n", __FILE__, __LINE__, #a, av_, ev_); \
+    } \
+} while (0)
+
+static void ReportFailure(const char* file, int line, const char* expr) {
+    ++g_failures;
+    std::printf("  FAIL %s:%d: %s\n", file, line, expr);
+}
+
+static bool RemoveDirTree(const std::wstring& dir) {
+    const std::wstring pattern = dir + L"\\*";
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    bool ok = true;
+    do {
+        if (std::wcscmp(fd.cFileName, L".") == 0 || std::wcscmp(fd.cFileName, L"..") == 0) continue;
+        const std::wstring child = dir + L"\\" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (!RemoveDirTree(child)) ok = false;
+        } else if (!DeleteFileW(child.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) {
+            ok = false;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    if (!RemoveDirectoryW(dir.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) ok = false;
+    return ok;
+}
+
+static bool SetupIsolatedDataDir() {
+    wchar_t tmp[MAX_PATH] = {};
+    const DWORD n = GetTempPathW(MAX_PATH, tmp);
+    if (n == 0 || n >= MAX_PATH) return false;
+    std::wstring base(tmp, (size_t)n);
+    wchar_t longTmp[MAX_PATH] = {};
+    const DWORD m = GetLongPathNameW(base.c_str(), longTmp, MAX_PATH);
+    if (m > 0 && m < MAX_PATH) base.assign(longTmp, (size_t)m);
+
+    wchar_t exe[MAX_PATH] = {};
+    const DWORD en = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring exeDir;
+    if (en > 0 && en < MAX_PATH) {
+        std::wstring ep(exe, (size_t)en);
+        const size_t slash = ep.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) exeDir = ep.substr(0, slash);
+    }
+    wchar_t prev[32767] = {};
+    const DWORD pn = GetEnvironmentVariableW(L"LOCALAPPDATA", prev, 32767);
+    if (pn > 0) { g_prevLocalAppData.assign(prev, (size_t)pn); g_hadPrev = true; }
+    const std::pair<std::wstring, std::wstring> candidates[2] = {
+        { base, L"rtxhdr_web_bridge_" },
+        { exeDir, L"test_web_bridge_tmp_data_" }
+    };
+    for (const auto& cand : candidates) {
+        if (cand.first.empty()) continue;
+        std::wstring b = cand.first;
+        if (b.back() != L'\\') b.push_back(L'\\');
+        for (int attempt = 0; attempt < 100; ++attempt) {
+            std::wstring dir = b + cand.second + std::to_wstring(GetCurrentProcessId()) +
+                               L"_" + std::to_wstring(GetTickCount64()) +
+                               (attempt ? L"_" + std::to_wstring(attempt) : L"");
+            if (CreateDirectoryW(dir.c_str(), nullptr)) {
+                if (SetEnvironmentVariableW(L"LOCALAPPDATA", dir.c_str())) {
+                    g_tempRoot = dir;
+                    const std::wstring expected = dir + L"\\RtxHdrWallpaper";
+                    if (DataDir() != expected) {
+                        std::printf("  SETUP: DataDir mismatch: got %ls, expected %ls\n",
+                                    DataDir().c_str(), expected.c_str());
+                        return false;
+                    }
+                    return true;
+                }
+                RemoveDirTree(dir);
+                return false;
+            }
+            if (GetLastError() != ERROR_ALREADY_EXISTS) break;
+        }
+    }
+    return false;
+}
+
+static void RestoreEnv() {
+    SetEnvironmentVariableW(L"LOCALAPPDATA", g_hadPrev ? g_prevLocalAppData.c_str() : nullptr);
+    if (!g_tempRoot.empty()) RemoveDirTree(g_tempRoot);
+    g_tempRoot.clear();
+}
+
+static void ClearAllTestData() {
+    const std::wstring dir = DataDir();
+    RemoveDirTree(dir);
+    CreateDirectoryW(dir.c_str(), nullptr);
+}
+
+static void ResetBridgeState() {
+    g_cfg = Config();
+    g_uiPrefs = PanelUiPrefs();
+    g_activeMonKey.clear();
+    g_multiMon = false;
+    g_sdrWhite = 200.0;
+    g_maxLum = 1000.0;
+    g_wpId.clear();
+    g_wpTitle.clear();
+    g_wpPreviewPath.clear();
+    g_wpHdrOn = true;
+    g_wpHasProfile = false;
+    g_installOk = false;
+    g_weDir.clear();
+    g_monitors.clear();
+    ReleaseWallpaperBackdrop();
+    g_wpBgIsDesktopCapture = false;
+    g_brushMask.assign(kMaskPixels, 0);
+    g_brushLoadedFile.clear();
+    g_canvasMaskUndo.clear();
+    g_wandTarget = 0;
+    g_wandTolerance = 22;
+    g_wandContiguous = true;
+    g_wandFeather = 2;
+    HostSetSystemDark(false);
+    // Reset previewRev via bumping is not needed; BuildStateJson receives explicit rev.
+}
+
+static bool ParseState(const std::string& json, JVal& out) {
+    return ParseJson(json, out) && out.kind == JVal::K_OBJ;
+}
+
+static double Num(const JVal& v, const char* key) {
+    double d = 0.0;
+    v.GetNum(key, &d);
+    return d;
+}
+static bool Bool(const JVal& v, const char* key) {
+    bool b = false;
+    v.GetBool(key, &b);
+    return b;
+}
+static std::string Str(const JVal& v, const char* key) {
+    std::string s;
+    v.GetStr(key, &s);
+    return s;
+}
+static std::string ReplyType(const std::string& json) {
+    JVal v;
+    return ParseState(json, v) ? Str(v, "type") : "";
+}
+
+// ============================================================ 1. BuildStateJson
+static void TestBuildStateJson() {
+    ResetBridgeState();
+    ClearAllTestData();
+    g_installOk = true;
+    g_activeMonKey = "Monitor1";
+    g_wpId = "wp_12345";
+    g_wpTitle = L"Sunset HDR";
+    g_wpPreviewPath = DataDir() + L"\\preview.jpg";
+    WriteAll(g_wpPreviewPath, "preview");
+    g_wpHdrOn = true;
+    g_wpHasProfile = true;
+    g_wpBgIsDesktopCapture = true;
+    g_cfg.regionMaskRev = 17;
+    g_uiPrefs.theme = "dark";
+    g_uiPrefs.mode = "studio";
+    g_uiPrefs.ghostDrag = false;
+    g_uiPrefs.compactW = 480; g_uiPrefs.compactH = 720;
+    g_uiPrefs.studioW = 1440; g_uiPrefs.studioH = 900;
+
+    MonitorEntry m;
+    m.key = "Monitor1";
+    m.device = L"\\\\.\\DISPLAY1";
+    m.devicePath = "\\\\?\\DISPLAY#DEL1234";
+    m.x = 0; m.y = 0; m.w = 2560; m.h = 1440;
+    m.primary = true;
+    m.hdrOn = true;
+    m.sdrWhite = 220.0;
+    m.maxLum = 1100.0;
+    m.wpId = "wp_12345";
+    m.wpTitle = L"Sunset HDR";
+    m.previewPath = g_wpPreviewPath;
+    g_monitors.push_back(m);
+
+    Config& c = g_cfg;
+    c.hdrEnabled = true;
+    c.vsrEnabled = true;
+    c.preset = 2;
+    c.middleGrayAuto = false; c.middleGrayNits = 48;
+    c.peakAuto = false; c.peakNits = 1400;
+    c.contrast = 0.62; c.saturation = 0.58;
+    c.postEnabled = true;
+    c.highlightRolloff = 22; c.shadowLift = -7; c.vibrance = 13;
+    c.skinProtect = false; c.lutPath = "C:\\luts\\film.cube"; c.lutStrength = 80;
+    c.whiteBalanceTemp = -12; c.whiteBalanceTint = 9;
+    c.curveEnabled = true;
+    c.curvePoints[0] = 0.01; c.curvePoints[1] = 0.22; c.curvePoints[2] = 0.55;
+    c.curvePoints[3] = 0.80; c.curvePoints[4] = 0.99;
+    c.bloomStrength = 35; c.bloomThreshold = 175; c.bloomRadius = 65;
+    c.regionEnabled = true; c.regionBaseHdr = true;
+    c.regionShowBorder = true; c.regionBrushEnabled = true;
+    c.regionBrushStrength = 120; c.regionBrushLumaMin = 15;
+    c.regionBrushExcludeStrength = 70;
+    c.regionMaskFile = "wp_wp_12345.rhm";
+    c.regionMaskRev = 17; c.regionFeather = 5;
+    HdrRegion r;
+    r.mode = 2; r.shape = 3;
+    r.x = 0.1; r.y = 0.2; r.w = 0.4; r.h = 0.5;
+    r.angle = 15.0; r.radius = 30.0; r.feather = 6.5;
+    r.strength = 65.0; r.lumaMin = 12.0;
+    r.hueEnabled = true; r.hueCenter = 210.0; r.hueRange = 45.0;
+    r.temp = -18; r.contrast = 24; r.saturation = -31;
+    r.visible = false; r.inverted = true;
+    r.pts.push_back(PtNorm(0.1, 0.2));
+    r.pts.push_back(PtNorm(0.5, 0.2));
+    r.pts.push_back(PtNorm(0.3, 0.7));
+    c.regions.clear();
+    c.regions.push_back(r);
+    g_brushMask[0] = 200;
+
+    const std::string json = BuildStateJson(true, 42);
+    JVal root;
+    CHECK(ParseState(json, root));
+    CHECK(Str(root, "type") == "state");
+    CHECK(Str(root, "version") == "1.2.5");
+    CHECK(Bool(root, "systemDark"));
+    CHECK(Bool(root, "proxyInstalled"));
+    const JVal* we = root.Get("weRunning");
+    CHECK(we && we->kind == JVal::K_BOOL);
+    CHECK(Str(root, "activeMonitor") == "Monitor1");
+    CHECK(Bool(root, "maskHasInk"));
+    CHECK(Num(root, "maskRev") == 17.0);
+
+    const JVal* mons = root.Get("monitors");
+    CHECK(mons && mons->kind == JVal::K_ARR && mons->arr.size() == 1);
+    if (mons && !mons->arr.empty()) {
+        const JVal& mv = mons->arr[0];
+        CHECK(Str(mv, "key") == "Monitor1");
+        CHECK(Str(mv, "device") == "\\\\.\\DISPLAY1");
+        CHECK(Num(mv, "w") == 2560.0 && Num(mv, "h") == 1440.0);
+        CHECK(Bool(mv, "primary"));
+        CHECK(Bool(mv, "hdrOn"));
+        CHECK_NEAR(Num(mv, "sdrWhite"), 220.0, 1e-6);
+        CHECK_NEAR(Num(mv, "maxLum"), 1100.0, 1e-6);
+        CHECK(Str(mv, "wpId") == "wp_12345");
+        CHECK(Str(mv, "wpTitle") == "Sunset HDR");
+        CHECK(Bool(mv, "hasPreview"));
+    }
+    const JVal* wp = root.Get("wallpaper");
+    CHECK(wp && wp->kind == JVal::K_OBJ);
+    if (wp) {
+        CHECK(Str(*wp, "id") == "wp_12345");
+        CHECK(Str(*wp, "title") == "Sunset HDR");
+        CHECK(Bool(*wp, "hasProfile"));
+        CHECK(Bool(*wp, "hdrOn"));
+        CHECK(Bool(*wp, "hasPreview"));
+        CHECK(Bool(*wp, "isDesktopCapture"));
+        CHECK(Num(*wp, "previewRev") == 42.0);
+    }
+    const JVal* cfg = root.Get("config");
+    CHECK(cfg && cfg->kind == JVal::K_OBJ);
+    if (cfg) {
+        CHECK(Bool(*cfg, "hdrEnabled"));
+        CHECK(Bool(*cfg, "vsrEnabled"));
+        CHECK(Num(*cfg, "preset") == 2.0);
+        CHECK(Num(*cfg, "middleGrayAuto") == 0.0);
+        CHECK(Num(*cfg, "middleGrayNits") == 48.0);
+        CHECK(Num(*cfg, "peakAuto") == 0.0);
+        CHECK(Num(*cfg, "peakNits") == 1400.0);
+        CHECK_NEAR(Num(*cfg, "contrast"), 0.62, 1e-6);
+        CHECK_NEAR(Num(*cfg, "saturation"), 0.58, 1e-6);
+        CHECK(Bool(*cfg, "postEnabled"));
+        CHECK(Num(*cfg, "highlightRolloff") == 22.0);
+        CHECK(Num(*cfg, "shadowLift") == -7.0);
+        CHECK(Num(*cfg, "vibrance") == 13.0);
+        CHECK(!Bool(*cfg, "skinProtect"));
+        CHECK(Str(*cfg, "lutPath") == "C:\\luts\\film.cube");
+        CHECK(Num(*cfg, "lutStrength") == 80.0);
+        CHECK(Num(*cfg, "whiteBalanceTemp") == -12.0);
+        CHECK(Num(*cfg, "whiteBalanceTint") == 9.0);
+        CHECK(Bool(*cfg, "curveEnabled"));
+        const JVal* cp = cfg->Get("curvePoints");
+        CHECK(cp && cp->kind == JVal::K_ARR && cp->arr.size() == 5);
+        if (cp && cp->arr.size() == 5) CHECK_NEAR(cp->arr[2].number, 0.55, 1e-6);
+        CHECK(Num(*cfg, "bloomStrength") == 35.0);
+        CHECK(Num(*cfg, "bloomThreshold") == 175.0);
+        CHECK(Num(*cfg, "bloomRadius") == 65.0);
+        CHECK(Bool(*cfg, "regionEnabled"));
+        CHECK(Bool(*cfg, "regionBaseHdr"));
+        CHECK(Bool(*cfg, "regionShowBorder"));
+        CHECK(Bool(*cfg, "regionBrushEnabled"));
+        CHECK(Num(*cfg, "regionBrushStrength") == 120.0);
+        CHECK(Num(*cfg, "regionBrushLumaMin") == 15.0);
+        CHECK(Num(*cfg, "regionBrushExcludeStrength") == 70.0);
+        CHECK(Str(*cfg, "regionMaskFile") == "wp_wp_12345.rhm");
+        CHECK(Num(*cfg, "regionMaskRev") == 17.0);
+        CHECK(Num(*cfg, "regionFeather") == 5.0);
+        const JVal* regs = cfg->Get("regions");
+        CHECK(regs && regs->kind == JVal::K_ARR && regs->arr.size() == 1);
+        if (regs && !regs->arr.empty()) {
+            const JVal& rv = regs->arr[0];
+            CHECK(Num(rv, "mode") == 2.0 && Num(rv, "shape") == 3.0);
+            CHECK_NEAR(Num(rv, "x"), 0.1, 1e-6);
+            CHECK_NEAR(Num(rv, "y"), 0.2, 1e-6);
+            CHECK_NEAR(Num(rv, "w"), 0.4, 1e-6);
+            CHECK_NEAR(Num(rv, "h"), 0.5, 1e-6);
+            CHECK_NEAR(Num(rv, "angle"), 15.0, 1e-6);
+            CHECK_NEAR(Num(rv, "radius"), 30.0, 1e-6);
+            CHECK_NEAR(Num(rv, "feather"), 6.5, 1e-6);
+            CHECK_NEAR(Num(rv, "strength"), 65.0, 1e-6);
+            CHECK_NEAR(Num(rv, "lumaMin"), 12.0, 1e-6);
+            CHECK(Bool(rv, "hueEnabled"));
+            CHECK_NEAR(Num(rv, "hueCenter"), 210.0, 1e-6);
+            CHECK_NEAR(Num(rv, "hueRange"), 45.0, 1e-6);
+            CHECK(Num(rv, "temp") == -18.0);
+            CHECK(Num(rv, "contrast") == 24.0);
+            CHECK(Num(rv, "saturation") == -31.0);
+            CHECK(!Bool(rv, "visible"));
+            CHECK(Bool(rv, "inverted"));
+            const JVal* pts = rv.Get("pts");
+            CHECK(pts && pts->kind == JVal::K_ARR && pts->arr.size() == 3);
+        }
+    }
+    const JVal* ui = root.Get("uiPrefs");
+    CHECK(ui && ui->kind == JVal::K_OBJ);
+    if (ui) {
+        CHECK(Str(*ui, "theme") == "dark");
+        CHECK(Str(*ui, "mode") == "studio");
+        CHECK(!Bool(*ui, "ghostDrag"));
+        CHECK(Num(*ui, "compactW") == 480.0 && Num(*ui, "compactH") == 720.0);
+        CHECK(Num(*ui, "studioW") == 1440.0 && Num(*ui, "studioH") == 900.0);
+        CHECK(Num(*ui, "narrowW") == LOGICAL_W);
+        CHECK(Num(*ui, "wideW") == LOGICAL_W_WIDE);
+        CHECK(Bool(*ui, "showOverlay"));
+    }
+}
+
+// ============================================================ 2. ApplyConfigPatchJson
+static void TestApplyConfigPatchJson() {
+    ResetBridgeState();
+    bool saveToWp = true;
+    std::string err;
+    CHECK(ApplyConfigPatchJson("{\"contrast\": 0.77}", saveToWp, err));
+    CHECK(err.empty());
+    CHECK_NEAR(g_cfg.contrast, 0.77, 1e-6);
+    CHECK_NEAR(g_cfg.saturation, 0.50, 1e-6);
+    CHECK(g_cfg.hdrEnabled);
+
+    // Full patch with explicit empty regions (0-mask clear) and curve normalization.
+    const std::string full = R"JSON({
+      "hdrEnabled": false, "vsrEnabled": true, "preset": 2,
+      "middleGrayAuto": false, "middleGrayNits": 66, "peakAuto": false, "peakNits": 1800,
+      "contrast": 0.80, "saturation": 0.70,
+      "postEnabled": true, "highlightRolloff": 40, "shadowLift": -20, "vibrance": 30,
+      "skinProtect": false, "lutPath": "C:\\a.cube", "lutStrength": 55,
+      "whiteBalanceTemp": -40, "whiteBalanceTint": 40,
+      "curveEnabled": true, "curvePoints": [-0.2, 0.9, 0.4, 1.5, 0.2],
+      "bloomStrength": 60, "bloomThreshold": 250, "bloomRadius": 90,
+      "regionEnabled": true, "regionBaseHdr": true, "regionShowBorder": true,
+      "regionBrushEnabled": true, "regionBrushStrength": 140,
+      "regionBrushLumaMin": 30, "regionBrushExcludeStrength": 45,
+      "regionMaskFile": "global.rhm", "regionMaskRev": 9, "regionFeather": 8,
+      "regions": []
+    })JSON";
+    CHECK(ApplyConfigPatchJson(full, saveToWp, err));
+    CHECK(g_cfg.regions.empty());
+    CHECK(!g_cfg.hdrEnabled && g_cfg.vsrEnabled);
+    CHECK(g_cfg.middleGrayNits == 66 && g_cfg.peakNits == 1800);
+    CHECK(g_cfg.postEnabled && g_cfg.highlightRolloff == 40 && g_cfg.shadowLift == -20);
+    CHECK(g_cfg.vibrance == 30 && !g_cfg.skinProtect && g_cfg.lutStrength == 55);
+    CHECK(g_cfg.whiteBalanceTemp == -40 && g_cfg.whiteBalanceTint == 40);
+    CHECK(g_cfg.curveEnabled && g_cfg.bloomStrength == 60 && g_cfg.bloomThreshold == 250);
+    CHECK(g_cfg.regionBaseHdr && g_cfg.regionShowBorder && g_cfg.regionBrushEnabled);
+    CHECK(g_cfg.regionBrushStrength == 140 && g_cfg.regionBrushLumaMin == 30);
+    CHECK(g_cfg.regionBrushExcludeStrength == 45 && g_cfg.regionMaskRev == 9);
+    CHECK_NEAR(g_cfg.curvePoints[0], 0.0, 1e-9);
+    CHECK_NEAR(g_cfg.curvePoints[1], 0.9, 1e-9);
+    CHECK_NEAR(g_cfg.curvePoints[2], 0.9, 1e-9);
+    CHECK_NEAR(g_cfg.curvePoints[3], 1.0, 1e-9);
+    CHECK_NEAR(g_cfg.curvePoints[4], 1.0, 1e-9);
+
+    // Per-layer local grade + visible/inverted/pts patch.
+    const std::string regionPatch = R"JSON({"regions": [
+      {"mode": 1, "shape": 3, "temp": -25, "contrast": 33, "saturation": -44,
+       "visible": false, "inverted": true,
+       "pts": [[0.1, 0.1], [0.9, 0.1], [0.5, 0.8]]}
+    ]})JSON";
+    CHECK(ApplyConfigPatchJson(regionPatch, saveToWp, err));
+    CHECK(g_cfg.regions.size() == 1);
+    if (!g_cfg.regions.empty()) {
+        const HdrRegion& r = g_cfg.regions[0];
+        CHECK(r.mode == 1 && r.shape == 3);
+        CHECK(r.temp == -25 && r.contrast == 33 && r.saturation == -44);
+        CHECK(!r.visible && r.inverted);
+        CHECK(r.pts.size() == 3);
+    }
+
+    CHECK(!ApplyConfigPatchJson("{broken", saveToWp, err));
+    CHECK(!err.empty());
+    CHECK(!ApplyConfigPatchJson("[]", saveToWp, err));
+    CHECK(!err.empty());
+}
+
+// ============================================================ 3. Base64 mask codec
+static void TestBase64Mask() {
+    std::vector<uint8_t> src(kMaskRawBytes);
+    for (size_t i = 0; i < src.size(); ++i) src[i] = (uint8_t)((i * 37 + 11) & 0xFF);
+    const std::string b64 = Base64Encode(src.data(), src.size());
+    CHECK(b64.size() == (kMaskRawBytes / 3) * 4);
+    std::vector<uint8_t> dec;
+    CHECK(Base64DecodeMask(b64, dec));
+    CHECK(dec == src);
+    CHECK(!Base64DecodeMask(b64.substr(0, b64.size() - 4), dec));
+    CHECK(dec.empty());
+    CHECK(!Base64DecodeMask(b64 + "AAAA", dec));
+    std::string corrupted = b64;
+    corrupted[10] = '!';
+    CHECK(!Base64DecodeMask(corrupted, dec));
+    CHECK(!Base64DecodeMask("", dec));
+}
+
+// ============================================================ 4. Bridge message dispatch
+static void TestBridgeMessages() {
+    ResetBridgeState();
+    ClearAllTestData();
+    g_wpId = "wallpaper_42";
+    g_wpTitle = L"Test Wallpaper";
+    g_installOk = true;
+    MonitorEntry m;
+    m.key = "Monitor0"; m.device = L"\\\\.\\DISPLAY1"; m.w = 1920; m.h = 1080;
+    m.primary = true; m.hdrOn = true; m.wpId = "wallpaper_42"; m.wpTitle = g_wpTitle;
+    g_monitors.push_back(m);
+    g_activeMonKey = "Monitor0";
+
+    // ready
+    JVal root;
+    CHECK(ParseState(HandleBridgeMessage("{\"type\":\"ready\"}", nullptr), root));
+    CHECK(Str(root, "version") == "1.2.5");
+
+    // setUiPrefs + panel-ui.json persistence
+    CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"setUiPrefs","theme":"light","mode":"studio","ghostDrag":false,"showOverlay":false})JSON",
+                                        nullptr), root));
+    const JVal* ui = root.Get("uiPrefs");
+    CHECK(ui && Str(*ui, "theme") == "light" && Str(*ui, "mode") == "studio");
+    CHECK(ui && !Bool(*ui, "ghostDrag") && !Bool(*ui, "showOverlay"));
+    LoadPanelUiPrefs();
+    CHECK(g_uiPrefs.theme == "light" && g_uiPrefs.mode == "studio");
+    CHECK(!g_uiPrefs.ghostDrag && !g_uiPrefs.showOverlay);
+    CHECK(!FileExistsW(ConfigPath())); // ui prefs never touch config.json
+
+    CHECK(!ParseState(HandleBridgeMessage(R"JSON({"type":"setUiPrefs","theme":"rainbow"})JSON", nullptr), root)
+          || Str(root, "type") == "error");
+
+    // setWindowMode persists mode and geometry into panel-ui.json only
+    CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"setWindowMode","mode":"compact"})JSON", nullptr), root));
+    ui = root.Get("uiPrefs");
+    CHECK(ui && Str(*ui, "mode") == "compact");
+    LoadPanelUiPrefs();
+    CHECK(g_uiPrefs.mode == "compact");
+    CHECK(!FileExistsW(ConfigPath()));
+    CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"setWindowMode","mode":"studio"})JSON", nullptr), root));
+    LoadPanelUiPrefs();
+    CHECK(g_uiPrefs.mode == "studio");
+    CHECK(!FileExistsW(ConfigPath()));
+    CHECK(ReplyType(HandleBridgeMessage(R"JSON({"type":"setWindowMode","mode":"bad"})JSON", nullptr)) == "error");
+
+    // setConfig (global) and setConfig with saveToWallpaper
+    CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"setConfig","contrast":0.73})JSON", nullptr), root));
+    CHECK_NEAR(g_cfg.contrast, 0.73, 1e-6);
+    CHECK(FileExistsW(ConfigPath()));
+    CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"setConfig","saveToWallpaper":true,"saturation":0.66})JSON",
+                                        nullptr), root));
+    CHECK_NEAR(g_cfg.saturation, 0.66, 1e-6);
+    auto profiles = ReadProfilesMap();
+    CHECK(profiles.find("wallpaper_42") != profiles.end());
+
+    // setWallpaperHdr
+    CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"setWallpaperHdr","enabled":false})JSON", nullptr), root));
+    const JVal* wp = root.Get("wallpaper");
+    CHECK(wp && !Bool(*wp, "hdrOn"));
+    CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"setWallpaperHdr","enabled":true})JSON", nullptr), root));
+
+    // saveWallpaperProfile / clearWallpaperProfile
+    CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"saveWallpaperProfile"})JSON", nullptr), root));
+    CHECK(g_wpHasProfile);
+    CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"clearWallpaperProfile"})JSON", nullptr), root));
+    CHECK(!g_wpHasProfile);
+
+    // updateMask (valid & invalid size) / clearMask
+    std::vector<uint8_t> mask(kMaskRawBytes, 0);
+    mask[0] = 123; mask[1] = 200;
+    const std::string b64 = Base64Encode(mask.data(), mask.size());
+    CHECK(ParseState(HandleBridgeMessage("{\"type\":\"updateMask\",\"dataBase64\":\"" + b64 +
+                                         "\",\"enableBrush\":true}", nullptr), root));
+    CHECK(g_brushMask[0] == 123 && g_brushMask[1] == 200);
+    CHECK(Bool(root, "maskHasInk"));
+    CHECK(ReplyType(HandleBridgeMessage("{\"type\":\"updateMask\",\"dataBase64\":\"AAAA\"}", nullptr)) == "error");
+    CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"clearMask","channels":1})JSON", nullptr), root));
+    CHECK(g_brushMask[0] == 0 && g_brushMask[1] == 200);
+    CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"clearMask","channels":3})JSON", nullptr), root));
+    CHECK(!Bool(root, "maskHasInk"));
+
+    // setGhostAlpha (ghostDrag disabled by setUiPrefs -> still reports computed alpha)
+    CHECK(ReplyType(HandleBridgeMessage(R"JSON({"type":"setGhostAlpha","active":true})JSON", nullptr)) == "ok");
+    CHECK(ReplyType(HandleBridgeMessage(R"JSON({"type":"setGhostAlpha","active":false,"alpha":255})JSON", nullptr)) == "ok");
+
+    // selectMonitor / copyToOtherMonitors
+    CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"selectMonitor","index":0})JSON", nullptr), root));
+    CHECK(ReplyType(HandleBridgeMessage(R"JSON({"type":"selectMonitor","index":99})JSON", nullptr)) == "error");
+    CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"copyToOtherMonitors"})JSON", nullptr), root));
+
+    // openOverlay / pickLutFile are guarded in headless mode; runRepair / openDataDir are safe no-ops
+    CHECK(ReplyType(HandleBridgeMessage(R"JSON({"type":"openOverlay","tool":0})JSON", nullptr)) == "ok");
+    CHECK(ReplyType(HandleBridgeMessage(R"JSON({"type":"pickLutFile"})JSON", nullptr)) == "error");
+    CHECK(ReplyType(HandleBridgeMessage(R"JSON({"type":"runRepair"})JSON", nullptr)) == "ok");
+    CHECK(ReplyType(HandleBridgeMessage(R"JSON({"type":"openDataDir"})JSON", nullptr)) == "ok");
+    CHECK(ReplyType(HandleBridgeMessage("{}", nullptr)) == "error");
+    CHECK(ReplyType(HandleBridgeMessage("not json", nullptr)) == "error");
+}
+
+int main() {
+    std::printf("RTX HDR WebView2 bridge tests (headless, isolated data dir)\n");
+    if (!SetupIsolatedDataDir()) {
+        std::printf("FATAL: could not create isolated LOCALAPPDATA directory\n");
+        return 1;
+    }
+    GdiplusStartupInput gsi;
+    ULONG_PTR gdipToken = 0;
+    const Status gdipStatus = GdiplusStartup(&gdipToken, &gsi, nullptr);
+    CHECK(gdipStatus == Ok);
+    HostInitShims();
+    if (gdipStatus == Ok) {
+        std::printf("[1/4] BuildStateJson completeness\n");
+        TestBuildStateJson();
+        std::printf("[2/4] ApplyConfigPatchJson partial/full/empty-regions/curve\n");
+        TestApplyConfigPatchJson();
+        std::printf("[3/4] Base64 mask codec strict length\n");
+        TestBase64Mask();
+        std::printf("[4/4] bridge dispatch + uiPrefs/windowMode persistence\n");
+        TestBridgeMessages();
+    }
+    if (gdipStatus == Ok) GdiplusShutdown(gdipToken);
+    RestoreEnv();
+    std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+}
