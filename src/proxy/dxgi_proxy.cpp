@@ -211,6 +211,10 @@ struct HdrRegion {
     float hueCenter = 180.0f; // degrees [0, 360]
     float hueRange = 35.0f;   // degrees [5, 90]
     std::vector<float> pts; // flat x,y pairs in normalized UV, 3..12 points
+    // v1.2.1 per-layer local colour grade (all [-50, +50], 0 = neutral)
+    float temp = 0.0f;         // local colour temperature
+    float contrast = 0.0f;     // local contrast
+    float saturation = 0.0f;   // local saturation
 };
 
 struct Params {
@@ -229,6 +233,14 @@ struct Params {
     int skinProtect = 1;           // 0 or 1
     std::string lutPath;           // UTF-8 path to .cube 3D LUT
     double lutStrength = 100.0;    // 0..100
+    // v1.2.1 professional grade / selective bloom
+    int whiteBalanceTemp = 0;      // -50..+50 (negative = cool blue, positive = warm gold)
+    int whiteBalanceTint = 0;      // -50..+50 (negative = green, positive = magenta)
+    int curveEnabled = 0;          // 0/1: 5-point HDR luminance curve
+    float curvePoints[5] = { 0.0f, 0.25f, 0.50f, 0.75f, 1.0f };
+    int bloomStrength = 0;         // 0..100 %, 0 = completely off
+    int bloomThreshold = 150;      // 100..300 % of the SDR white level
+    int bloomRadius = 50;          // 10..100 %
 
     // Custom region HDR parameters (shared schema with config.json / wallpaper-profiles.json)
     // v2 layered engine. regionInvert / regionFeather are legacy v1 fields that
@@ -241,12 +253,13 @@ struct Params {
     int regionBrushEnabled = 0;
     double regionBrushStrength = 100.0; // 0..150 (%)
     double regionBrushLumaMin = 0.0;    // 0..95 (%) 0 = gate off
+    double regionBrushExcludeStrength = 100.0; // 0..100 (%) SDR-exclude brush blend strength
     std::string regionMaskFile;    // safe basename under DataDir\masks
     int regionMaskRev = 0;         // bumped by the panel to trigger a mask reload
     std::vector<HdrRegion> regions; // 1..8 layers bottom->top; empty => default left half (v1 fallback)
 };
 
-// RegionP constant buffer: exactly 83 float4 = 1,328 bytes in the HLSL order.
+// RegionP constant buffer: exactly 91 float4 = 1,456 bytes in the HLSL order.
 struct alignas(16) RegionCB {
     float meta[4];        // float4 slot 0
     float screen[4];      // slot 1
@@ -256,9 +269,10 @@ struct alignas(16) RegionCB {
     float effect[8][4];   // slots 19..26
     float hue[8][4];      // slots 27..34
     float polyPts[48][4]; // slots 35..82 (96 vertex slots, 2 per float4)
+    float color[8][4];    // slots 83..90 (local temp / contrast / saturation, reserved)
 };
-static_assert(sizeof(RegionCB) == 1328, "RegionP must be 1328 bytes");
-static_assert(sizeof(RegionCB) == 83 * 16, "RegionP must be 83 float4");
+static_assert(sizeof(RegionCB) == 1456, "RegionP must be 1456 bytes");
+static_assert(sizeof(RegionCB) == 91 * 16, "RegionP must be 91 float4");
 static_assert(offsetof(RegionCB, meta) == 0 * 16, "g_regMeta slot");
 static_assert(offsetof(RegionCB, screen) == 1 * 16, "g_regScreen slot");
 static_assert(offsetof(RegionCB, brush) == 2 * 16, "g_regBrush slot");
@@ -267,14 +281,24 @@ static_assert(offsetof(RegionCB, style) == 11 * 16, "g_regStyle base slot");
 static_assert(offsetof(RegionCB, effect) == 19 * 16, "g_regEffect base slot");
 static_assert(offsetof(RegionCB, hue) == 27 * 16, "g_regHue base slot");
 static_assert(offsetof(RegionCB, polyPts) == 35 * 16, "g_regPolyPts base slot");
+static_assert(offsetof(RegionCB, color) == 83 * 16, "g_regColor base slot");
 static_assert(sizeof(RegionCB::rects) == 8 * 16, "8 region rects");
 static_assert(sizeof(RegionCB::polyPts) == 48 * 16, "96 packed vertices");
+static_assert(sizeof(RegionCB::color) == 8 * 16, "8 local colour slots");
 
-static Params g_params;
-static ULONGLONG g_paramsStamp = 0;
-static ULONGLONG g_wpStamp = 0;
-static ULONGLONG g_weCfgStamp = 0;
-static ULONGLONG g_profStamp = 0;
+// PostP constant buffer: exactly 4 float4 = 64 bytes in the HLSL order.
+struct alignas(16) PostCB {
+    float pp0[4]; // sdrWhite, peak, rolloff, shadowLift
+    float pp1[4]; // vibrance, skinProtect, lutStrength, lutSize
+    float pp2[4]; // wbTemp [-1..1], wbTint [-1..1], curveEnabled [0/1], bloomStrength [0..1]
+    float pp3[4]; // bloomThreshold [1..3], bloomRadius [0.1..1], hasBloomTex [0/1], reserved
+};
+static_assert(sizeof(PostCB) == 64, "PostP must be 64 bytes");
+static_assert(sizeof(PostCB) == 4 * 16, "PostP must be 4 float4");
+static_assert(offsetof(PostCB, pp0) == 0 * 16, "g_pp0 slot");
+static_assert(offsetof(PostCB, pp1) == 1 * 16, "g_pp1 slot");
+static_assert(offsetof(PostCB, pp2) == 2 * 16, "g_pp2 slot");
+static_assert(offsetof(PostCB, pp3) == 3 * 16, "g_pp3 slot");
 
 static std::string CurrentWallpaperId(const wchar_t* weDir);
 static int LookupWallpaper(const std::string& id);
@@ -284,27 +308,60 @@ static bool IsJsonWs(char c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
 
-// Returns the index right after the ':' that follows "key", or npos. Verifies
-// that the key token is followed by optional whitespace and a colon, so e.g.
-// "regionBaseHdrFoo" or a key inside a string value is not mistaken for "key".
-static size_t FindJsonKeyColon(const std::string& s, const char* key) {
-    std::string k = std::string("\"") + key + "\"";
-    size_t pos = 0;
-    while ((pos = s.find(k, pos)) != std::string::npos) {
-        size_t i = pos + k.size();
+// Returns the index right after the ':' that follows "key", or npos; matches
+// only keys that are direct members of the
+// root JSON object: nested objects/arrays (e.g. a region's local "contrast" or
+// "saturation" inside "regions") are skipped. This prevents a monitor override
+// or profile block from accidentally picking up nested layer fields as its
+// top-level grade parameters.
+static size_t FindTopLevelKeyColon(const std::string& s, const char* key) {
+    const std::string k = std::string("\"") + key + "\"";
+    size_t i = 0;
+    while (i < s.size() && IsJsonWs(s[i])) i++;
+    if (i + 2 < s.size() && (unsigned char)s[i] == 0xEF && (unsigned char)s[i + 1] == 0xBB && (unsigned char)s[i + 2] == 0xBF) {
+        i += 3; // tolerate a UTF-8 BOM written by an external editor
         while (i < s.size() && IsJsonWs(s[i])) i++;
-        if (i < s.size() && s[i] == ':') return i + 1;
-        pos = i;
+    }
+    if (i >= s.size() || s[i] != '{') return std::string::npos;
+    i++;
+    int depth = 0; // nesting depth inside the root object
+    while (i < s.size()) {
+        const char c = s[i];
+        if (c == '"') {
+            const size_t start = i;
+            i++;
+            while (i < s.size()) {
+                if (s[i] == '\\' && i + 1 < s.size()) { i += 2; continue; }
+                if (s[i] == '"') { i++; break; }
+                i++;
+            }
+            if (depth == 0) {
+                size_t j = i;
+                while (j < s.size() && IsJsonWs(s[j])) j++;
+                if (j < s.size() && s[j] == ':' && i - start == k.size() && s.compare(start, k.size(), k) == 0) {
+                    return j + 1;
+                }
+            }
+            continue;
+        }
+        if (c == '{' || c == '[') { depth++; i++; continue; }
+        if (c == '}' || c == ']') {
+            if (depth == 0) break; // closing brace of the root object
+            depth--;
+            i++;
+            continue;
+        }
+        i++;
     }
     return std::string::npos;
 }
 
 static bool HasJsonKey(const std::string& s, const char* key) {
-    return FindJsonKeyColon(s, key) != std::string::npos;
+    return FindTopLevelKeyColon(s, key) != std::string::npos;
 }
 
 static bool ReadJsonBool(const std::string& s, const char* key, int& out) {
-    size_t i = FindJsonKeyColon(s, key);
+    size_t i = FindTopLevelKeyColon(s, key);
     if (i == std::string::npos) return false;
     while (i < s.size() && IsJsonWs(s[i])) i++;
     if (i >= s.size()) return false;
@@ -327,7 +384,7 @@ static bool ReadJsonBool(const std::string& s, const char* key, int& out) {
 // Strict number read: finite only, must be a complete numeric token. A missing
 // or non-finite value returns false so the caller keeps its sanitized default.
 static bool ReadJsonNumber(const std::string& s, const char* key, double& out) {
-    size_t p = FindJsonKeyColon(s, key);
+    size_t p = FindTopLevelKeyColon(s, key);
     if (p == std::string::npos) return false;
     while (p < s.size() && IsJsonWs(s[p])) p++;
     if (p >= s.size()) return false;
@@ -342,7 +399,7 @@ static bool ReadJsonNumber(const std::string& s, const char* key, double& out) {
 }
 
 static bool ReadJsonString(const std::string& s, const char* key, std::string& out) {
-    size_t i = FindJsonKeyColon(s, key);
+    size_t i = FindTopLevelKeyColon(s, key);
     if (i == std::string::npos) return false;
     while (i < s.size() && IsJsonWs(s[i])) i++;
     if (i >= s.size() || s[i] != '"') return false;
@@ -429,6 +486,9 @@ static HdrRegion SanitizeHdrRegion(const HdrRegion& in) {
     r.hueEnabled = r.hueEnabled ? 1 : 0;
     r.hueCenter = cl(fin(r.hueCenter, 180.0f), 0.0f, 360.0f);
     r.hueRange = cl(fin(r.hueRange, 35.0f), 5.0f, 90.0f);
+    r.temp = cl(fin(r.temp, 0.0f), -50.0f, 50.0f);
+    r.contrast = cl(fin(r.contrast, 0.0f), -50.0f, 50.0f);
+    r.saturation = cl(fin(r.saturation, 0.0f), -50.0f, 50.0f);
 
     // Polygon vertices: flat x,y UV pairs; drop non-finite pairs, clamp to [0,1],
     // truncate to 12. A polygon with fewer than 3 valid points falls back to a
@@ -480,7 +540,7 @@ static size_t FindMatchingBracket(const std::string& s, size_t openPos) {
 // consumed as x,y pairs. At most 12 points (24 floats) are kept.
 static bool ParsePtsArray(const std::string& block, std::vector<float>& out) {
     out.clear();
-    size_t p = FindJsonKeyColon(block, "pts");
+    size_t p = FindTopLevelKeyColon(block, "pts");
     if (p == std::string::npos) return false;
     while (p < block.size() && IsJsonWs(block[p])) p++;
     if (p >= block.size() || block[p] != '[') return false;
@@ -512,7 +572,7 @@ static bool ParsePtsArray(const std::string& block, std::vector<float>& out) {
 // legacyMode1 forces mode=1 for all parsed layers (v1 regionInvert=true migration).
 static bool ParseRegionsArray(const std::string& json, std::vector<HdrRegion>& out, bool legacyMode1) {
     out.clear();
-    size_t colon = FindJsonKeyColon(json, "regions");
+    size_t colon = FindTopLevelKeyColon(json, "regions");
     if (colon == std::string::npos) return false;
     size_t open = colon;
     while (open < json.size() && IsJsonWs(json[open])) open++;
@@ -548,12 +608,109 @@ static bool ParseRegionsArray(const std::string& json, std::vector<HdrRegion>& o
         if (ReadJsonBool(block, "hueEnabled", b)) { r.hueEnabled = b; any = true; }
         if (ReadJsonNumber(block, "hueCenter", v)) { r.hueCenter = ClampToFloat(v, 180.0f); any = true; }
         if (ReadJsonNumber(block, "hueRange", v)) { r.hueRange = ClampToFloat(v, 35.0f); any = true; }
+        if (ReadJsonNumber(block, "temp", v)) { r.temp = ClampToFloat(v, 0.0f); any = true; }
+        if (ReadJsonNumber(block, "contrast", v)) { r.contrast = ClampToFloat(v, 0.0f); any = true; }
+        if (ReadJsonNumber(block, "saturation", v)) { r.saturation = ClampToFloat(v, 0.0f); any = true; }
         std::vector<float> rawPts;
         if (ParsePtsArray(block, rawPts)) { r.pts.swap(rawPts); any = true; }
         if (legacyMode1) r.mode = 1;
         if (any) out.push_back(SanitizeHdrRegion(r));
         p = brace + block.size();
     }
+    return true;
+}
+
+// ---- v1.2.1 5-point HDR luminance curve ----------------------------------
+// The five control points are evenly spaced on the x axis (black, shadow,
+// midtone, highlight, peak). Only their output y values are stored.
+static void SanitizeCurvePoints(float pts[5]) {
+    auto cl = [](float v, float lo, float hi) { return (std::max)(lo, (std::min)(hi, v)); };
+    for (int i = 0; i < 5; i++) pts[i] = cl(std::isfinite(pts[i]) ? pts[i] : (float)i * 0.25f, 0.0f, 1.0f);
+    // Fritsch-Carlson needs monotone data: keep the curve non-decreasing.
+    for (int i = 1; i < 5; i++) pts[i] = (std::max)(pts[i], pts[i - 1]);
+}
+
+static bool CurveIsIdentity(const float pts[5]) {
+    for (int i = 0; i < 5; i++) {
+        if (fabsf(pts[i] - (float)i * 0.25f) > 1e-4f) return false;
+    }
+    return true;
+}
+
+// Monotone cubic Hermite (Fritsch-Carlson) sampled at 256 points.
+static void BakeCurveLut(const float in[5], float out[256]) {
+    float y[5];
+    for (int i = 0; i < 5; i++) y[i] = in[i];
+    SanitizeCurvePoints(y);
+    if (CurveIsIdentity(y)) {
+        for (int i = 0; i < 256; i++) out[i] = (float)i / 255.0f; // exact identity
+        return;
+    }
+    const float h = 0.25f;
+    float d[4];
+    for (int i = 0; i < 4; i++) d[i] = (y[i + 1] - y[i]) / h;
+    float m[5];
+    m[0] = d[0];
+    m[4] = d[3];
+    for (int i = 1; i < 4; i++) m[i] = (d[i - 1] * d[i] <= 0.0f) ? 0.0f : (d[i - 1] + d[i]) * 0.5f;
+    for (int i = 0; i < 4; i++) {
+        if (fabsf(d[i]) < 1e-7f) {
+            m[i] = 0.0f;
+            m[i + 1] = 0.0f;
+            continue;
+        }
+        const float a = m[i] / d[i];
+        const float b = m[i + 1] / d[i];
+        const float s = a * a + b * b;
+        if (s > 9.0f) {
+            const float t = 3.0f / sqrtf(s);
+            m[i] = t * a * d[i];
+            m[i + 1] = t * b * d[i];
+        }
+    }
+    for (int k = 0; k < 256; k++) {
+        const float x = (float)k / 255.0f;
+        int seg = (int)(x / h);
+        if (seg > 3) seg = 3;
+        const float u = (x - (float)seg * h) / h;
+        const float u2 = u * u, u3 = u2 * u;
+        const float h00 = 2.0f * u3 - 3.0f * u2 + 1.0f;
+        const float h10 = u3 - 2.0f * u2 + u;
+        const float h01 = -2.0f * u3 + 3.0f * u2;
+        const float h11 = u3 - u2;
+        float v = h00 * y[seg] + h10 * h * m[seg] + h01 * y[seg + 1] + h11 * h * m[seg + 1];
+        out[k] = (std::max)(0.0f, (std::min)(1.0f, v));
+    }
+}
+
+// Parse "curvePoints": [y0, y1, y2, y3, y4]. Missing/invalid entries keep the
+// linear default so old v1.2.0 files and partial configs stay compatible.
+static bool ParseCurvePoints(const std::string& json, float pts[5]) {
+    size_t p = FindTopLevelKeyColon(json, "curvePoints");
+    if (p == std::string::npos) return false;
+    while (p < json.size() && IsJsonWs(json[p])) p++;
+    if (p >= json.size() || json[p] != '[') return false;
+    const size_t close = FindMatchingBracket(json, p);
+    if (close == std::string::npos) return false;
+    float vals[5] = { 0.0f, 0.25f, 0.50f, 0.75f, 1.0f };
+    int n = 0;
+    size_t i = p + 1;
+    while (i < close && n < 5) {
+        const char c = json[i];
+        if (IsJsonWs(c) || c == ',') { i++; continue; }
+        if (c == '"') { size_t q = json.find('"', i + 1); if (q == std::string::npos || q >= close) break; i = q + 1; continue; }
+        const char* start = json.c_str() + i;
+        char* end = nullptr;
+        errno = 0;
+        const double v = strtod(start, &end);
+        if (end == start) { i++; continue; }
+        vals[n] = ClampToFloat(v, (float)n * 0.25f);
+        n++;
+        i = (size_t)(end - json.c_str());
+    }
+    if (n == 0) return false;
+    SanitizeCurvePoints(vals);
+    for (int k = 0; k < 5; k++) pts[k] = vals[k];
     return true;
 }
 
@@ -575,6 +732,15 @@ static void ApplyParamsFromJson(const std::string& json, Params& p, bool include
     if (ReadJsonString(json, "lutPath", str)) p.lutPath = str;
     if (ReadJsonNumber(json, "lutStrength", v)) p.lutStrength = v;
 
+    // ---- v1.2.1 professional grade / selective bloom ----
+    if (ReadJsonNumber(json, "whiteBalanceTemp", v)) p.whiteBalanceTemp = ClampRoundToInt(v, -50, 50);
+    if (ReadJsonNumber(json, "whiteBalanceTint", v)) p.whiteBalanceTint = ClampRoundToInt(v, -50, 50);
+    if (ReadJsonBool(json, "curveEnabled", b)) p.curveEnabled = b ? 1 : 0;
+    ParseCurvePoints(json, p.curvePoints);
+    if (ReadJsonNumber(json, "bloomStrength", v)) p.bloomStrength = ClampRoundToInt(v, 0, 100);
+    if (ReadJsonNumber(json, "bloomThreshold", v)) p.bloomThreshold = ClampRoundToInt(v, 100, 300);
+    if (ReadJsonNumber(json, "bloomRadius", v)) p.bloomRadius = ClampRoundToInt(v, 10, 100);
+
     // ---- region v2 top-level fields ----
     if (ReadJsonNumber(json, "regionFeather", v)) { // legacy top-level default feather
         p.regionFeather = (std::max)(0.0, (std::min)(20.0, v));
@@ -586,6 +752,9 @@ static void ApplyParamsFromJson(const std::string& json, Params& p, bool include
     }
     if (ReadJsonNumber(json, "regionBrushLumaMin", v)) {
         p.regionBrushLumaMin = (std::max)(0.0, (std::min)(95.0, v));
+    }
+    if (ReadJsonNumber(json, "regionBrushExcludeStrength", v)) {
+        p.regionBrushExcludeStrength = (std::max)(0.0, (std::min)(100.0, v));
     }
     if (ReadJsonString(json, "regionMaskFile", str)) p.regionMaskFile = str;
     if (ReadJsonNumber(json, "regionMaskRev", v)) {
@@ -630,67 +799,11 @@ static ULONGLONG GetFileStamp(const std::wstring& path) {
     return ((ULONGLONG)fad.ftLastWriteTime.dwHighDateTime << 32) | fad.ftLastWriteTime.dwLowDateTime;
 }
 
-static void ReloadParams() {
-    static DWORD last = 0;
-    DWORD now = GetTickCount();
-    if (last && now - last < 250) return;
-    last = now;
-
-    wchar_t exe[MAX_PATH] = {0};
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::wstring weDir = exe;
-    size_t slash = weDir.find_last_of(L'\\');
-    if (slash != std::wstring::npos) weDir = weDir.substr(0, slash);
-
-    std::wstring cfgPath = DataDir() + L"\\config.json";
-    std::wstring wpPath = DataDir() + L"\\wallpapers.json";
-    std::wstring profPath = DataDir() + L"\\wallpaper-profiles.json";
-    std::wstring weCfgPath = weDir + L"\\config.json";
-
-    ULONGLONG cfgStamp = GetFileStamp(cfgPath);
-    ULONGLONG wpStamp = GetFileStamp(wpPath);
-    ULONGLONG profStamp = GetFileStamp(profPath);
-    ULONGLONG weStamp = GetFileStamp(weCfgPath);
-
-    if (cfgStamp == g_paramsStamp && wpStamp == g_wpStamp &&
-        profStamp == g_profStamp && weStamp == g_weCfgStamp) {
-        return;
-    }
-
-    g_paramsStamp = cfgStamp;
-    g_wpStamp = wpStamp;
-    g_profStamp = profStamp;
-    g_weCfgStamp = weStamp;
-
-    Params next;
-    std::string cfgJson = ReadFileA(cfgPath);
-    if (!cfgJson.empty()) ApplyParamsFromJson(cfgJson, next, true);
-
-    std::string wpId = CurrentWallpaperId(weDir.c_str());
-    int known = LookupWallpaper(wpId);
-    next.wpHdrEnabled = (known == 0) ? 0 : 1;
-
-    // Overlay per-wallpaper profile if present
-    if (!wpId.empty()) {
-        std::string profJson = ReadFileA(profPath);
-        if (!profJson.empty()) {
-            std::string key = "\"" + wpId + "\"";
-            size_t k = profJson.find(key);
-            if (k != std::string::npos) {
-                size_t colon = profJson.find(':', k + key.size());
-                size_t open = (colon != std::string::npos) ? profJson.find('{', colon) : std::string::npos;
-                std::string block = ExtractBraceBlock(profJson, open);
-                if (!block.empty()) {
-                    ApplyParamsFromJson(block, next, false);
-                }
-            }
-        }
-    }
-
-    g_params = next;
-}
-
-static std::string GetActivePrimaryMonitorPath() {
+// Resolve the CCD monitor device path (normalized the same way Wallpaper Engine
+// stores monitormap keys: '\' -> '/', high byte stripped) for the monitor that
+// hosts `hwnd`. Falls back to the primary monitor when the window/monitor cannot
+// be resolved.
+static std::string GetMonitorPathForWindow(HWND hwnd) {
     UINT32 pathCount = 0, modeCount = 0;
     if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS || pathCount == 0)
         return "";
@@ -700,11 +813,34 @@ static std::string GetActivePrimaryMonitorPath() {
         return "";
 
     UINT32 chosen = 0;
-    for (UINT32 i = 0; i < pathCount; i++) {
-        UINT32 smIdx = paths[i].sourceInfo.modeInfoIdx;
-        if (smIdx < modeCount && modes[smIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
-            const POINTL& pos = modes[smIdx].sourceMode.position;
-            if (pos.x == 0 && pos.y == 0) { chosen = i; break; }
+    bool matched = false;
+    HMONITOR hmon = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
+    if (hmon) {
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(hmon, &mi)) {
+            for (UINT32 i = 0; i < pathCount; i++) {
+                DISPLAYCONFIG_SOURCE_DEVICE_NAME sn{};
+                sn.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+                sn.header.size = sizeof(sn);
+                sn.header.adapterId = paths[i].sourceInfo.adapterId;
+                sn.header.id = paths[i].sourceInfo.id;
+                if (DisplayConfigGetDeviceInfo(&sn.header) == ERROR_SUCCESS &&
+                    _wcsicmp(sn.viewGdiDeviceName, mi.szDevice) == 0) {
+                    chosen = i;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!matched) {
+        for (UINT32 i = 0; i < pathCount; i++) {
+            UINT32 smIdx = paths[i].sourceInfo.modeInfoIdx;
+            if (smIdx < modeCount && modes[smIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+                const POINTL& pos = modes[smIdx].sourceMode.position;
+                if (pos.x == 0 && pos.y == 0) { chosen = i; break; }
+            }
         }
     }
 
@@ -755,40 +891,38 @@ static std::string ExtractBraceBlock(const std::string& s, size_t openBrace) {
     return "";
 }
 
-static std::string CurrentWallpaperId(const wchar_t* weDir) {
-    if (!weDir) return "";
-    std::string j = ReadFileA(std::wstring(weDir) + L"\\config.json");
-    if (j.empty()) return "";
-
-    // Resolve active primary monitor's "MonitorN" key via monitormap
-    std::string monitorKey;
-    std::string monPath = GetActivePrimaryMonitorPath();
-    if (!monPath.empty()) {
-        size_t mm = j.find("\"monitormap\"");
-        if (mm != std::string::npos) {
-            size_t mmOpen = j.find('{', mm);
-            std::string mmBlock = ExtractBraceBlock(j, mmOpen);
-            std::string keyToken = "\"" + monPath + "\"";
-            size_t hit = FindCaseInsensitive(mmBlock, keyToken);
-            if (hit != std::string::npos) {
-                size_t colon = mmBlock.find(':', hit + keyToken.size());
-                size_t objOpen = (colon != std::string::npos) ? mmBlock.find('{', colon) : std::string::npos;
-                std::string obj = ExtractBraceBlock(mmBlock, objOpen);
-                double loc = -1;
-                if (ReadJsonNumber(obj, "location", loc) && loc >= 0) {
-                    monitorKey = "Monitor" + std::to_string((int)(loc + 0.5));
-                }
-            }
-        }
+// Parse Wallpaper Engine config.json's "monitormap" -> "location" for a CCD
+// monitor device path and return its "MonitorN" key ("" when unmatched).
+static std::string MonitorKeyFromWeConfig(const std::string& j, const std::string& monPath) {
+    if (j.empty() || monPath.empty()) return "";
+    size_t mm = j.find("\"monitormap\"");
+    if (mm == std::string::npos) return "";
+    size_t mmOpen = j.find('{', mm);
+    std::string mmBlock = ExtractBraceBlock(j, mmOpen);
+    if (mmBlock.empty()) return "";
+    std::string keyToken = "\"" + monPath + "\"";
+    size_t hit = FindCaseInsensitive(mmBlock, keyToken);
+    if (hit == std::string::npos) return "";
+    size_t colon = mmBlock.find(':', hit + keyToken.size());
+    size_t objOpen = (colon != std::string::npos) ? mmBlock.find('{', colon) : std::string::npos;
+    std::string obj = ExtractBraceBlock(mmBlock, objOpen);
+    double loc = -1;
+    if (ReadJsonNumber(obj, "location", loc) && loc >= 0 && loc < 64) {
+        return "Monitor" + std::to_string((int)(loc + 0.5));
     }
+    return "";
+}
 
+// Return the raw "file" value of selectedwallpapers[monitorKey], falling back
+// to the file entry of the selectedwallpapers object itself (old primary logic).
+static std::string WallpaperFileFromWeConfig(const std::string& j, const std::string& monitorKey) {
+    if (j.empty()) return "";
     size_t wc = j.find("\"wallpaperconfig\"");
     size_t sel = j.find("\"selectedwallpapers\"", wc != std::string::npos ? wc : 0);
     if (sel == std::string::npos) return "";
     size_t selOpen = j.find('{', sel);
     std::string selBlock = ExtractBraceBlock(j, selOpen);
     if (selBlock.empty()) return "";
-
     std::string targetBlock = selBlock;
     if (!monitorKey.empty()) {
         size_t mk = selBlock.find("\"" + monitorKey + "\"");
@@ -798,7 +932,6 @@ static std::string CurrentWallpaperId(const wchar_t* weDir) {
             if (!mBlock.empty()) targetBlock = mBlock;
         }
     }
-
     size_t f = targetBlock.find("\"file\"");
     if (f == std::string::npos) return "";
     size_t colon = targetBlock.find(':', f);
@@ -807,8 +940,10 @@ static std::string CurrentWallpaperId(const wchar_t* weDir) {
     if (q1 == std::string::npos) return "";
     size_t q2 = targetBlock.find('"', q1 + 1);
     if (q2 == std::string::npos) return "";
-    std::string val = targetBlock.substr(q1 + 1, q2 - q1 - 1);
+    return targetBlock.substr(q1 + 1, q2 - q1 - 1);
+}
 
+static std::string WallpaperIdFromFileValue(const std::string& val) {
     size_t w = val.find("431960/");
     if (w == std::string::npos) w = val.find("431960\\");
     if (w != std::string::npos) {
@@ -825,6 +960,67 @@ static std::string CurrentWallpaperId(const wchar_t* weDir) {
         } else i++;
     }
     return "";
+}
+
+// Wallpaper id selected for a given monitor key (primary fallback when the
+// key is empty / not present in selectedwallpapers).
+static std::string WallpaperIdFromWeConfig(const std::string& j, const std::string& monitorKey) {
+    return WallpaperIdFromFileValue(WallpaperFileFromWeConfig(j, monitorKey));
+}
+
+// Legacy helper (primary monitor or an explicit window's monitor).
+static std::string CurrentWallpaperId(const wchar_t* weDir, HWND hwnd = nullptr) {
+    if (!weDir) return "";
+    std::string j = ReadFileA(std::wstring(weDir) + L"\\config.json");
+    if (j.empty()) return "";
+    std::string monPath = GetMonitorPathForWindow(hwnd);
+    std::string monitorKey = MonitorKeyFromWeConfig(j, monPath);
+    return WallpaperIdFromWeConfig(j, monitorKey);
+}
+
+// Extract config.json["monitors"]["MonitorN"] as its own JSON object block.
+static std::string ExtractMonitorOverride(const std::string& cfgJson, const std::string& monitorKey) {
+    if (cfgJson.empty() || monitorKey.empty()) return "";
+    size_t i = FindTopLevelKeyColon(cfgJson, "monitors");
+    if (i == std::string::npos) return "";
+    while (i < cfgJson.size() && IsJsonWs(cfgJson[i])) i++;
+    if (i >= cfgJson.size() || cfgJson[i] != '{') return "";
+    std::string monitors = ExtractBraceBlock(cfgJson, i);
+    if (monitors.empty()) return "";
+    size_t k = FindTopLevelKeyColon(monitors, monitorKey.c_str());
+    if (k == std::string::npos) return "";
+    while (k < monitors.size() && IsJsonWs(monitors[k])) k++;
+    if (k >= monitors.size() || monitors[k] != '{') return "";
+    return ExtractBraceBlock(monitors, k);
+}
+
+// Extract wallpaper-profiles.json[wpId] as a JSON object block.
+static std::string ExtractProfileBlock(const std::string& profJson, const std::string& wpId) {
+    if (profJson.empty() || wpId.empty()) return "";
+    size_t i = FindTopLevelKeyColon(profJson, wpId.c_str());
+    if (i == std::string::npos) return "";
+    while (i < profJson.size() && IsJsonWs(profJson[i])) i++;
+    if (i >= profJson.size() || profJson[i] != '{') return "";
+    return ExtractBraceBlock(profJson, i);
+}
+
+// Merge one swap-chain's effective parameters:
+//   top-level config.json -> config.json["monitors"][monitorKey] -> wallpaper profile
+// wpKnown is the wallpapers.json switch value for this monitor's wallpaper.
+static Params BuildParamsForMonitor(const std::string& cfgJson, const std::string& monitorKey,
+                                    const std::string& profJson, const std::string& wpId, int wpKnown) {
+    Params p;
+    if (!cfgJson.empty()) ApplyParamsFromJson(cfgJson, p, true);
+    if (!monitorKey.empty() && !cfgJson.empty()) {
+        std::string monBlock = ExtractMonitorOverride(cfgJson, monitorKey);
+        if (!monBlock.empty()) ApplyParamsFromJson(monBlock, p, true);
+    }
+    p.wpHdrEnabled = (wpKnown == 0) ? 0 : 1;
+    if (!wpId.empty() && !profJson.empty()) {
+        std::string block = ExtractProfileBlock(profJson, wpId);
+        if (!block.empty()) ApplyParamsFromJson(block, p, false);
+    }
+    return p;
 }
 
 static int LookupWallpaper(const std::string& id) {
@@ -844,6 +1040,8 @@ Texture2D src : register(t0);
 Texture3D lutTex : register(t1);
 Texture2D sdrSrc : register(t2);
 Texture2D brushMaskTex : register(t3);
+Texture1D curveTex : register(t4);
+Texture2D bloomTex : register(t5);
 SamplerState smp : register(s0);
 cbuffer P : register(b0) {
     float g_white;
@@ -852,24 +1050,29 @@ cbuffer P : register(b0) {
     float g_saturation;
 };
 cbuffer PostP : register(b1) {
-    float g_ppSdrWhite;
-    float g_ppPeak;
-    float g_ppRolloff;
-    float g_ppShadowLift;
-    float g_ppVibrance;
-    float g_ppSkinProtect;
-    float g_ppLutStrength;
-    float g_ppLutSize;
+    float4 g_pp0; // sdrWhite, peak, rolloff, shadowLift
+    float4 g_pp1; // vibrance, skinProtect, lutStrength, lutSize
+    float4 g_pp2; // wbTemp [-1..1], wbTint [-1..1], curveEnabled [0/1], bloomStrength [0..1]
+    float4 g_pp3; // bloomThreshold [1..3], bloomRadius [0.1..1], hasBloomTex [0/1], reserved
 };
-// Layered region HDR v2 engine. RegionP is exactly 83 float4 = 1,328 bytes:
+#define g_ppSdrWhite g_pp0.x
+#define g_ppPeak g_pp0.y
+#define g_ppRolloff g_pp0.z
+#define g_ppShadowLift g_pp0.w
+#define g_ppVibrance g_pp1.x
+#define g_ppSkinProtect g_pp1.y
+#define g_ppLutStrength g_pp1.z
+#define g_ppLutSize g_pp1.w
+// Layered region HDR v2 engine. RegionP is exactly 91 float4 = 1,456 bytes:
 //   slot 0      g_regMeta      x: regionEnabled(0/1), y: count(0..8), z: baseHdr(0/1), w: showBorder(0/1)
 //   slot 1      g_regScreen    x: aspect(w/h), y: invHeight(1.0/H px), z: postActive(0/1), w: brushEnabled(0/1)
-//   slot 2      g_regBrush     x: brushStrength(0..1.5), y: brushLumaMin(0..0.95), z: hasBrushTex(0/1), w: reserved
+//   slot 2      g_regBrush     x: brushStrength(0..1.5), y: brushLumaMin(0..0.95), z: hasBrushTex(0/1), w: excludeStrength(0..1)
 //   slots 3..10 g_regRects[8]  rect/ellipse:(x,y,w,h); gradient:(p0.x,p0.y,p1.x,p1.y)
 //   slots 11..18 g_regStyle[8] x: mode(0/1/2), y: shape(0/1/2/3), z: angleRad, w: cornerRadiusNorm(0..1)
 //   slots 19..26 g_regEffect[8] x: feather(0..0.20), y: strength(0..1.5), z: lumaMin(0..0.95), w: hueEnabled(0/1)
 //   slots 27..34 g_regHue[8]   x: hueCenterDeg, y: hueRangeDeg, z: polyOffset(vertex slots, 0..96), w: polyCount(0..12)
 //   slots 35..82 g_regPolyPts[48] two vertices per float4 (x0,y0,x1,y1), up to 96 vertices
+//   slots 83..90 g_regColor[8] x: local temp [-1..1], y: contrast [-1..1], z: saturation [-1..1], w: reserved
 cbuffer RegionP : register(b2) {
     float4 g_regMeta;
     float4 g_regScreen;
@@ -879,6 +1082,7 @@ cbuffer RegionP : register(b2) {
     float4 g_regEffect[8];
     float4 g_regHue[8];
     float4 g_regPolyPts[48];
+    float4 g_regColor[8];
 };
 struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 
@@ -1065,6 +1269,32 @@ float3 EvalHdrStrength(float3 sdrLin, float3 hdrCol, float strength, float peakW
     return min(hdrCol + max(hdrCol - sdrLin, 0.0) * ((s - 1.0) * 1.4), peakW);
 }
 
+// v1.2.1 per-layer local colour grade, applied to the layer's target colour
+// before it is blended into the composite. lc = (temp, contrast, saturation)
+// normalized to [-1, 1]; all three near zero => fast path returns c unchanged.
+float3 RegionLocalColor(float3 c, int k, float sdrW) {
+    float3 lc = g_regColor[k].xyz;
+    if (max(max(abs(lc.x), abs(lc.y)), abs(lc.z)) < 1e-4) return c;
+    if (abs(lc.x) > 1e-4) {
+        // Same energy-conserving linear RGB gain as the global white balance.
+        float3 gain = float3(1.0 + lc.x * 0.18, 1.0, 1.0 - lc.x * 0.18);
+        gain /= max(dot(gain, float3(0.2126, 0.7152, 0.0722)), 1e-4);
+        c *= gain;
+    }
+    if (abs(lc.y) > 1e-4) {
+        // HDR-safe contrast around the SDR mid-grey pivot; negative values
+        // compress toward the pivot, positive values expand, never below 0.
+        float pivot = max(sdrW * 0.5, 1e-3);
+        float slope = 1.0 + lc.y * 0.75;
+        c = max((c - pivot) * slope + pivot, 0.0);
+    }
+    if (abs(lc.z) > 1e-4) {
+        float y = dot(c, float3(0.2126, 0.7152, 0.0722));
+        c = max(lerp(float3(y, y, y), c, 1.0 + lc.z), 0.0);
+    }
+    return max(c, 0.0);
+}
+
 )";
 static const char* kShadersHlslPartB = R"(
 // Mode colors (sRGB -> linear scRGB, scaled to the active SDR white level):
@@ -1128,13 +1358,19 @@ float3 ComposeRegions(float2 uv, float3 sdrSrgb, float3 hdrCol, float sdrW, floa
         float w = spatialMask * gate;
         int mode = RegionLayerMode(k);
         float strength = g_regEffect[k].y;
+        float3 target;
         if (mode == 0) {
-            cur = lerp(cur, EvalHdrStrength(sdrLin, hdrCol, strength, peakW), w);
+            target = EvalHdrStrength(sdrLin, hdrCol, strength, peakW);
         } else if (mode == 1) {
-            cur = lerp(cur, sdrLin, w * saturate(strength));
+            target = sdrLin;
+            w *= saturate(strength);
         } else {
-            cur = lerp(cur, sdrLin * (1.0 - clamp(strength, 0.0, 0.85)), w);
+            target = sdrLin * (1.0 - clamp(strength, 0.0, 0.85));
         }
+        // v1.2.1 local colour grade (temp / contrast / saturation) on this
+        // layer's target colour; a zero-grade layer skips the work entirely.
+        target = RegionLocalColor(target, k, sdrW);
+        cur = lerp(cur, target, saturate(w));
     }
 
     // Freehand RG8 mask: R = HDR enhance weight (subject to brushLumaMin),
@@ -1144,7 +1380,7 @@ float3 ComposeRegions(float2 uv, float3 sdrSrgb, float3 hdrCol, float sdrW, floa
         float rWeight = saturate(b.r * RegionBrushLumaGate(sdrSrgb));
         float3 hdrBrush = EvalHdrStrength(sdrLin, hdrCol, g_regBrush.x, peakW);
         cur = lerp(cur, hdrBrush, rWeight);
-        cur = lerp(cur, sdrLin, saturate(b.g));
+        cur = lerp(cur, sdrLin, saturate(b.g * g_regBrush.w));
     }
 
     // Borders are drawn last (after all layers and the brush), colored by mode.
@@ -1263,6 +1499,38 @@ float4 PSPostProcess(VSOut i) : SV_Target {
         float3 gradedHdr = srgbToLinear(gradedSrgb) * scale;
         hdr = lerp(hdr, gradedHdr, g_ppLutStrength);
     }
+
+    // 5. Energy-conserving global white balance (linear RGB gain normalized so
+    //    that neutral grey keeps its exact luminance).
+    if (abs(g_pp2.x) + abs(g_pp2.y) > 0.001) {
+        float wbT = g_pp2.x, wbTint = g_pp2.y;
+        float3 wbGain = float3(1.0 + wbT * 0.18 + wbTint * 0.06,
+                               1.0 - wbTint * 0.12,
+                               1.0 - wbT * 0.18 + wbTint * 0.06);
+        wbGain /= max(dot(wbGain, float3(0.2126, 0.7152, 0.0722)), 1e-4);
+        hdr *= wbGain;
+    }
+
+    // 6. Five-point HDR luminance curve: perceptual log2 mapping [0,1] through
+    //    the 256-entry 1D LUT, inverse mapping back to linear, hue preserved.
+    if (g_pp2.z > 0.5) {
+        float y = dot(hdr, float3(0.2126, 0.7152, 0.0722));
+        if (y > 1e-5) {
+            float denom = max(log2(1.0 + peakW / sdrW * 4.0), 1e-5);
+            float t = saturate(log2(1.0 + y / sdrW * 4.0) / denom);
+            float tNew = saturate(curveTex.SampleLevel(smp, t, 0).r);
+            float yNew = max(pow(2.0, tNew * denom) - 1.0, 0.0) * sdrW * 0.25;
+            hdr *= yNew / y;
+        }
+    }
+
+    // 7. Selective HDR bloom composite (t5 holds the blurred quarter-res glow).
+    //    Added before ComposeRegions so SDR-exclude / dim regions naturally
+    //    suppress bloom spill.
+    if (g_pp3.z > 0.5 && g_pp2.w > 0.001) {
+        float3 glow = max(bloomTex.Sample(smp, i.uv).rgb, 0.0);
+        hdr += glow * (g_pp2.w * 0.65);
+    }
     }
 
     // Region compositing runs after post-processing so hdrCol is the graded HDR
@@ -1273,6 +1541,46 @@ float4 PSPostProcess(VSOut i) : SV_Target {
         hdr = ComposeRegions(i.uv, sdrSrgb, hdr, sdrW, peakW);
     }
     return float4(max(hdr, 0.0), 1.0);
+}
+
+// ================= Selective HDR Bloom passes (v1.2.1) =================
+// Soft-knee bright pass: energy above sdrW * bloomThreshold (g_pp3.x).
+float4 PSBloomExtract(VSOut i) : SV_Target {
+    float3 c = max(src.Sample(smp, i.uv).rgb, 0.0);
+    float sdrW = max(g_pp0.x, 0.5);
+    float threshold = sdrW * clamp(g_pp3.x, 1.0, 3.0);
+    float knee = max(threshold * 0.5, 1e-3);
+    float br = max(c.r, max(c.g, c.b));
+    float over = max(br - threshold, 0.0);          // hard zero below the threshold
+    float soft = saturate(over / knee);             // smoothstep soft knee above it
+    float kneeWeight = soft * soft * (3.0 - 2.0 * soft);
+    float contrib = over * kneeWeight / max(br, 1e-5);
+    return float4(max(c * contrib, 0.0), 1.0);
+}
+
+// 9-tap separable Gaussian blur, quarter resolution, step scaled by bloomRadius.
+float4 PSBloomBlurH(VSOut i) : SV_Target {
+    float2 texel = float2(g_regScreen.y / max(g_regScreen.x, 1e-3), g_regScreen.y) * 4.0;
+    float stepPx = lerp(0.6, 2.4, saturate(g_pp3.y));
+    float2 d = float2(texel.x * stepPx, 0.0);
+    float3 c = src.Sample(smp, i.uv).rgb * 0.2270270270;
+    c += (src.Sample(smp, i.uv + d * 1.0).rgb + src.Sample(smp, i.uv - d * 1.0).rgb) * 0.1945945946;
+    c += (src.Sample(smp, i.uv + d * 2.0).rgb + src.Sample(smp, i.uv - d * 2.0).rgb) * 0.1216216216;
+    c += (src.Sample(smp, i.uv + d * 3.0).rgb + src.Sample(smp, i.uv - d * 3.0).rgb) * 0.0540540541;
+    c += (src.Sample(smp, i.uv + d * 4.0).rgb + src.Sample(smp, i.uv - d * 4.0).rgb) * 0.0162162162;
+    return float4(max(c, 0.0), 1.0);
+}
+
+float4 PSBloomBlurV(VSOut i) : SV_Target {
+    float2 texel = float2(g_regScreen.y / max(g_regScreen.x, 1e-3), g_regScreen.y) * 4.0;
+    float stepPx = lerp(0.6, 2.4, saturate(g_pp3.y));
+    float2 d = float2(0.0, texel.y * stepPx);
+    float3 c = src.Sample(smp, i.uv).rgb * 0.2270270270;
+    c += (src.Sample(smp, i.uv + d * 1.0).rgb + src.Sample(smp, i.uv - d * 1.0).rgb) * 0.1945945946;
+    c += (src.Sample(smp, i.uv + d * 2.0).rgb + src.Sample(smp, i.uv - d * 2.0).rgb) * 0.1216216216;
+    c += (src.Sample(smp, i.uv + d * 3.0).rgb + src.Sample(smp, i.uv - d * 3.0).rgb) * 0.0540540541;
+    c += (src.Sample(smp, i.uv + d * 4.0).rgb + src.Sample(smp, i.uv - d * 4.0).rgb) * 0.0162162162;
+    return float4(max(c, 0.0), 1.0);
 }
 )";
 
@@ -1451,9 +1759,12 @@ struct ScState {
     ID3D11PixelShader* psNeutral = nullptr;
     ID3D11PixelShader* psHdrFallback = nullptr;
     ID3D11PixelShader* psPost = nullptr;
+    ID3D11PixelShader* psBloomExtract = nullptr;
+    ID3D11PixelShader* psBloomBlurH = nullptr;
+    ID3D11PixelShader* psBloomBlurV = nullptr;
     ID3D11Buffer* cb = nullptr;
     ID3D11Buffer* postCb = nullptr;
-    ID3D11Buffer* regionCb = nullptr; // 1328-byte DYNAMIC constant buffer (RegionP, b2)
+    ID3D11Buffer* regionCb = nullptr; // 1456-byte DYNAMIC constant buffer (RegionP, b2)
     ID3D11SamplerState* smp = nullptr;
     ID3D11RasterizerState* rsNoCull = nullptr;
 
@@ -1477,6 +1788,33 @@ struct ScState {
     int maskKeyRev = 0;        // last regionMaskRev we attempted to load
     bool maskKeyValid = false;
 
+    // v1.2.1 5-point HDR luminance curve LUT (t4). Re-baked only when the five
+    // control points change. Owned per swapchain.
+    ID3D11Texture1D* curveTex = nullptr;
+    ID3D11ShaderResourceView* curveSrv = nullptr;
+    float curveKey[5] = {};
+    bool curveKeyValid = false;
+
+    // v1.2.1 selective bloom quarter-resolution ping-pong pair (t5).
+    // Lazily allocated only while postEnabled && bloomStrength > 0.
+    ID3D11Texture2D* bloomTexA = nullptr;
+    ID3D11Texture2D* bloomTexB = nullptr;
+    ID3D11ShaderResourceView* bloomSrvA = nullptr;
+    ID3D11ShaderResourceView* bloomSrvB = nullptr;
+    ID3D11RenderTargetView* bloomRtvA = nullptr;
+    ID3D11RenderTargetView* bloomRtvB = nullptr;
+    UINT bloomW = 0, bloomH = 0;
+    bool bloomUsed = false;    // bloom passes ran successfully for this frame
+
+    // v1.2.1 per-swapchain configuration (monitor-specific Params) and the
+    // throttled hot-reload bookkeeping for this chain.
+    Params params;
+    std::string monitorKey;    // "MonitorN" resolved from WE monitormap ("" if unknown)
+    std::string wpId;          // wallpaper id selected for this chain's monitor
+    bool paramsValid = false;
+    DWORD paramsTick = 0;
+    ULONGLONG stampCfg = 0, stampWp = 0, stampProf = 0, stampWe = 0;
+
     UINT w = 0, h = 0;
     DXGI_FORMAT realFmt = DXGI_FORMAT_UNKNOWN;
     bool ready = false;
@@ -1495,6 +1833,65 @@ struct ScState {
 static std::mutex g_statesMtx;
 static std::vector<ScState*> g_states;
 
+// Per-swapchain hot reload: every 250 ms check the four file timestamps and
+// re-resolve this chain's monitor via its HWND. Rebuilds ScState::params using
+// top-level config.json -> config.json["monitors"][monitorKey] -> wallpaper profile.
+static void ReloadParamsForState(ScState* s) {
+    if (!s) return;
+    const DWORD now = GetTickCount();
+    if (s->paramsTick && now - s->paramsTick < 250) return;
+    s->paramsTick = now;
+
+    wchar_t exe[MAX_PATH] = {0};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring weDir = exe;
+    size_t slash = weDir.find_last_of(L'\\');
+    if (slash != std::wstring::npos) weDir = weDir.substr(0, slash);
+
+    const std::wstring cfgPath = DataDir() + L"\\config.json";
+    const std::wstring wpPath = DataDir() + L"\\wallpapers.json";
+    const std::wstring profPath = DataDir() + L"\\wallpaper-profiles.json";
+    const std::wstring weCfgPath = weDir + L"\\config.json";
+
+    const ULONGLONG cfgStamp = GetFileStamp(cfgPath);
+    const ULONGLONG wpStamp = GetFileStamp(wpPath);
+    const ULONGLONG profStamp = GetFileStamp(profPath);
+    const ULONGLONG weStamp = GetFileStamp(weCfgPath);
+
+    // The monitor hosting the window can change at any time (the wallpaper
+    // window is dragged / display layout changes), so resolve it on every
+    // throttled check rather than only when a file changed.
+    const std::string monPath = GetMonitorPathForWindow(s->hwnd);
+    const std::string weJson = ReadFileA(weCfgPath);
+    std::string monKey = MonitorKeyFromWeConfig(weJson, monPath);
+    // A transient CCD query failure returns no path at all: keep the last known
+    // monitor key instead of flickering to the top-level-only config.
+    if (monKey.empty() && monPath.empty() && s->paramsValid) monKey = s->monitorKey;
+
+    if (s->paramsValid && cfgStamp == s->stampCfg && wpStamp == s->stampWp &&
+        profStamp == s->stampProf && weStamp == s->stampWe && monKey == s->monitorKey) {
+        return;
+    }
+    s->stampCfg = cfgStamp;
+    s->stampWp = wpStamp;
+    s->stampProf = profStamp;
+    s->stampWe = weStamp;
+
+    const std::string cfgJson = ReadFileA(cfgPath);
+    const std::string wpId = WallpaperIdFromWeConfig(weJson, monKey);
+    const int known = LookupWallpaper(wpId);
+    const std::string profJson = ReadFileA(profPath);
+    s->params = BuildParamsForMonitor(cfgJson, monKey, profJson, wpId, known);
+    s->monitorKey = monKey;
+    s->wpId = wpId;
+    s->paramsValid = true;
+    HdrLog("params reloaded: hwnd=%p monitor=%s wp=%s known=%d hdr=%d wb=%d/%d curve=%d bloom=%d/%d/%d exclude=%d",
+           (void*)s->hwnd, monKey.c_str(), wpId.c_str(), known,
+           s->params.hdrEnabled, s->params.whiteBalanceTemp, s->params.whiteBalanceTint,
+           s->params.curveEnabled, s->params.bloomStrength, s->params.bloomThreshold,
+           s->params.bloomRadius, (int)(s->params.regionBrushExcludeStrength + 0.5));
+}
+
 static void ReleaseLut3D(ScState* s) {
     if (!s) return;
     if (s->lutSrv) { s->lutSrv->Release(); s->lutSrv = nullptr; }
@@ -1509,11 +1906,32 @@ static void ReleaseBrushMask(ScState* s) {
     if (s->brushTex) { s->brushTex->Release(); s->brushTex = nullptr; }
 }
 
+static void ReleaseCurveLut(ScState* s) {
+    if (!s) return;
+    if (s->curveSrv) { s->curveSrv->Release(); s->curveSrv = nullptr; }
+    if (s->curveTex) { s->curveTex->Release(); s->curveTex = nullptr; }
+    s->curveKeyValid = false;
+}
+
+static void ReleaseBloom(ScState* s) {
+    if (!s) return;
+    if (s->bloomSrvA) { s->bloomSrvA->Release(); s->bloomSrvA = nullptr; }
+    if (s->bloomSrvB) { s->bloomSrvB->Release(); s->bloomSrvB = nullptr; }
+    if (s->bloomRtvA) { s->bloomRtvA->Release(); s->bloomRtvA = nullptr; }
+    if (s->bloomRtvB) { s->bloomRtvB->Release(); s->bloomRtvB = nullptr; }
+    if (s->bloomTexA) { s->bloomTexA->Release(); s->bloomTexA = nullptr; }
+    if (s->bloomTexB) { s->bloomTexB->Release(); s->bloomTexB = nullptr; }
+    s->bloomW = s->bloomH = 0;
+    s->bloomUsed = false;
+}
+
 static void ReleaseProcessingResources(ScState* s) {
     if (!s) return;
     NgxHdrDestroy(s->ngx); s->ngx = nullptr;
     ReleaseLut3D(s);
     ReleaseBrushMask(s);
+    ReleaseCurveLut(s);
+    ReleaseBloom(s);
     s->maskKeyValid = false;
     s->maskKeyRev = 0;
     s->maskKeyFile.clear();
@@ -1526,6 +1944,9 @@ static void ReleaseProcessingResources(ScState* s) {
     if (s->cb) { s->cb->Release(); s->cb = nullptr; }
     if (s->rsNoCull) { s->rsNoCull->Release(); s->rsNoCull = nullptr; }
     if (s->smp) { s->smp->Release(); s->smp = nullptr; }
+    if (s->psBloomExtract) { s->psBloomExtract->Release(); s->psBloomExtract = nullptr; }
+    if (s->psBloomBlurH) { s->psBloomBlurH->Release(); s->psBloomBlurH = nullptr; }
+    if (s->psBloomBlurV) { s->psBloomBlurV->Release(); s->psBloomBlurV = nullptr; }
     if (s->psPost) { s->psPost->Release(); s->psPost = nullptr; }
     if (s->psHdrFallback) { s->psHdrFallback->Release(); s->psHdrFallback = nullptr; }
     if (s->psNeutral) { s->psNeutral->Release(); s->psNeutral = nullptr; }
@@ -1729,6 +2150,18 @@ static bool EnsureProcessingResources(ScState* s, UINT w, UINT h, DXGI_FORMAT re
     s->dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &s->psPost);
     b->Release();
 
+    if (!compile("PSBloomExtract", "ps_5_0", &b)) { s->failed = true; return false; }
+    s->dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &s->psBloomExtract);
+    b->Release();
+
+    if (!compile("PSBloomBlurH", "ps_5_0", &b)) { s->failed = true; return false; }
+    s->dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &s->psBloomBlurH);
+    b->Release();
+
+    if (!compile("PSBloomBlurV", "ps_5_0", &b)) { s->failed = true; return false; }
+    s->dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &s->psBloomBlurV);
+    b->Release();
+
     D3D11_BUFFER_DESC cbd{};
     cbd.ByteWidth = 16;
     cbd.Usage = D3D11_USAGE_DYNAMIC;
@@ -1737,11 +2170,11 @@ static bool EnsureProcessingResources(ScState* s, UINT w, UINT h, DXGI_FORMAT re
     s->dev->CreateBuffer(&cbd, nullptr, &s->cb);
 
     D3D11_BUFFER_DESC pcbd = cbd;
-    pcbd.ByteWidth = 32; // 8 floats
+    pcbd.ByteWidth = sizeof(PostCB); // PostP: 4 float4 = 64 bytes
     s->dev->CreateBuffer(&pcbd, nullptr, &s->postCb);
 
     D3D11_BUFFER_DESC rcbd = cbd;
-    rcbd.ByteWidth = sizeof(RegionCB); // RegionP: 83 float4 = 1328 bytes (16-byte aligned)
+    rcbd.ByteWidth = sizeof(RegionCB); // RegionP: 91 float4 = 1456 bytes (16-byte aligned)
     if (FAILED(s->dev->CreateBuffer(&rcbd, nullptr, &s->regionCb))) s->regionCb = nullptr;
 
     D3D11_SAMPLER_DESC sd{};
@@ -1780,8 +2213,9 @@ static bool EnsureProcessingResources(ScState* s, UINT w, UINT h, DXGI_FORMAT re
     }
     HdrLog("resources ready %ux%u realFmt=%d ngx=%p", w, h, (int)realFmt, (void*)s->ngx);
 
-    s->ready = s->vs && s->psCopy && s->psNeutral && s->psHdrFallback && s->psPost && s->cb && s->postCb &&
-               s->regionCb && s->smp;
+    s->ready = s->vs && s->psCopy && s->psNeutral && s->psHdrFallback && s->psPost &&
+               s->psBloomExtract && s->psBloomBlurH && s->psBloomBlurV &&
+               s->cb && s->postCb && s->regionCb && s->smp;
     return s->ready;
 }
 
@@ -1963,6 +2397,45 @@ static void EnsureLut3D(ScState* s, const std::string& utf8Path) {
     HdrLog("LUT loaded %ux%ux%u: %s", lutN, lutN, lutN, utf8Path.c_str());
 }
 
+// Bake + upload the 256-entry 1D curve LUT only when the five control points
+// changed. The texture is IMMUTABLE, so a change recreates the tiny (1 KB)
+// resource; the previous SRV/Tex is released first.
+static void EnsureCurveLut(ScState* s) {
+    if (!s || !s->dev) return;
+    const float* pts = s->params.curvePoints;
+    if (!s->params.curveEnabled || CurveIsIdentity(pts)) return;
+    if (s->curveKeyValid && s->curveSrv && memcmp(s->curveKey, pts, sizeof(s->curveKey)) == 0) return;
+
+    float lut[256];
+    BakeCurveLut(pts, lut);
+    ReleaseCurveLut(s);
+    D3D11_TEXTURE1D_DESC td{};
+    td.Width = 256;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R32_FLOAT;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem = lut;
+    init.SysMemPitch = sizeof(lut);
+    HRESULT hr = s->dev->CreateTexture1D(&td, &init, &s->curveTex);
+    if (FAILED(hr) || !s->curveTex) {
+        HdrLog("curve CreateTexture1D failed hr=0x%08lX", (unsigned long)hr);
+        if (s->curveTex) { s->curveTex->Release(); s->curveTex = nullptr; }
+        return;
+    }
+    hr = s->dev->CreateShaderResourceView(s->curveTex, nullptr, &s->curveSrv);
+    if (FAILED(hr) || !s->curveSrv) {
+        HdrLog("curve CreateSRV failed hr=0x%08lX", (unsigned long)hr);
+        if (s->curveSrv) { s->curveSrv->Release(); s->curveSrv = nullptr; }
+        s->curveTex->Release(); s->curveTex = nullptr;
+        return;
+    }
+    memcpy(s->curveKey, pts, sizeof(s->curveKey));
+    s->curveKeyValid = true;
+}
+
 // ---------------------------------------------------------------- Brush mask (.rhm)
 // Layout: 16-byte header { char magic[4] = "RHM1"; uint32_t width=512, height=288, channels=2; }
 // followed by 512*288*2 = 294,912 bytes of RG8 pixels, (y*512+x)*2: [0]=R, [1]=G.
@@ -2019,8 +2492,8 @@ static bool IsSafeMaskFileName(const std::string& name) {
 // on the next key change. The caller releases old resources via ReleaseBrushMask.
 static void EnsureBrushMask(ScState* s) {
     if (!s || !s->dev) return;
-    const std::string& file = g_params.regionMaskFile;
-    const int rev = g_params.regionMaskRev;
+    const std::string& file = s->params.regionMaskFile;
+    const int rev = s->params.regionMaskRev;
     if (s->maskKeyValid && s->maskKeyFile == file && s->maskKeyRev == rev) return;
 
     s->maskKeyValid = true;
@@ -2115,68 +2588,82 @@ static bool WriteDynamicBuffer(ID3D11DeviceContext* ctx, ID3D11Buffer* buf, cons
 
 static void FillPostCb(ScState* s) {
     if (!s || !s->postCb || !s->ctx) return;
-    float data[8] = {
-        (float)(g_windowsSdrWhiteNits / 80.0),
-        (float)(g_params.peak / 80.0),
-        (float)(g_params.highlightRolloff / 100.0),
-        (float)(g_params.shadowLift / 100.0),
-        (float)(g_params.vibrance / 100.0),
-        g_params.skinProtect ? 1.0f : 0.0f,
-        (float)(g_params.lutStrength / 100.0),
-        (s->lutSrv && s->lutSize > 1) ? (float)s->lutSize : 0.0f
-    };
-    WriteDynamicBuffer(s->ctx, s->postCb, data, sizeof(data));
+    const Params& p = s->params;
+    auto cl = [](double v, double lo, double hi) { return (float)(std::max)(lo, (std::min)(hi, v)); };
+    const bool curveOn = p.curveEnabled != 0 && !CurveIsIdentity(p.curvePoints) && s->curveSrv != nullptr;
+    PostCB cb{};
+    cb.pp0[0] = (float)(s->winSdrWhiteNits / 80.0);
+    cb.pp0[1] = (float)(p.peak / 80.0);
+    cb.pp0[2] = (float)(p.highlightRolloff / 100.0);
+    cb.pp0[3] = (float)(p.shadowLift / 100.0);
+    cb.pp1[0] = (float)(p.vibrance / 100.0);
+    cb.pp1[1] = p.skinProtect ? 1.0f : 0.0f;
+    cb.pp1[2] = (float)(p.lutStrength / 100.0);
+    cb.pp1[3] = (s->lutSrv && s->lutSize > 1) ? (float)s->lutSize : 0.0f;
+    cb.pp2[0] = cl(p.whiteBalanceTemp / 50.0, -1.0, 1.0);
+    cb.pp2[1] = cl(p.whiteBalanceTint / 50.0, -1.0, 1.0);
+    cb.pp2[2] = curveOn ? 1.0f : 0.0f;
+    cb.pp2[3] = cl(p.bloomStrength / 100.0, 0.0, 1.0);
+    cb.pp3[0] = cl(p.bloomThreshold / 100.0, 1.0, 3.0);
+    cb.pp3[1] = cl(p.bloomRadius / 100.0, 0.1, 1.0);
+    cb.pp3[2] = (s->bloomUsed && s->bloomSrvA) ? 1.0f : 0.0f;
+    cb.pp3[3] = 0.0f;
+    WriteDynamicBuffer(s->ctx, s->postCb, &cb, sizeof(cb));
 }
 
 // b0 values for the post pass (PSPostProcess only declares P for interface
 // compatibility; it always binds all three constant buffers).
 static void FillBaseCb(ScState* s) {
     if (!s || !s->cb || !s->ctx) return;
+    const Params& p = s->params;
     float data[4] = {
-        (float)(g_windowsSdrWhiteNits / 80.0),
-        (float)(g_params.peak / 80.0),
-        (float)g_params.contrast,
-        (float)g_params.saturation
+        (float)(s->winSdrWhiteNits / 80.0),
+        (float)(p.peak / 80.0),
+        (float)p.contrast,
+        (float)p.saturation
     };
     WriteDynamicBuffer(s->ctx, s->cb, data, sizeof(data));
 }
 
-// Pack RegionP (1328 bytes = 83 float4), slots exactly as declared in HLSL:
+// Pack RegionP (1456 bytes = 91 float4), slots exactly as declared in HLSL:
 //   0 g_regMeta, 1 g_regScreen, 2 g_regBrush, 3..10 g_regRects[8],
 //   11..18 g_regStyle[8], 19..26 g_regEffect[8], 27..34 g_regHue[8],
-//   35..82 g_regPolyPts[48].
+//   35..82 g_regPolyPts[48], 83..90 g_regColor[8].
 static void FillRegionCb(ScState* s, bool postActive) {
     if (!s || !s->regionCb || !s->ctx) return;
+    const Params& p = s->params;
     RegionCB cb{}; // zero-initializes every slot (unused layers / vertices stay zero)
-    std::vector<HdrRegion> regs = g_params.regions;
+    std::vector<HdrRegion> regs = p.regions;
     if (regs.empty()) regs.push_back(HdrRegion{}); // v1 fallback: default left half of the screen
     if (regs.size() > 8) regs.resize(8);
 
-    double topFeather = g_params.regionFeather;
+    double topFeather = p.regionFeather;
     if (!std::isfinite(topFeather)) topFeather = 3.0;
     topFeather = (std::max)(0.0, (std::min)(20.0, topFeather));
-    const bool regionOn = (g_params.regionEnabled != 0) && s->w > 0 && s->h > 0;
+    const bool regionOn = (p.regionEnabled != 0) && s->w > 0 && s->h > 0;
     const float aspect = (s->h > 0) ? (float)s->w / (float)s->h : 1.0f;
     const float kPi = 3.14159265358979323846f;
 
     cb.meta[0] = regionOn ? 1.0f : 0.0f;                    // regionEnabled
     cb.meta[1] = (float)regs.size();                        // count (0..8)
-    cb.meta[2] = g_params.regionBaseHdr ? 1.0f : 0.0f;      // baseHdr
-    cb.meta[3] = g_params.regionShowBorder ? 1.0f : 0.0f;   // showBorder
+    cb.meta[2] = p.regionBaseHdr ? 1.0f : 0.0f;             // baseHdr
+    cb.meta[3] = p.regionShowBorder ? 1.0f : 0.0f;          // showBorder
 
     cb.screen[0] = aspect;
     cb.screen[1] = (s->h > 0) ? 1.0f / (float)s->h : 0.0f;  // invHeight (pixel height units)
     cb.screen[2] = postActive ? 1.0f : 0.0f;                // postActive
-    cb.screen[3] = g_params.regionBrushEnabled ? 1.0f : 0.0f; // brushEnabled
+    cb.screen[3] = p.regionBrushEnabled ? 1.0f : 0.0f;      // brushEnabled
 
-    double bs = std::isfinite(g_params.regionBrushStrength) ? g_params.regionBrushStrength : 100.0;
+    double bs = std::isfinite(p.regionBrushStrength) ? p.regionBrushStrength : 100.0;
     bs = (std::max)(0.0, (std::min)(1.5, bs / 100.0));
-    double bl = std::isfinite(g_params.regionBrushLumaMin) ? g_params.regionBrushLumaMin : 0.0;
+    double bl = std::isfinite(p.regionBrushLumaMin) ? p.regionBrushLumaMin : 0.0;
     bl = (std::max)(0.0, (std::min)(0.95, bl / 100.0));
+    double be = std::isfinite(p.regionBrushExcludeStrength) ? p.regionBrushExcludeStrength : 100.0;
+    be = (std::max)(0.0, (std::min)(1.0, be / 100.0));
     cb.brush[0] = (float)bs;                                // brushStrength (0..1.5)
     cb.brush[1] = (float)bl;                                // brushLumaMin (0..0.95)
     cb.brush[2] = (s->brushSrv != nullptr) ? 1.0f : 0.0f;   // hasBrushTex
-    cb.brush[3] = 0.0f;                                     // reserved
+    cb.brush[3] = (float)be;                                // exclude brush strength (0..1)
 
     for (size_t i = 0; i < regs.size(); i++) {
         HdrRegion r = SanitizeHdrRegion(regs[i]);
@@ -2204,11 +2691,94 @@ static void FillRegionCb(ScState* s, bool postActive) {
         cb.hue[i][1] = r.hueRange;
         cb.hue[i][2] = (float)vertexOffset;                 // polyOffset in vertex slots
         cb.hue[i][3] = (float)polyCount;
+        cb.color[i][0] = r.temp / 50.0f;                    // local temp [-1..1]
+        cb.color[i][1] = r.contrast / 50.0f;                // local contrast [-1..1]
+        cb.color[i][2] = r.saturation / 50.0f;              // local saturation [-1..1]
+        cb.color[i][3] = 0.0f;                              // reserved
     }
     if (!WriteDynamicBuffer(s->ctx, s->regionCb, &cb, sizeof(cb))) {
         static int warned = 0;
         if (warned++ < 5) HdrLog("regionCb Map(WRITE_DISCARD) failed");
     }
+}
+
+// Lazily allocate the quarter-resolution bloom ping-pong pair
+// (R16G16B16A16_FLOAT). Only called when postEnabled && bloomStrength > 0.5.
+static bool EnsureBloom(ScState* s) {
+    if (!s || !s->dev || !s->ctx) return false;
+    const UINT wantW = (std::max)(s->w / 4u, 16u);
+    const UINT wantH = (std::max)(s->h / 4u, 16u);
+    if (s->bloomTexA && s->bloomTexB && s->bloomSrvA && s->bloomSrvB && s->bloomRtvA && s->bloomRtvB &&
+        s->bloomW == wantW && s->bloomH == wantH) return true;
+    ReleaseBloom(s);
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = wantW;
+    td.Height = wantH;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    td.SampleDesc = {1, 0};
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    HRESULT hr = s->dev->CreateTexture2D(&td, nullptr, &s->bloomTexA);
+    if (SUCCEEDED(hr) && s->bloomTexA) hr = s->dev->CreateTexture2D(&td, nullptr, &s->bloomTexB);
+    if (SUCCEEDED(hr) && s->bloomTexB) hr = s->dev->CreateShaderResourceView(s->bloomTexA, nullptr, &s->bloomSrvA);
+    if (SUCCEEDED(hr) && s->bloomSrvA) hr = s->dev->CreateShaderResourceView(s->bloomTexB, nullptr, &s->bloomSrvB);
+    if (SUCCEEDED(hr) && s->bloomSrvB) hr = s->dev->CreateRenderTargetView(s->bloomTexA, nullptr, &s->bloomRtvA);
+    if (SUCCEEDED(hr) && s->bloomRtvA) hr = s->dev->CreateRenderTargetView(s->bloomTexB, nullptr, &s->bloomRtvB);
+    if (FAILED(hr) || !s->bloomRtvB) {
+        HdrLog("bloom resources failed hr=0x%08lX (%ux%u)", (unsigned long)hr, wantW, wantH);
+        ReleaseBloom(s);
+        return false;
+    }
+    s->bloomW = wantW;
+    s->bloomH = wantH;
+    return true;
+}
+
+// Three lightweight fullscreen pixel-shader passes:
+//   outTex -> bloomTexA (PSBloomExtract, soft-knee bright pass)
+//   bloomTexA -> bloomTexB (PSBloomBlurH, 9-tap horizontal Gaussian)
+//   bloomTexB -> bloomTexA (PSBloomBlurV, 9-tap vertical Gaussian)
+static bool RunBloomPasses(ScState* s, D3D11StateGuard& guard, bool postActive) {
+    if (!s || !s->ctx || !s->outSrv || !s->smp || !s->vs || !s->cb || !s->postCb || !s->regionCb) return false;
+    if (!s->psBloomExtract || !s->psBloomBlurH || !s->psBloomBlurV) return false;
+    if (!EnsureBloom(s)) return false;
+
+    FillBaseCb(s);
+    FillPostCb(s);
+    FillRegionCb(s, postActive);
+
+    guard.SetCleanFullscreenState(s->w, s->h);
+    if (s->rsNoCull) s->ctx->RSSetState(s->rsNoCull);
+    D3D11_VIEWPORT vp{ 0.f, 0.f, (float)s->bloomW, (float)s->bloomH, 0.f, 1.f };
+    s->ctx->RSSetViewports(1, &vp);
+    s->ctx->VSSetShader(s->vs, nullptr, 0);
+    s->ctx->PSSetSamplers(0, 1, &s->smp);
+    ID3D11Buffer* cbs[3] = { s->cb, s->postCb, s->regionCb };
+    s->ctx->PSSetConstantBuffers(0, 3, cbs);
+
+    auto pass = [&](ID3D11PixelShader* ps, ID3D11RenderTargetView* rtv, ID3D11ShaderResourceView* in) -> bool {
+        if (!ps || !rtv || !in) return false;
+        s->ctx->OMSetRenderTargets(1, &rtv, nullptr);
+        s->ctx->PSSetShader(ps, nullptr, 0);
+        s->ctx->PSSetShaderResources(0, 1, &in);
+        s->ctx->Draw(3, 0);
+        ID3D11ShaderResourceView* nullSrv = nullptr;
+        ID3D11RenderTargetView* nullRtv = nullptr;
+        s->ctx->PSSetShaderResources(0, 1, &nullSrv);
+        s->ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
+        return true;
+    };
+    const bool ok = pass(s->psBloomExtract, s->bloomRtvA, s->outSrv) &&
+                    pass(s->psBloomBlurH, s->bloomRtvB, s->bloomSrvA) &&
+                    pass(s->psBloomBlurV, s->bloomRtvA, s->bloomSrvB);
+    ID3D11ShaderResourceView* nullSrvs[6] = {};
+    s->ctx->PSSetShaderResources(0, 6, nullSrvs);
+    ID3D11Buffer* nullCbs[3] = {};
+    s->ctx->PSSetConstantBuffers(0, 3, nullCbs);
+    s->ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    return ok;
 }
 
 static bool RunPostProcessToRealBack(ScState* s, ID3D11Texture2D* realBack, D3D11StateGuard& guard, bool postActive) {
@@ -2228,19 +2798,21 @@ static bool RunPostProcessToRealBack(ScState* s, ID3D11Texture2D* realBack, D3D1
     s->ctx->OMSetRenderTargets(1, &rtv, nullptr);
     s->ctx->VSSetShader(s->vs, nullptr, 0);
     s->ctx->PSSetShader(s->psPost, nullptr, 0);
-    // t0 = (post-processed) TrueHDR FP16 output, t1 = optional 3D LUT,
-    // t2 = original SDR shadow buffer, t3 = optional RG8 brush mask.
-    ID3D11ShaderResourceView* srvs[4] = { s->outSrv, s->lutSrv, s->shadowSrv, s->brushSrv };
-    s->ctx->PSSetShaderResources(0, 4, srvs);
+    // t0 = TrueHDR FP16 output, t1 = optional 3D LUT, t2 = original SDR shadow
+    // buffer, t3 = optional RG8 brush mask, t4 = optional 1D curve LUT,
+    // t5 = optional blurred bloom texture.
+    ID3D11ShaderResourceView* srvs[6] = { s->outSrv, s->lutSrv, s->shadowSrv, s->brushSrv,
+                                          s->curveSrv, s->bloomUsed ? s->bloomSrvA : nullptr };
+    s->ctx->PSSetShaderResources(0, 6, srvs);
     s->ctx->PSSetSamplers(0, 1, &s->smp);
-    // b0 = P, b1 = PostP (32 bytes), b2 = RegionP (1328 bytes)
+    // b0 = P, b1 = PostP (64 bytes), b2 = RegionP (1456 bytes)
     ID3D11Buffer* psCbs[3] = { s->cb, s->postCb, s->regionCb };
     s->ctx->PSSetConstantBuffers(0, 3, psCbs);
     s->ctx->Draw(3, 0);
 
-    // Unbind t0..t3 and b0..b2 immediately after Draw to avoid D3D11 hazard warnings.
-    ID3D11ShaderResourceView* nullSrvs[4] = { nullptr, nullptr, nullptr, nullptr };
-    s->ctx->PSSetShaderResources(0, 4, nullSrvs);
+    // Unbind t0..t5 and b0..b2 immediately after Draw to avoid D3D11 hazard warnings.
+    ID3D11ShaderResourceView* nullSrvs[6] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+    s->ctx->PSSetShaderResources(0, 6, nullSrvs);
     ID3D11Buffer* nullCbs[3] = { nullptr, nullptr, nullptr };
     s->ctx->PSSetConstantBuffers(0, 3, nullCbs);
     s->ctx->OMSetRenderTargets(0, nullptr, nullptr);
@@ -2272,18 +2844,18 @@ static void RunShaderToRealBack(ScState* s, ID3D11Texture2D* realBack, ID3D11Pix
     s->ctx->OMSetRenderTargets(1, &rtv, nullptr);
     s->ctx->VSSetShader(s->vs, nullptr, 0);
     s->ctx->PSSetShader(ps, nullptr, 0);
-    // Fallback/neutral/copy only semantically need t0, but all four slots are
-    // bound: in the fallback pass t0 and t2 are both the SDR shadow buffer.
-    ID3D11ShaderResourceView* srvs[4] = { s->shadowSrv, nullptr, s->shadowSrv, s->brushSrv };
-    s->ctx->PSSetShaderResources(0, 4, srvs);
+    // Fallback/neutral/copy only semantically need t0/t2/t3, but all six slots
+    // are bound: in the fallback pass t0 and t2 are both the SDR shadow buffer.
+    ID3D11ShaderResourceView* srvs[6] = { s->shadowSrv, nullptr, s->shadowSrv, s->brushSrv, nullptr, nullptr };
+    s->ctx->PSSetShaderResources(0, 6, srvs);
     s->ctx->PSSetSamplers(0, 1, &s->smp);
     ID3D11Buffer* cbs[3] = { s->cb, s->postCb, s->regionCb };
     s->ctx->PSSetConstantBuffers(0, 3, cbs);
     s->ctx->Draw(3, 0);
 
-    // Unbind t0..t3 and b0..b2 immediately after Draw.
-    ID3D11ShaderResourceView* nullSrvs[4] = { nullptr, nullptr, nullptr, nullptr };
-    s->ctx->PSSetShaderResources(0, 4, nullSrvs);
+    // Unbind t0..t5 and b0..b2 immediately after Draw.
+    ID3D11ShaderResourceView* nullSrvs[6] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+    s->ctx->PSSetShaderResources(0, 6, nullSrvs);
     ID3D11Buffer* nullCbs[3] = { nullptr, nullptr, nullptr };
     s->ctx->PSSetConstantBuffers(0, 3, nullCbs);
     s->ctx->OMSetRenderTargets(0, nullptr, nullptr);
@@ -2370,7 +2942,9 @@ void WrapperProcessFrame(IDXGISwapChain* real, DXGI_FORMAT origFmt, const char* 
         return;
     }
 
-    ReloadParams();
+    ReloadParamsForState(s);
+    if (s->params.postEnabled) EnsureCurveLut(s);
+    s->bloomUsed = false;
     // Present-thread mask reload: when regionMaskFile or regionMaskRev changes,
     // EnsureBrushMask drops the old RG8 texture/SRV and loads the new .rhm.
     EnsureBrushMask(s);
@@ -2388,15 +2962,11 @@ void WrapperProcessFrame(IDXGISwapChain* real, DXGI_FORMAT origFmt, const char* 
         s->winHdrEnabled = hdrOn;
         s->winSdrWhiteNits = sdrWhite;
     }
-    // FillBaseCb/FillPostCb/FillRegionCb read these; publish this chain's monitor state
-    // for the duration of the frame (all of this runs under g_statesMtx).
-    g_windowsHdrEnabled = s->winHdrEnabled;
-    g_windowsSdrWhiteNits = s->winSdrWhiteNits;
-
     // Save & restore full D3D11 immediate context state around all proxy & NGX work
     D3D11StateGuard guard(s->ctx);
 
-    const bool hdrActive = g_windowsHdrEnabled && (g_params.hdrEnabled != 0) && (g_params.wpHdrEnabled != 0);
+    const Params& P = s->params;
+    const bool hdrActive = s->winHdrEnabled && (P.hdrEnabled != 0) && (P.wpHdrEnabled != 0);
 
     if (hdrActive && s->ngx && rbd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
         // Copy or convert shadowTex -> inTex (R8G8B8A8_UNORM)
@@ -2422,10 +2992,10 @@ void WrapperProcessFrame(IDXGISwapChain* real, DXGI_FORMAT origFmt, const char* 
         s->ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, nullRtvs, nullptr);
         s->ctx->PSSetShaderResources(0, 8, nullSrvs);
 
-        UINT c = (UINT)(g_params.contrast * 200.0 + 0.5);
-        UINT sat = (UINT)(g_params.saturation * 200.0 + 0.5);
-        UINT mg = (UINT)(g_params.middleGray + 0.5);
-        UINT ml = (UINT)(g_params.peak + 0.5);
+        UINT c = (UINT)(P.contrast * 200.0 + 0.5);
+        UINT sat = (UINT)(P.saturation * 200.0 + 0.5);
+        UINT mg = (UINT)(P.middleGray + 0.5);
+        UINT ml = (UINT)(P.peak + 0.5);
         if (c > 200) c = 200;
         if (sat > 200) sat = 200;
         if (mg < 10) mg = 10; if (mg > 100) mg = 100;
@@ -2434,15 +3004,25 @@ void WrapperProcessFrame(IDXGISwapChain* real, DXGI_FORMAT origFmt, const char* 
         bool ok = NgxHdrEvaluate(s->ngx, s->ctx, s->inTex, s->outTex, c, sat, mg, ml);
         if (ok) {
             bool postActive = false;
-            if (g_params.postEnabled) {
-                EnsureLut3D(s, g_params.lutPath);
-                bool hasLut = (s->lutSrv != nullptr && s->lutSize > 1 && g_params.lutStrength > 0.5);
-                postActive = (g_params.highlightRolloff > 0.5) ||
-                             (fabs(g_params.shadowLift) > 0.5) ||
-                             (fabs(g_params.vibrance) > 0.5) ||
-                             hasLut;
+            if (P.postEnabled) {
+                EnsureLut3D(s, P.lutPath);
+                bool hasLut = (s->lutSrv != nullptr && s->lutSize > 1 && P.lutStrength > 0.5);
+                postActive = (P.highlightRolloff > 0.5) ||
+                             (fabs(P.shadowLift) > 0.5) ||
+                             (fabs(P.vibrance) > 0.5) ||
+                             hasLut ||
+                             P.whiteBalanceTemp != 0 ||
+                             P.whiteBalanceTint != 0 ||
+                             (P.curveEnabled != 0 && !CurveIsIdentity(P.curvePoints)) ||
+                             P.bloomStrength > 0;
             }
-            const bool useRegion = (g_params.regionEnabled != 0);
+            const bool useRegion = (P.regionEnabled != 0);
+            // Selective bloom: three quarter-res passes before the final
+            // composite. Skipped entirely when strength is zero / post is off.
+            if (postActive && P.bloomStrength > 0.5) {
+                if (RunBloomPasses(s, guard, postActive)) s->bloomUsed = true;
+                else HdrLog("bloom passes failed; continuing without bloom");
+            }
             if (!postActive && !useRegion) {
                 // Zero-overhead path: straight GPU copy of TrueHDR output.
                 s->ctx->CopyResource(realBack, s->outTex);
@@ -2452,8 +3032,8 @@ void WrapperProcessFrame(IDXGISwapChain* real, DXGI_FORMAT origFmt, const char* 
                 s->ctx->CopyResource(realBack, s->outTex);
             }
         } else {
-            const float white = (float)(g_windowsSdrWhiteNits / 80.0);
-            const float peak = (float)(g_params.peak / 80.0);
+            const float white = (float)(s->winSdrWhiteNits / 80.0);
+            const float peak = (float)(P.peak / 80.0);
             RunShaderToRealBack(s, realBack, s->psNeutral, white, peak, 0.5f, 0.5f, guard);
         }
 
@@ -2469,17 +3049,17 @@ void WrapperProcessFrame(IDXGISwapChain* real, DXGI_FORMAT origFmt, const char* 
             HdrLog("model frames=%lld ok=%d c=%u s=%u mg=%u ml=%u (shadow=%ux%u fmt=%d)",
                    s->frames, ok ? 1 : 0, c, sat, mg, ml, s->shadowW, s->shadowH, (int)s->shadowFmt);
             if (s->frames == 1) {
-                HdrLog("region cfg v2 enabled=%d baseHdr=%d border=%d layers=%zu featherDefault=%.2f brush=%d/%d lumaMin=%.1f mask=[%s] rev=%d hasTex=%d",
-                       g_params.regionEnabled, g_params.regionBaseHdr, g_params.regionShowBorder,
-                       g_params.regions.size(), g_params.regionFeather, g_params.regionBrushEnabled,
-                       g_params.regionMaskFile.empty() ? 0 : 1, g_params.regionBrushLumaMin,
-                       g_params.regionMaskFile.c_str(), g_params.regionMaskRev,
-                       s->brushSrv ? 1 : 0);
+                HdrLog("region cfg v2 enabled=%d baseHdr=%d border=%d layers=%zu featherDefault=%.2f brush=%d/%d lumaMin=%.1f exclude=%.0f mask=[%s] rev=%d hasTex=%d monitor=%s",
+                       P.regionEnabled, P.regionBaseHdr, P.regionShowBorder,
+                       P.regions.size(), P.regionFeather, P.regionBrushEnabled,
+                       P.regionMaskFile.empty() ? 0 : 1, P.regionBrushLumaMin, P.regionBrushExcludeStrength,
+                       P.regionMaskFile.c_str(), P.regionMaskRev, s->brushSrv ? 1 : 0,
+                       s->monitorKey.c_str());
             }
         }
     } else if (!hdrActive) {
         // Master switch OFF: true neutral sRGB -> linear scRGB scaled by Windows SDR white level
-        const float white = (float)(g_windowsSdrWhiteNits / 80.0);
+        const float white = (float)(s->winSdrWhiteNits / 80.0);
         RunShaderToRealBack(s, realBack, s->psNeutral, white, 100.0f, 0.5f, 0.5f, guard);
         s->frames++;
         if (s->frames == 60) {
@@ -2490,14 +3070,14 @@ void WrapperProcessFrame(IDXGISwapChain* real, DXGI_FORMAT origFmt, const char* 
                    sAvg, sMax, bAvg, bMax, bMax * 80.0);
         }
         if (s->frames == 1 || s->frames % 600 == 0) {
-            HdrLog("neutral SDR frames=%lld (sdrWhite=%.1f nits)", s->frames, g_windowsSdrWhiteNits);
+            HdrLog("neutral SDR frames=%lld (sdrWhite=%.1f nits monitor=%s)", s->frames, s->winSdrWhiteNits, s->monitorKey.c_str());
         }
     } else {
         // HDR enabled but NGX unavailable: analytical HLSL fallback
-        const float white = (float)((g_params.middleGray / 0.18) / 80.0);
-        const float peak = (float)(g_params.peak / 80.0);
+        const float white = (float)((P.middleGray / 0.18) / 80.0);
+        const float peak = (float)(P.peak / 80.0);
         RunShaderToRealBack(s, realBack, s->psHdrFallback, white, peak,
-                            (float)g_params.contrast, (float)g_params.saturation, guard);
+                            (float)P.contrast, (float)P.saturation, guard);
         s->frames++;
         if (s->frames == 1 || s->frames % 600 == 0) {
             HdrLog("fallback HDR frames=%lld (white=%.2f peak=%.2f)", s->frames, white, peak);
@@ -2528,7 +3108,7 @@ static bool ShouldUpgradeSwapChain(IUnknown* device, HWND hwnd, DXGI_FORMAT orig
     size_t slash = dir.find_last_of(L'\\');
     if (slash != std::wstring::npos) dir = dir.substr(0, slash);
 
-    std::string wpId = CurrentWallpaperId(dir.c_str());
+    std::string wpId = CurrentWallpaperId(dir.c_str(), hwnd);
     int known = LookupWallpaper(wpId);
     if (wpIdOut) *wpIdOut = wpId;
     if (knownOut) *knownOut = known;
@@ -2641,7 +3221,6 @@ static void EnsureReal() {
         g_enabled = !FlagExists(L"dxgi-proxy.off");
         g_hdr10 = FlagExists(L"dxgi-proxy-hdr10");
         QueryWindowsDisplayState(nullptr, g_windowsHdrEnabled, g_windowsSdrWhiteNits, false);
-        ReloadParams();
         HdrLog("proxy loaded (shadow-bb v2): real=%p enabled=%d hdr10=%d winHdr=%d sdrWhite=%.1f",
                (void*)g_realDxgi, g_enabled ? 1 : 0, g_hdr10 ? 1 : 0, g_windowsHdrEnabled ? 1 : 0, g_windowsSdrWhiteNits);
     });
