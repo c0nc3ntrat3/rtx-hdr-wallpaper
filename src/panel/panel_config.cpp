@@ -517,7 +517,6 @@ HdrRegion SanitizeRegion(const HdrRegion& in) {
 }
 
 void NormalizeRegions(std::vector<HdrRegion>& regs) {
-    if (regs.empty()) regs.push_back(HdrRegion());
     if (regs.size() > (size_t)kMaxRegions) regs.resize((size_t)kMaxRegions);
     for (auto& r : regs) r = SanitizeRegion(r);
 }

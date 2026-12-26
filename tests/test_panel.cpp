@@ -1470,17 +1470,39 @@ static void TestHierarchicalMaskingAndDynamicResize() {
     CHECK(HitTest(itemGrad.x + 12.0f, itemGrad.y + 12.0f) == CTL_CMENU_GRADIENT);
     CHECK(HitTest(g_R.regionCanvas.x + 10.0f, g_R.regionCanvas.y + 10.0f) == CTL_POPOVER_DISMISS);
 
-    // 4. Level 1 eye & edit buttons hit cleanly; Level 2 back & invert hit cleanly
+    // 4. Level 1 eye, edit & per-row delete buttons hit cleanly; Level 2 back & invert hit cleanly
     g_createMenuMode = CMENU_NONE;
     ComputeStudioLayout();
     CHECK(HitTest(g_R.layerEye[0].x + 10.0f, g_R.layerEye[0].y + 10.0f) == CTL_LAYER_EYE_0);
     CHECK(HitTest(g_R.layerEdit[0].x + 12.0f, g_R.layerEdit[0].y + 10.0f) == CTL_LAYER_EDIT_0);
+    CHECK(HitTest(g_R.layerDel[0].x + 10.0f, g_R.layerDel[0].y + 10.0f) == CTL_LAYER_DEL_0);
+    CHECK(HitTest(g_R.brushDel.x + 10.0f, g_R.brushDel.y + 10.0f) == CTL_BRUSH_DEL);
 
     EnterMaskEditView(MTARGET_LAYER);
     ComputeStudioLayout();
     CHECK(HitTest(g_R.btnBackMasks.x + 12.0f, g_R.btnBackMasks.y + 10.0f) == CTL_BTN_BACK_MASKS);
     CHECK(HitTest(g_R.chkInvert.x + 12.0f, g_R.chkInvert.y + 10.0f) == CTL_TOGGLE_INVERT);
     CHECK(HitTest(g_R.btnShapeMenu.x + 20.0f, g_R.btnShapeMenu.y + 10.0f) == CTL_BTN_SHAPE_MENU);
+
+    // 5. Deleting down to 0 masks & ClearAllMasks() leave a valid interactive 0-mask state
+    ReturnToMaskListView();
+    g_brushMask[0] = 200;
+    g_cfg.regionBrushEnabled = true;
+    g_cfg.regionEnabled = true;
+    ClearAllMasks();
+    CHECK(g_cfg.regions.empty());
+    CHECK(RegionCount() == 0);
+    CHECK(!g_cfg.regionBrushEnabled);
+    CHECK(!g_cfg.regionEnabled);
+    CHECK(!MaskHasInk(g_brushMask));
+    ComputeStudioLayout();
+    CHECK(g_R.emptyMaskBox.h > 40.0f);
+    CHECK(HitTest(g_R.btnCreateMask.x + 20.0f, g_R.btnCreateMask.y + 12.0f) == CTL_BTN_CREATE_MASK);
+    // Deleting the single remaining layer also reaches 0 cleanly
+    CHECK(CreateTypedMaskLayer(MASK_CREATE_RECT));
+    CHECK(RegionCount() == 1);
+    CHECK(DeleteRegionAt(0));
+    CHECK(RegionCount() == 0);
 }
 
 static void TestOffscreenRenderStability() {

@@ -101,7 +101,8 @@ struct Params {
     double regionBrushExcludeStrength = 100.0; // 0..100 (%) SDR-exclude brush blend strength
     std::string regionMaskFile;    // safe basename under DataDir\masks
     int regionMaskRev = 0;         // bumped by the panel to trigger a mask reload
-    std::vector<HdrRegion> regions; // 1..8 layers bottom->top; empty => default left half (v1 fallback)
+    std::vector<HdrRegion> regions; // 0..8 layers bottom->top; empty + !regionsExplicit => legacy v1 left-half fallback
+    bool regionsExplicit = false;   // true when JSON explicitly supplied a "regions" array (including [])
 };
 
 // RegionP constant buffer: exactly 91 float4 = 1,456 bytes in the HLSL order.

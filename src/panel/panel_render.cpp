@@ -420,7 +420,6 @@ static void DrawHueBar(Graphics& g, const RectL& bar, float frac, bool active, b
 }
 
 static void DrawRegionCanvas(Graphics& g) {
-    if (g_cfg.regions.empty()) return;
     EnsureRegions();
     EnsureBrushLoaded();
     EnsureWallpaperBackdrop();
@@ -1308,9 +1307,14 @@ void RenderPanelToDC(HDC hdc, int cw, int ch) {
         if (g_activeTab == 2) {
             EnsureRegions();
             EnsureBrushLoaded();
+            if (g_regionView == RVIEW_MASK_EDIT && g_maskTarget == MTARGET_LAYER && g_cfg.regions.empty()) {
+                ReturnToMaskListView();
+            }
             ComputeStudioLayout();
             const int rn = RegionCount();
-            const HdrRegion& ar = g_cfg.regions[g_activeRegion];
+            const HdrRegion fallbackReg;
+            const HdrRegion& ar = (rn > 0 && g_activeRegion >= 0 && g_activeRegion < rn)
+                                ? g_cfg.regions[g_activeRegion] : fallbackReg;
             wchar_t buf[160];
 
             // ===== Left Column: Pure Giant 16:9 Live Canvas Workspace =====
@@ -1319,8 +1323,12 @@ void RenderPanelToDC(HDC hdc, int cw, int ch) {
                 const RectL& hdr = g_R.canvasHeader;
                 std::wstring ctxTitle;
                 if (g_regionView == RVIEW_MASK_LIST) {
-                    swprintf_s(buf, L"蒙版总览  ·  共 %d 个几何/范围蒙版", rn);
-                    ctxTitle = buf;
+                    if (rn == 0 && !MaskHasInk(g_brushMask)) {
+                        ctxTitle = L"蒙版总览  ·  暂无蒙版";
+                    } else {
+                        swprintf_s(buf, L"蒙版总览  ·  共 %d 个几何/范围蒙版", rn);
+                        ctxTitle = buf;
+                    }
                 } else if (g_maskTarget == MTARGET_BRUSH) {
                     const wchar_t* bname = (g_regionTool == TOOL_BRUSH_ERASE) ? L"橡皮擦"
                                          : (g_regionTool == TOOL_BRUSH_SDR ? L"排除笔" : L"点亮笔");
@@ -1335,7 +1343,7 @@ void RenderPanelToDC(HDC hdc, int cw, int ch) {
                              hdr.x, hdr.y, hdr.w - 130.0f, hdr.h, true);
 
                 // Subtle right-aligned status pill on canvas header
-                if (g_regionView == RVIEW_MASK_EDIT && g_maskTarget == MTARGET_LAYER) {
+                if (g_regionView == RVIEW_MASK_EDIT && g_maskTarget == MTARGET_LAYER && rn > 0) {
                     if (!ar.visible) {
                         RectL pill = { hdr.x + hdr.w - 64.0f, hdr.y + 3.0f, 64.0f, 18.0f };
                         FillRoundRect(g, pill.Scaled(), S(9.0f), Color(48, 220, 88, 88));
@@ -1360,7 +1368,20 @@ void RenderPanelToDC(HDC hdc, int cw, int ch) {
             DrawToggleChip(g, g_R.chipShowBg, L"显示底图", fSub, g_showCanvasBg, g_hover == CTL_CHIP_SHOW_BG);
             DrawToggleChip(g, g_R.chipShowOverlay, L"显示叠加", fSub, g_uiPrefs.showOverlay, g_hover == CTL_CHIP_SHOW_OVERLAY);
             DrawToggleChip(g, g_R.chipBorder, L"壁纸框线", fSub, g_cfg.regionShowBorder, g_hover == CTL_REG_BORDER);
-            DrawButton(g, g_R.btnResetRegion, L"重置", fSub, false, g_hover == CTL_BTN_RESET_REGION);
+            {
+                const bool hasAny = (rn > 0 || MaskHasInk(g_brushMask) || g_cfg.regionBrushEnabled);
+                const bool hov = (hasAny && g_hover == CTL_BTN_RESET_REGION);
+                const RectF rf = g_R.btnResetRegion.Scaled();
+                if (!hasAny) {
+                    FillRoundRect(g, rf, S(7.5f), Color(255, 26, 30, 40));
+                    StrokeRoundRect(g, rf, S(7.5f), Color(255, 40, 46, 60), S(1.0f));
+                    DrawTextCenter(g, L"清空蒙版", fSub, Color(255, 96, 106, 126), g_R.btnResetRegion);
+                } else {
+                    FillRoundRect(g, rf, S(7.5f), hov ? Color(210, 210, 62, 62) : Color(48, 220, 68, 68));
+                    StrokeRoundRect(g, rf, S(7.5f), hov ? Color(255, 240, 96, 96) : Color(130, 220, 78, 78), S(1.0f));
+                    DrawTextCenter(g, L"清空蒙版", fSub, hov ? Color(255, 255, 255, 255) : Color(255, 248, 176, 176), g_R.btnResetRegion);
+                }
+            }
 
             // ===== Right Card 1: Compact Master Switch & Default Background =====
             drawCard(g_R.cardMaster, L"");
@@ -1439,6 +1460,20 @@ void RenderPanelToDC(HDC hdc, int cw, int ch) {
                     RectF vp = g_R.scrollViewport.Scaled();
                     g.SetClip(vp);
 
+                    if (rn == 0) {
+                        const RectL& eb = g_R.emptyMaskBox;
+                        FillRoundRect(g, eb.Scaled(), S(8.0f), Color(255, 20, 24, 33));
+                        Pen dashPen(Color(255, 52, 62, 84), S(1.0f));
+                        dashPen.SetDashStyle(DashStyleDash);
+                        GraphicsPath ep;
+                        AddRoundedRect(ep, eb.Scaled(), S(8.0f));
+                        g.DrawPath(&dashPen, &ep);
+                        DrawTextCenter(g, L"暂无几何 / 范围蒙版", fSub, Color(255, 168, 178, 200),
+                                       RectL{ eb.x, eb.y + 10.0f, eb.w, 20.0f });
+                        DrawTextCenter(g, L"点击上方「+ 创建新蒙版」添加", fBadge, Color(255, 118, 130, 152),
+                                       RectL{ eb.x, eb.y + 31.0f, eb.w, 18.0f });
+                    }
+
                     for (int i = 0; i < rn; ++i) {
                         const RectL& rr = g_R.layerRow[i];
                         if (rr.y + rr.h < g_R.scrollViewport.y - 4.0f || rr.y > g_R.scrollViewport.y + g_R.scrollViewport.h + 4.0f) continue;
@@ -1446,7 +1481,8 @@ void RenderPanelToDC(HDC hdc, int cw, int ch) {
                         const bool sel = (i == g_activeRegion);
                         const bool hov = (g_hover == (ControlId)(CTL_LAYER_0 + i)
                                        || g_hover == (ControlId)(CTL_LAYER_EDIT_0 + i)
-                                       || g_hover == (ControlId)(CTL_LAYER_EYE_0 + i));
+                                       || g_hover == (ControlId)(CTL_LAYER_EYE_0 + i)
+                                       || g_hover == (ControlId)(CTL_LAYER_DEL_0 + i));
                         const Color mc = ModeColor(r.mode);
                         if (sel) {
                             FillRoundRect(g, rr.Scaled(), S(8.0f), Color(255, 34, 42, 56));
@@ -1460,7 +1496,7 @@ void RenderPanelToDC(HDC hdc, int cw, int ch) {
                         DrawMaskThumb(g, g_R.layerThumb[i], r, sel);
 
                         // Middle 2-line parent/child hierarchy text
-                        const float textX = rr.x + 60.0f;
+                        const float textX = rr.x + 56.0f;
                         const float textW = (std::max)(40.0f, g_R.layerEye[i].x - textX - 4.0f);
                         swprintf_s(buf, L"蒙版 %d%s", i + 1, r.inverted ? L" · 反相" : L"");
                         DrawTextLeft(g, buf, sel ? fLabelBold : fLabel,
@@ -1481,7 +1517,7 @@ void RenderPanelToDC(HDC hdc, int cw, int ch) {
                                      r.visible ? Color(255, 152, 166, 190) : Color(255, 102, 112, 132),
                                      textX, rr.y + 27.0f, textW, 18.0f, true);
 
-                        // Eye toggle + Drill-down "编辑 ›" pill
+                        // Eye toggle + Drill-down "编辑 ›" pill + Per-row "×" delete button
                         DrawEyeIcon(g, g_R.layerEye[i], r.visible, g_hover == (ControlId)(CTL_LAYER_EYE_0 + i));
                         const bool edHov = (g_hover == (ControlId)(CTL_LAYER_EDIT_0 + i));
                         FillRoundRect(g, g_R.layerEdit[i].Scaled(), S(6.0f),
@@ -1490,6 +1526,14 @@ void RenderPanelToDC(HDC hdc, int cw, int ch) {
                                         edHov ? Color(255, 118, 185, 0) : Color(255, 54, 64, 86), S(1.0f));
                         DrawTextCenter(g, L"编辑 ›", fBadge,
                                        edHov ? Color(255, 248, 250, 255) : Color(255, 196, 208, 228), g_R.layerEdit[i]);
+
+                        const bool delHov = (g_hover == (ControlId)(CTL_LAYER_DEL_0 + i));
+                        FillRoundRect(g, g_R.layerDel[i].Scaled(), S(5.5f),
+                                      delHov ? Color(220, 216, 66, 66) : Color(255, 34, 40, 54));
+                        StrokeRoundRect(g, g_R.layerDel[i].Scaled(), S(5.5f),
+                                        delHov ? Color(255, 245, 102, 102) : Color(255, 54, 64, 86), S(1.0f));
+                        DrawTextCenter(g, L"×", fValue,
+                                       delHov ? Color(255, 255, 255, 255) : Color(255, 186, 196, 216), g_R.layerDel[i]);
                     }
 
                     // Subtle section divider before Brush/Wand raster mask item
@@ -1499,7 +1543,8 @@ void RenderPanelToDC(HDC hdc, int cw, int ch) {
                     // Brush / Magic Wand mask card
                     {
                         const RectL& br = g_R.brushRow;
-                        const bool bhov = (g_hover == CTL_BRUSH_ROW || g_hover == CTL_BRUSH_EDIT || g_hover == CTL_BRUSH_EYE);
+                        const bool bhov = (g_hover == CTL_BRUSH_ROW || g_hover == CTL_BRUSH_EDIT
+                                        || g_hover == CTL_BRUSH_EYE || g_hover == CTL_BRUSH_DEL);
                         const bool hasInk = MaskHasInk(g_brushMask);
                         FillRoundRect(g, br.Scaled(), S(8.0f), bhov ? Color(255, 36, 42, 56) : Color(255, 21, 25, 34));
                         StrokeRoundRect(g, br.Scaled(), S(8.0f),
@@ -1515,11 +1560,11 @@ void RenderPanelToDC(HDC hdc, int cw, int ch) {
                             PaintMaskPreview(g, btf, g_brushMask, g_cfg.regionBrushEnabled ? 1.0f : 0.45f);
                             g.SetClip(vp);
                         } else {
-                            DrawCreateMenuIcon(g, g_R.brushThumb.x + 15.0f, g_R.brushThumb.y + 6.0f, MASK_CREATE_BRUSH);
+                            DrawCreateMenuIcon(g, g_R.brushThumb.x + 14.0f, g_R.brushThumb.y + 6.0f, MASK_CREATE_BRUSH);
                         }
                         StrokeRoundRect(g, btf, S(4.0f), Color(255, 62, 72, 94), S(1.0f));
 
-                        const float textX = br.x + 60.0f;
+                        const float textX = br.x + 56.0f;
                         const float textW = (std::max)(40.0f, g_R.brushEye.x - textX - 4.0f);
                         DrawTextLeft(g, L"画笔 / 魔棒蒙版", fLabel,
                                      g_cfg.regionBrushEnabled ? Color(255, 240, 244, 252) : Color(255, 146, 158, 180),
@@ -1539,6 +1584,18 @@ void RenderPanelToDC(HDC hdc, int cw, int ch) {
                                         edHov ? Color(255, 118, 185, 0) : Color(255, 54, 64, 86), S(1.0f));
                         DrawTextCenter(g, L"编辑 ›", fBadge,
                                        edHov ? Color(255, 248, 250, 255) : Color(255, 196, 208, 228), g_R.brushEdit);
+
+                        const bool bDelDis = (!hasInk && !g_cfg.regionBrushEnabled);
+                        const bool bDelHov = (!bDelDis && g_hover == CTL_BRUSH_DEL);
+                        FillRoundRect(g, g_R.brushDel.Scaled(), S(5.5f),
+                                      bDelDis ? Color(255, 24, 28, 38)
+                                              : (bDelHov ? Color(220, 216, 66, 66) : Color(255, 34, 40, 54)));
+                        StrokeRoundRect(g, g_R.brushDel.Scaled(), S(5.5f),
+                                        bDelDis ? Color(255, 38, 44, 58)
+                                                : (bDelHov ? Color(255, 245, 102, 102) : Color(255, 54, 64, 86)), S(1.0f));
+                        DrawTextCenter(g, L"×", fValue,
+                                       bDelDis ? Color(255, 86, 94, 112)
+                                               : (bDelHov ? Color(255, 255, 255, 255) : Color(255, 186, 196, 216)), g_R.brushDel);
                     }
 
                     g.ResetClip();
@@ -1547,11 +1604,11 @@ void RenderPanelToDC(HDC hdc, int cw, int ch) {
 
                 // Sticky Bottom Layer Actions (Duplicate / Up / Down / Delete)
                 g.DrawLine(&rDiv, S(ix), S(g_R.btnDupLayer.y - 6.0f), S(ix + iw), S(g_R.btnDupLayer.y - 6.0f));
-                DrawButton(g, g_R.btnDupLayer,  L"复制",   fSub, false, g_hover == CTL_BTN_DUP_LAYER,  rn >= kMaxRegions);
-                DrawButton(g, g_R.btnLayerUp,   L"上移 ↑", fSub, false, g_hover == CTL_BTN_LAYER_UP,   g_activeRegion >= rn - 1);
-                DrawButton(g, g_R.btnLayerDown, L"下移 ↓", fSub, false, g_hover == CTL_BTN_LAYER_DOWN, g_activeRegion <= 0);
+                DrawButton(g, g_R.btnDupLayer,  L"复制",   fSub, false, g_hover == CTL_BTN_DUP_LAYER,  rn == 0 || rn >= kMaxRegions);
+                DrawButton(g, g_R.btnLayerUp,   L"上移 ↑", fSub, false, g_hover == CTL_BTN_LAYER_UP,   rn <= 1 || g_activeRegion >= rn - 1);
+                DrawButton(g, g_R.btnLayerDown, L"下移 ↓", fSub, false, g_hover == CTL_BTN_LAYER_DOWN, rn <= 1 || g_activeRegion <= 0);
                 {
-                    const bool delDis = (rn <= 1);
+                    const bool delDis = (rn <= 0);
                     const bool delHov = (!delDis && g_hover == CTL_BTN_DEL_LAYER);
                     const RectF drf = g_R.btnDelLayer.Scaled();
                     if (delDis) {

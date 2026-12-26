@@ -357,15 +357,21 @@ float3 ComposeRegions(float2 uv, float3 sdrSrgb, float3 hdrCol, float sdrW, floa
         cur = lerp(cur, sdrLin, saturate(b.g * g_regBrush.w));
     }
 
-    // Borders are drawn last (after all layers and the brush), colored by mode.
-    if (g_regMeta.w > 0.5) {
-        [loop] for (int kb = 0; kb < 8; kb++) {
-            if (kb >= count) break;
-            int bflags = (int)floor(g_regColor[kb].w + 0.5);
-            if ((bflags & 1) != 0) continue; // hidden layer: no border
-            float a = RegionLayerBorderAlpha(uv, kb, aspect, invHeight);
-            if (a > 0.0) cur = lerp(cur, RegionBorderColor(RegionLayerMode(kb), sdrW), a);
-        }
+    return max(cur, 0.0);
+}
+
+// Borders are drawn very last (after global post-processing) so post-grading
+// never tints or distorts the mode-coloured preview outlines.
+float3 ComposeRegionBorders(float2 uv, float3 cur, float sdrW) {
+    float aspect = max(g_regScreen.x, 1e-3);
+    float invHeight = max(g_regScreen.y, 1e-9);
+    int count = (int)clamp(floor(g_regMeta.y + 0.5), 0.0, 8.0);
+    [loop] for (int kb = 0; kb < 8; kb++) {
+        if (kb >= count) break;
+        int bflags = (int)floor(g_regColor[kb].w + 0.5);
+        if ((bflags & 1) != 0) continue; // hidden layer: no border
+        float a = RegionLayerBorderAlpha(uv, kb, aspect, invHeight);
+        if (a > 0.0) cur = lerp(cur, RegionBorderColor(RegionLayerMode(kb), sdrW), a);
     }
     return max(cur, 0.0);
 }
@@ -400,20 +406,40 @@ float4 PSHdrFallback(VSOut i) : SV_Target {
         float sdrW = max(g_ppSdrWhite, 0.5);
         float peakW = max(g_ppPeak, sdrW * 1.2);
         hdr = ComposeRegions(i.uv, s, hdr, sdrW, peakW);
+        if (g_regMeta.w > 0.5) hdr = ComposeRegionBorders(i.uv, hdr, sdrW);
     }
     return float4(max(hdr, 0.0), 1.0);
 }
 
-// Linear scRGB Post-Processing (applied after NGX TrueHDR)
+// Linear scRGB Post-Processing & Region Compositing (applied after NGX TrueHDR).
+// Pipeline order:
+//   1) Selective HDR bloom on the TrueHDR candidate (so SDR-excluded areas
+//      never receive phantom HDR bloom spill);
+//   2) Region HDR compositing (decides HDR vs SDR vs dim per pixel);
+//   3) Global post-processing (shadow lift, roll-off, vibrance, 3D LUT, white
+//      balance, 5-point curve) uniformly across the ENTIRE composited frame so
+//      global grading is independent of Region HDR masks;
+//   4) Optional mode-coloured region preview borders drawn last, un-tinted.
 float4 PSPostProcess(VSOut i) : SV_Target {
     float3 hdr = max(src.Sample(smp, i.uv).rgb, 0.0);
     float sdrW = max(g_ppSdrWhite, 0.5);
     float peakW = max(g_ppPeak, sdrW * 1.2);
 
-    // g_regScreen.z = postActive: run grading only when post is enabled AND has effective parameters.
-    // (When post is inactive but region HDR is on, hdr stays untouched TrueHDR output here.)
+    // 1. Selective HDR bloom composite (t5 holds the blurred quarter-res glow).
+    if (g_regScreen.z > 0.5 && g_pp3.z > 0.5 && g_pp2.w > 0.001) {
+        float3 glow = max(bloomTex.Sample(smp, i.uv).rgb, 0.0);
+        hdr += glow * (g_pp2.w * 0.65);
+    }
+
+    // 2. Region compositing: blends raw TrueHDR (+bloom) vs native SDR per mask.
+    if (g_regMeta.x > 0.5) {
+        float3 sdrSrgb = saturate(sdrSrc.Sample(smp, i.uv).rgb);
+        hdr = ComposeRegions(i.uv, sdrSrgb, hdr, sdrW, peakW);
+    }
+
+    // 3. Global post-processing across the entire wallpaper (both HDR & SDR areas).
     if (g_regScreen.z > 0.5) {
-    // 1. Shadow Lift / Black Level (dark toe only, preserves pure black & midtones)
+    // 3a. Shadow Lift / Black Level (dark toe only, preserves pure black & midtones)
     if (abs(g_ppShadowLift) > 0.001) {
         float y = dot(hdr, float3(0.2126, 0.7152, 0.0722));
         float yn = y / sdrW;
@@ -428,7 +454,7 @@ float4 PSPostProcess(VSOut i) : SV_Target {
         }
     }
 
-    // 2. Highlight Roll-off (smooth C1 Reinhard knee above knee threshold)
+    // 3b. Highlight Roll-off (smooth C1 Reinhard knee above knee threshold)
     if (g_ppRolloff > 0.001) {
         float mx = max(hdr.r, max(hdr.g, hdr.b));
         float knee = sdrW * lerp(1.25, 0.75, g_ppRolloff);
@@ -441,7 +467,7 @@ float4 PSPostProcess(VSOut i) : SV_Target {
         }
     }
 
-    // 3. Vibrance + Skin-Tone Protection
+    // 3c. Vibrance + Skin-Tone Protection
     if (abs(g_ppVibrance) > 0.001) {
         float3 cn = hdr / max(hdr + sdrW * 0.5, 1e-5);
         float cMax = max(cn.r, max(cn.g, cn.b));
@@ -463,7 +489,7 @@ float4 PSPostProcess(VSOut i) : SV_Target {
         hdr = max(lerp(float3(y, y, y), hdr, satScale), 0.0);
     }
 
-    // 4. HDR-safe 3D LUT (.cube) grading
+    // 3d. HDR-safe 3D LUT (.cube) grading
     if (g_ppLutSize > 1.5 && g_ppLutStrength > 0.001) {
         float mx = max(hdr.r, max(hdr.g, hdr.b));
         float scale = max(mx, sdrW);
@@ -476,8 +502,8 @@ float4 PSPostProcess(VSOut i) : SV_Target {
         hdr = lerp(hdr, gradedHdr, g_ppLutStrength);
     }
 
-    // 5. Energy-conserving global white balance (linear RGB gain normalized so
-    //    that neutral grey keeps its exact luminance).
+    // 3e. Energy-conserving global white balance (linear RGB gain normalized so
+    //     that neutral grey keeps its exact luminance).
     if (abs(g_pp2.x) + abs(g_pp2.y) > 0.001) {
         float wbT = g_pp2.x, wbTint = g_pp2.y;
         float3 wbGain = float3(1.0 + wbT * 0.18 + wbTint * 0.06,
@@ -487,8 +513,8 @@ float4 PSPostProcess(VSOut i) : SV_Target {
         hdr *= wbGain;
     }
 
-    // 6. Five-point HDR luminance curve: perceptual log2 mapping [0,1] through
-    //    the 256-entry 1D LUT, inverse mapping back to linear, hue preserved.
+    // 3f. Five-point HDR luminance curve: perceptual log2 mapping [0,1] through
+    //     the 256-entry 1D LUT, inverse mapping back to linear, hue preserved.
     if (g_pp2.z > 0.5) {
         float y = dot(hdr, float3(0.2126, 0.7152, 0.0722));
         if (y > 1e-5) {
@@ -499,22 +525,11 @@ float4 PSPostProcess(VSOut i) : SV_Target {
             hdr *= yNew / y;
         }
     }
-
-    // 7. Selective HDR bloom composite (t5 holds the blurred quarter-res glow).
-    //    Added before ComposeRegions so SDR-exclude / dim regions naturally
-    //    suppress bloom spill.
-    if (g_pp3.z > 0.5 && g_pp2.w > 0.001) {
-        float3 glow = max(bloomTex.Sample(smp, i.uv).rgb, 0.0);
-        hdr += glow * (g_pp2.w * 0.65);
-    }
     }
 
-    // Region compositing runs after post-processing so hdrCol is the graded HDR
-    // candidate. When regionEnabled is off this branch is skipped entirely: no
-    // sdrSrc sample, no luma/hue gate and no region/brush work (v1 behavior).
-    if (g_regMeta.x > 0.5) {
-        float3 sdrSrgb = saturate(sdrSrc.Sample(smp, i.uv).rgb);
-        hdr = ComposeRegions(i.uv, sdrSrgb, hdr, sdrW, peakW);
+    // 4. Optional preview borders drawn last so post-grading never tints them.
+    if (g_regMeta.x > 0.5 && g_regMeta.w > 0.5) {
+        hdr = ComposeRegionBorders(i.uv, hdr, sdrW);
     }
     return float4(max(hdr, 0.0), 1.0);
 }

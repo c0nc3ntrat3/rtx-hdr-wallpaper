@@ -1726,6 +1726,53 @@ static void TestWarpRendering() {
             if (f.s.ready) {
                 TestBrushMask(f);
                 TestRegionFlags(f);
+
+                // ---- Global post-processing applies uniformly outside Region HDR masks
+                //      (decoupled from Region HDR) + explicit empty regions: [] => 0 layers.
+                ScState& s = f.s;
+                s.params = Params();
+                s.params.hdrEnabled = 1;
+                s.params.wpHdrEnabled = 1;
+                s.params.postEnabled = 1;
+                s.params.whiteBalanceTemp = 50; // warm shift R > B
+                s.params.regionEnabled = 1;
+                s.params.regionBaseHdr = 0;     // SDR outside mask
+                s.params.regionsExplicit = true;
+                s.params.regions.clear();
+                HdrRegion leftOnly;
+                leftOnly.mode = 0; leftOnly.shape = 0;
+                leftOnly.x = 0.0f; leftOnly.y = 0.0f; leftOnly.w = 0.5f; leftOnly.h = 1.0f;
+                leftOnly.feather = 0.0f; leftOnly.strength = 100.0f;
+                s.params.regions.push_back(leftOnly);
+                s.winSdrWhiteNits = 80.0;
+                s.bloomUsed = false;
+
+                UploadRgba8(s.ctx, s.shadowTex, f.W, f.H, 128, 128, 128);
+                Upload16f(s.ctx, s.outTex, f.W, f.H, 1.5f, 1.5f, 1.5f);
+                std::vector<float> img;
+                CHECK(RenderPostToRealBack(&s, f.realBack, true));
+                CHECK(Readback16f(s.dev, s.ctx, f.realBack, img) && !img.empty());
+                if (!img.empty()) {
+                    const float* pxIn = PixelAt(img, f.W, 8, 32);
+                    const float* pxOut = PixelAt(img, f.W, 56, 32);
+                    CHECK(pxIn[0] > 1.0f && pxIn[0] > pxIn[2] * 1.15f);
+                    CHECK(pxOut[0] < 0.5f && pxOut[0] > pxOut[2] * 1.15f);
+                }
+
+                // Explicit empty regions ([]) with regionBaseHdr=0 keeps BOTH halves at SDR
+                // (no legacy left-half HDR fallback injected).
+                s.params.postEnabled = 0;
+                s.params.whiteBalanceTemp = 0;
+                s.params.regions.clear();
+                s.params.regionsExplicit = true;
+                CHECK(RenderPostToRealBack(&s, f.realBack, false));
+                CHECK(Readback16f(s.dev, s.ctx, f.realBack, img) && !img.empty());
+                if (!img.empty()) {
+                    const float* pxIn = PixelAt(img, f.W, 8, 32);
+                    const float* pxOut = PixelAt(img, f.W, 56, 32);
+                    CHECK(pxIn[0] < 0.5f && pxOut[0] < 0.5f);
+                    CHECK_NEAR(pxIn[0], pxOut[0], 1e-3f);
+                }
             }
         } else {
             CHECK(false);

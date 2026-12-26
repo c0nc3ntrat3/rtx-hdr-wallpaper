@@ -427,8 +427,9 @@ void ApplyParamsFromJson(const std::string& json, Params& p, bool includeGlobalM
     if (ParseRegionsArray(json, regs, legacyInvertTrue)) {
         // Freshly parsed layers replace the whole list: no stale layer fields
         // from config.json survive a profile override (and vice versa).
-        // Missing/empty regions fall back to the renderer's default left-half region.
+        // An explicit empty "regions": [] genuinely means 0 geometric layers.
         p.regions = regs;
+        p.regionsExplicit = true;
     }
     if (legacyInvertTrue) {
         // v1 "invert" excluded the regions. If this block had no regions of its

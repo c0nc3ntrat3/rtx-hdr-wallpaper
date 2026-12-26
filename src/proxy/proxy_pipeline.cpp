@@ -450,7 +450,7 @@ void FillRegionCb(ScState* s, bool postActive) {
     const Params& p = s->params;
     RegionCB cb{}; // zero-initializes every slot (unused layers / vertices stay zero)
     std::vector<HdrRegion> regs = p.regions;
-    if (regs.empty()) regs.push_back(HdrRegion{}); // v1 fallback: default left half of the screen
+    if (regs.empty() && !p.regionsExplicit) regs.push_back(HdrRegion{}); // legacy v1 fallback when "regions" key is absent
     if (regs.size() > 8) regs.resize(8);
 
     double topFeather = p.regionFeather;

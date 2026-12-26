@@ -143,6 +143,7 @@ static bool ApplyOverlayRectEllipse() {
     int sh = sel.bottom - sel.top;
     int minpx = (std::max)(6, (int)std::lround(6.0f * OverlaySc()));
     if (sw < minpx || sh < minpx || g_overlayW <= 0 || g_overlayH <= 0) return false;
+    if (g_cfg.regions.empty()) g_cfg.regions.push_back(HdrRegion());
     NormalizeRegions(g_cfg.regions);
     ClampActiveRegion();
     HdrRegion nr = g_cfg.regions[g_activeRegion];
@@ -164,6 +165,7 @@ static bool ApplyOverlayGradient() {
     double dy = (double)g_overlayCur.y - (double)g_overlayStart.y;
     if (std::sqrt(dx * dx + dy * dy) < 6.0 * (double)OverlaySc()) return false;
     if (g_overlayW <= 0 || g_overlayH <= 0) return false;
+    if (g_cfg.regions.empty()) g_cfg.regions.push_back(HdrRegion());
     NormalizeRegions(g_cfg.regions);
     ClampActiveRegion();
     HdrRegion nr = g_cfg.regions[g_activeRegion];
@@ -187,6 +189,7 @@ static bool CloseOverlayPolygon() {
         return false;
     }
     if (g_overlayW <= 0 || g_overlayH <= 0) return false;
+    if (g_cfg.regions.empty()) g_cfg.regions.push_back(HdrRegion());
     NormalizeRegions(g_cfg.regions);
     ClampActiveRegion();
     HdrRegion nr = g_cfg.regions[g_activeRegion];

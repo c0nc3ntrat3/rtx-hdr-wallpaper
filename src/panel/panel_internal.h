@@ -388,9 +388,18 @@ enum ControlId {
     CTL_LAYER_EYE_5,
     CTL_LAYER_EYE_6,
     CTL_LAYER_EYE_7,
+    CTL_LAYER_DEL_0,
+    CTL_LAYER_DEL_1,
+    CTL_LAYER_DEL_2,
+    CTL_LAYER_DEL_3,
+    CTL_LAYER_DEL_4,
+    CTL_LAYER_DEL_5,
+    CTL_LAYER_DEL_6,
+    CTL_LAYER_DEL_7,
     CTL_BRUSH_ROW,
     CTL_BRUSH_EDIT,
     CTL_BRUSH_EYE,
+    CTL_BRUSH_DEL,
     CTL_BTN_DUP_LAYER,
     CTL_BTN_DEL_LAYER,
     CTL_BTN_LAYER_UP,
@@ -566,11 +575,14 @@ struct LayoutV2 {
     RectL layerThumb[kMaxRegions] = {};
     RectL layerEye[kMaxRegions]   = {};
     RectL layerEdit[kMaxRegions]  = {};
+    RectL layerDel[kMaxRegions]   = {};
+    RectL emptyMaskBox    = {};
     RectL brushDivider    = {};
     RectL brushRow        = {};
     RectL brushThumb      = {};
     RectL brushEye        = {};
     RectL brushEdit       = {};
+    RectL brushDel        = {};
     RectL btnDupLayer     = {};
     RectL btnLayerUp      = {};
     RectL btnLayerDown    = {};
@@ -880,6 +892,7 @@ bool DuplicateActiveRegion();
 bool DeleteRegionAt(int idx);
 bool DeleteActiveRegion();
 bool MoveActiveLayer(int dir);
+void ClearAllMasks();
 void ResetRegionLayers();
 void SetActiveLayerMode(int mode);
 void SetActiveRegionShape(int newShape);

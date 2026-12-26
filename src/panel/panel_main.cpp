@@ -264,6 +264,10 @@ void EnterMaskEditView(int target) {
         EnsureWallpaperBackdrop();
     } else {
         EnsureRegions();
+        if (g_cfg.regions.empty()) {
+            ReturnToMaskListView();
+            return;
+        }
         ClampActiveRegion();
         g_regionTool = TOOL_SELECT;
         g_inspTab = 0;
@@ -310,24 +314,32 @@ static void LayoutTab2Inner(float rightX, float rightW, float cardY, float cardH
         auto placeRows = [&](float scrollY) -> float {
             float cy = listTop + 2.0f - scrollY;
             const float rowW = iw - 6.0f;
+            if (rn == 0) {
+                g_R.emptyMaskBox = RectL{ ix, cy, rowW, 60.0f };
+                cy += 68.0f;
+            } else {
+                g_R.emptyMaskBox = RectL{ 0, 0, 0, 0 };
+            }
             for (int i = 0; i < rn; ++i) {
                 RectL rr = { ix, cy, rowW, 52.0f };
                 g_R.layerRow[i]   = rr;
-                g_R.layerThumb[i] = RectL{ rr.x + 8.0f, rr.y + 13.0f, 44.0f, 26.0f };
-                g_R.layerEdit[i]  = RectL{ rr.x + rr.w - 48.0f, rr.y + 14.0f, 42.0f, 24.0f };
-                g_R.layerEye[i]   = RectL{ rr.x + rr.w - 76.0f, rr.y + 14.0f, 24.0f, 24.0f };
+                g_R.layerThumb[i] = RectL{ rr.x + 8.0f, rr.y + 13.0f, 42.0f, 26.0f };
+                g_R.layerDel[i]   = RectL{ rr.x + rr.w - 28.0f, rr.y + 14.0f, 22.0f, 24.0f };
+                g_R.layerEdit[i]  = RectL{ rr.x + rr.w - 74.0f, rr.y + 14.0f, 42.0f, 24.0f };
+                g_R.layerEye[i]   = RectL{ rr.x + rr.w - 100.0f, rr.y + 14.0f, 22.0f, 24.0f };
                 cy += 58.0f;
             }
             for (int i = rn; i < kMaxRegions; ++i) {
-                g_R.layerRow[i] = g_R.layerThumb[i] = g_R.layerEdit[i] = g_R.layerEye[i] = RectL{ 0, 0, 0, 0 };
+                g_R.layerRow[i] = g_R.layerThumb[i] = g_R.layerEdit[i] = g_R.layerEye[i] = g_R.layerDel[i] = RectL{ 0, 0, 0, 0 };
             }
             g_R.brushDivider = RectL{ ix, cy + 2.0f, rowW, 18.0f };
             cy += 24.0f;
             RectL br = { ix, cy, rowW, 52.0f };
             g_R.brushRow   = br;
-            g_R.brushThumb = RectL{ br.x + 8.0f, br.y + 13.0f, 44.0f, 26.0f };
-            g_R.brushEdit  = RectL{ br.x + br.w - 48.0f, br.y + 14.0f, 42.0f, 24.0f };
-            g_R.brushEye   = RectL{ br.x + br.w - 76.0f, br.y + 14.0f, 24.0f, 24.0f };
+            g_R.brushThumb = RectL{ br.x + 8.0f, br.y + 13.0f, 42.0f, 26.0f };
+            g_R.brushDel   = RectL{ br.x + br.w - 28.0f, br.y + 14.0f, 22.0f, 24.0f };
+            g_R.brushEdit  = RectL{ br.x + br.w - 74.0f, br.y + 14.0f, 42.0f, 24.0f };
+            g_R.brushEye   = RectL{ br.x + br.w - 100.0f, br.y + 14.0f, 22.0f, 24.0f };
             cy += 58.0f;
             return (cy + scrollY) - listTop;
         };
@@ -410,6 +422,7 @@ static void LayoutTab2Inner(float rightX, float rightW, float cardY, float cardH
         float cy = viewTop + 4.0f - scrollY;
         if (g_maskTarget == MTARGET_LAYER) {
             EnsureRegions();
+            if (g_cfg.regions.empty()) return 0.0f;
             ClampActiveRegion();
             const HdrRegion& ar = g_cfg.regions[g_activeRegion];
 
@@ -625,8 +638,8 @@ void ComputeStudioLayout() {
     // Bottom canvas action strip (6 evenly proportioned buttons, zero clipping)
     const float gap = 6.0f;
     const float actW = leftW - 24.0f - gap * 5.0f;
-    const float weights[6] = { 1.65f, 1.05f, 1.05f, 1.05f, 1.05f, 0.85f };
-    const float wSum = 6.70f;
+    const float weights[6] = { 1.45f, 0.95f, 1.00f, 1.00f, 1.00f, 1.15f };
+    const float wSum = 6.55f;
     RectL* actRects[6] = {
         &g_R.btnScreenDraw, &g_R.btnGrabDesktop, &g_R.chipShowBg,
         &g_R.chipShowOverlay, &g_R.chipBorder, &g_R.btnResetRegion
@@ -729,7 +742,6 @@ ControlId HitTest(float lx, float ly) {
         }
     } else {
         ComputeStudioLayout();
-        if (g_cfg.regions.empty()) return CTL_NONE;
 
         // Floating popover menus always sit on top and intercept clicks first.
         if (g_createMenuMode == CMENU_NEW_MASK) {
@@ -768,17 +780,19 @@ ControlId HitTest(float lx, float ly) {
         if (g_regionView == RVIEW_MASK_LIST) {
             if (g_R.btnCreateMask.Contains(lx, ly)) return CTL_BTN_CREATE_MASK;
             const int n = (std::min)(RegionCount(), (int)g_cfg.regions.size());
-            if (n < kMaxRegions && g_R.btnDupLayer.Contains(lx, ly)) return CTL_BTN_DUP_LAYER;
-            if (g_activeRegion < n - 1 && g_R.btnLayerUp.Contains(lx, ly)) return CTL_BTN_LAYER_UP;
-            if (g_activeRegion > 0 && g_R.btnLayerDown.Contains(lx, ly)) return CTL_BTN_LAYER_DOWN;
-            if (n > 1 && g_R.btnDelLayer.Contains(lx, ly)) return CTL_BTN_DEL_LAYER;
+            if (n > 0 && n < kMaxRegions && g_R.btnDupLayer.Contains(lx, ly)) return CTL_BTN_DUP_LAYER;
+            if (n > 1 && g_activeRegion < n - 1 && g_R.btnLayerUp.Contains(lx, ly)) return CTL_BTN_LAYER_UP;
+            if (n > 1 && g_activeRegion > 0 && g_R.btnLayerDown.Contains(lx, ly)) return CTL_BTN_LAYER_DOWN;
+            if (n > 0 && g_R.btnDelLayer.Contains(lx, ly)) return CTL_BTN_DEL_LAYER;
 
             if (inView) {
                 for (int i = 0; i < n; ++i) {
+                    if (g_R.layerDel[i].Contains(lx, ly))  return (ControlId)(CTL_LAYER_DEL_0 + i);
                     if (g_R.layerEye[i].Contains(lx, ly))  return (ControlId)(CTL_LAYER_EYE_0 + i);
                     if (g_R.layerEdit[i].Contains(lx, ly)) return (ControlId)(CTL_LAYER_EDIT_0 + i);
                     if (g_R.layerRow[i].Contains(lx, ly))  return (ControlId)(CTL_LAYER_0 + i);
                 }
+                if (g_R.brushDel.Contains(lx, ly))  return CTL_BRUSH_DEL;
                 if (g_R.brushEye.Contains(lx, ly))  return CTL_BRUSH_EYE;
                 if (g_R.brushEdit.Contains(lx, ly)) return CTL_BRUSH_EDIT;
                 if (g_R.brushRow.Contains(lx, ly))  return CTL_BRUSH_ROW;
@@ -787,6 +801,7 @@ ControlId HitTest(float lx, float ly) {
             // Level 2 Sticky Header
             if (g_R.btnBackMasks.Contains(lx, ly)) return CTL_BTN_BACK_MASKS;
             if (g_maskTarget == MTARGET_LAYER) {
+                if (g_cfg.regions.empty()) return CTL_NONE;
                 if (g_R.chkInvert.Contains(lx, ly))     return CTL_TOGGLE_INVERT;
                 if (g_R.btnResetLayer.Contains(lx, ly)) return CTL_BTN_RESET_LAYER;
                 if (g_R.btnShapeMenu.Contains(lx, ly))  return CTL_BTN_SHAPE_MENU;
@@ -1503,6 +1518,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case CTL_TOGGLE_INVERT: {
             EnsureRegions();
+            if (g_cfg.regions.empty()) break;
             HdrRegion& a = g_cfg.regions[g_activeRegion];
             a.inverted = !a.inverted;
             g_cfg.regionEnabled = true;
@@ -1512,6 +1528,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         }
         case CTL_BTN_RESET_LAYER:
+            if (g_cfg.regions.empty()) break;
             ResetActiveMaskLayer();
             g_cfg.regionEnabled = true;
             SaveCurrentSettings();
@@ -1520,6 +1537,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case CTL_EDIT_EYE: {
             EnsureRegions();
+            if (g_cfg.regions.empty()) break;
             HdrRegion& a = g_cfg.regions[g_activeRegion];
             a.visible = !a.visible;
             SaveCurrentSettings();
@@ -1652,7 +1670,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 tool = OT_WAND;
             } else if (IsBrushTool()) {
                 tool = OT_BRUSH;
-            } else {
+            } else if (!g_cfg.regions.empty()) {
                 int sh = g_cfg.regions[g_activeRegion].shape;
                 tool = sh == 1 ? OT_ELLIPSE : (sh == 2 ? OT_GRADIENT : (sh == 3 ? OT_POLYGON : OT_RECT));
             }
@@ -1660,10 +1678,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         }
         case CTL_BTN_RESET_REGION:
-            ResetRegionLayers();
+            ClearAllMasks();
             ReturnToMaskListView();
             SaveCurrentSettings();
-            ShowToast(hwnd, L"✓ 已重置为默认单层蒙版");
+            ShowToast(hwnd, L"✓ 已删除所有蒙版");
             InvalidateRect(hwnd, nullptr, FALSE);
             break;
         case CTL_LAYER_0:
@@ -1723,6 +1741,36 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             break;
         }
+        case CTL_LAYER_DEL_0:
+        case CTL_LAYER_DEL_1:
+        case CTL_LAYER_DEL_2:
+        case CTL_LAYER_DEL_3:
+        case CTL_LAYER_DEL_4:
+        case CTL_LAYER_DEL_5:
+        case CTL_LAYER_DEL_6:
+        case CTL_LAYER_DEL_7: {
+            const int idx = (int)hit - (int)CTL_LAYER_DEL_0;
+            if (DeleteRegionAt(idx)) {
+                g_canvasHoverCode = -1;
+                if (g_cfg.regions.empty() && !g_cfg.regionBrushEnabled) g_cfg.regionEnabled = false;
+                SaveCurrentSettings();
+                ShowToast(hwnd, L"✓ 已删除该蒙版");
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            break;
+        }
+        case CTL_BRUSH_DEL: {
+            EnsureBrushLoaded();
+            PushCanvasMaskUndo();
+            g_brushMask.assign(kMaskPixels, 0);
+            if (g_cfg.regionBrushEnabled || !g_cfg.regionMaskFile.empty()) ClearBrushMask();
+            g_cfg.regionBrushEnabled = false;
+            if (g_cfg.regions.empty()) g_cfg.regionEnabled = false;
+            SaveCurrentSettings();
+            ShowToast(hwnd, L"✓ 已清空画笔 / 魔棒蒙版");
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        }
         case CTL_BRUSH_ROW: {
             const DWORD now = GetTickCount();
             const bool dbl = (g_layerLastClickId == 99 && now - g_layerLastClickTick <= (DWORD)GetDoubleClickTime());
@@ -1768,11 +1816,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case CTL_BTN_DEL_LAYER:
             if (DeleteActiveRegion()) {
                 g_canvasHoverCode = -1;
+                if (g_cfg.regions.empty() && !g_cfg.regionBrushEnabled) g_cfg.regionEnabled = false;
                 SaveCurrentSettings();
                 ShowToast(hwnd, L"✓ 已删除当前选中蒙版");
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else {
-                ShowToast(hwnd, L"至少保留 1 个蒙版");
+                ShowToast(hwnd, L"当前没有可删除的蒙版");
             }
             break;
         case CTL_BTN_LAYER_UP:
@@ -2056,12 +2105,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_activeTab == 2 && !IsBrushTool() && !IsWandTool() && wp == VK_DELETE && g_drag == CTL_NONE) {
             if (DeleteActiveRegion()) {
                 g_canvasHoverCode = -1;
+                if (g_cfg.regions.empty() && !g_cfg.regionBrushEnabled) g_cfg.regionEnabled = false;
                 if (g_regionView == RVIEW_MASK_EDIT) ReturnToMaskListView();
                 SaveCurrentSettings();
                 ShowToast(hwnd, L"✓ 已删除当前选中蒙版");
                 InvalidateRect(hwnd, nullptr, FALSE);
-            } else {
-                ShowToast(hwnd, L"至少保留 1 个蒙版");
             }
             return 0;
         }

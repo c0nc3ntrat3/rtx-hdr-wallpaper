@@ -264,13 +264,14 @@ int ApplyMagicWandOnBitmap(Bitmap* srcBmp, std::vector<uint8_t>& mask,
 
 int RegionCount() {
     int n = (int)g_cfg.regions.size();
-    if (n < 1) n = 1;
+    if (n < 0) n = 0;
     if (n > kMaxRegions) n = kMaxRegions;
     return n;
 }
 
 void ClampActiveRegion() {
     int n = RegionCount();
+    if (n <= 0) { g_activeRegion = 0; return; }
     if (g_activeRegion < 0) g_activeRegion = 0;
     if (g_activeRegion >= n) g_activeRegion = n - 1;
 }
@@ -516,14 +517,13 @@ float g_canvasBrushLastX = 0.0f;
 float g_canvasBrushLastY = 0.0f;
 
 void CanvasMouseDown(HWND hwnd, float lx, float ly, bool right) {
-    if (g_cfg.regions.empty()) NormalizeRegions(g_cfg.regions);
-    ClampActiveRegion();
+    EnsureRegions();
     const RectL& cv = g_R.regionCanvas;
     const float nx = (std::max)(0.0f, (std::min)(1.0f, (lx - cv.x) / cv.w));
     const float ny = (std::max)(0.0f, (std::min)(1.0f, (ly - cv.y) / cv.h));
 
     if (g_eyedropperActive) {
-        if (right) {
+        if (right || g_cfg.regions.empty()) {
             g_eyedropperActive = false;
             if (hwnd) ShowToast(hwnd, L"已退出吸管取色");
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -595,10 +595,15 @@ void CanvasMouseDown(HWND hwnd, float lx, float ly, bool right) {
                         (float)g_brushRadius, (float)g_brushFeather / 100.0f);
         g_canvasMoved = true;
         g_canvasLastSave = 0;
-        g_canvasOrig = g_cfg.regions[g_activeRegion];
+        g_canvasOrig = g_cfg.regions.empty() ? HdrRegion() : g_cfg.regions[g_activeRegion];
         g_drag = CTL_CANVAS;
         SetCapture(hwnd);
         InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
+
+    if (g_cfg.regions.empty()) {
+        if (!right && hwnd) ShowToast(hwnd, L"暂无蒙版，请先点击右侧「+ 创建新蒙版」");
         return;
     }
 
@@ -891,7 +896,7 @@ bool AddRegionLayer() {
 
 bool DuplicateActiveRegion() {
     EnsureRegions();
-    if ((int)g_cfg.regions.size() >= kMaxRegions) return false;
+    if (g_cfg.regions.empty() || (int)g_cfg.regions.size() >= kMaxRegions) return false;
     HdrRegion copy = g_cfg.regions[g_activeRegion];
     if (copy.shape == 0 || copy.shape == 1) {
         copy.x = ClampD(copy.x + 0.04, 0.0, 1.0 - copy.w);
@@ -914,9 +919,13 @@ bool DuplicateActiveRegion() {
 
 bool DeleteRegionAt(int idx) {
     EnsureRegions();
-    if ((int)g_cfg.regions.size() <= 1 || idx < 0 || idx >= (int)g_cfg.regions.size()) return false;
+    if (idx < 0 || idx >= (int)g_cfg.regions.size()) return false;
     g_cfg.regions.erase(g_cfg.regions.begin() + idx);
-    if (g_activeRegion >= (int)g_cfg.regions.size()) g_activeRegion = (int)g_cfg.regions.size() - 1;
+    if (g_cfg.regions.empty()) {
+        g_activeRegion = 0;
+    } else if (g_activeRegion >= (int)g_cfg.regions.size()) {
+        g_activeRegion = (int)g_cfg.regions.size() - 1;
+    }
     ClampActiveRegion();
     return true;
 }
@@ -929,6 +938,7 @@ bool DeleteActiveRegion() {
 bool MoveActiveLayer(int dir) {
     EnsureRegions();
     int n = (int)g_cfg.regions.size();
+    if (n <= 1) return false;
     if (dir > 0) {
         if (g_activeRegion + 1 >= n) return false;
         std::swap(g_cfg.regions[g_activeRegion], g_cfg.regions[g_activeRegion + 1]);
@@ -944,15 +954,26 @@ bool MoveActiveLayer(int dir) {
     return false;
 }
 
-void ResetRegionLayers() {
-    g_cfg.regions.assign(1, HdrRegion());
-    g_cfg.regionBaseHdr = false;
+void ClearAllMasks() {
+    g_cfg.regions.clear();
     g_activeRegion = 0;
+    g_canvasMaskUndo.clear();
+    g_brushMask.assign(kMaskPixels, 0);
+    if (g_cfg.regionBrushEnabled || !g_cfg.regionMaskFile.empty()) {
+        ClearBrushMask();
+    }
+    g_cfg.regionBrushEnabled = false;
+    g_cfg.regionEnabled = false;
     EnsureRegions();
+}
+
+void ResetRegionLayers() {
+    ClearAllMasks();
 }
 
 void SetActiveLayerMode(int mode) {
     EnsureRegions();
+    if (g_cfg.regions.empty()) return;
     HdrRegion& r = g_cfg.regions[g_activeRegion];
     r.mode = ClampI(mode, 0, 2);
     r.strength = ClampD(r.strength, 0.0, MaxRegionStrength(r.mode));
@@ -980,6 +1001,7 @@ static void FitBoxIntoUnit(double& x, double& y, double& w, double& h) {
 
 void SetActiveRegionShape(int newShape) {
     EnsureRegions();
+    if (g_cfg.regions.empty()) return;
     newShape = ClampI(newShape, 0, 3);
     HdrRegion& r = g_cfg.regions[g_activeRegion];
     int old = r.shape;
@@ -1020,6 +1042,7 @@ void SetActiveRegionShape(int newShape) {
 
 void SetActiveGradientDir(int dir) {
     EnsureRegions();
+    if (g_cfg.regions.empty()) return;
     HdrRegion& r = g_cfg.regions[g_activeRegion];
     if (r.shape != 2) return;
     switch (dir) {
@@ -1033,6 +1056,7 @@ void SetActiveGradientDir(int dir) {
 
 void InvertActiveGradient() {
     EnsureRegions();
+    if (g_cfg.regions.empty()) return;
     HdrRegion& r = g_cfg.regions[g_activeRegion];
     if (r.shape != 2) return;
     double ox = r.x, oy = r.y, ow = r.w, oh = r.h;
@@ -1043,6 +1067,7 @@ void InvertActiveGradient() {
 // kind: 0 triangle, 1 diamond, 2 hexagon; generated inside the current bounding box.
 void SetActivePolygonPreset(int kind) {
     EnsureRegions();
+    if (g_cfg.regions.empty()) return;
     HdrRegion& r = g_cfg.regions[g_activeRegion];
     double bx, by, bw, bh;
     if (r.shape == 3 && !r.pts.empty()) {
@@ -1200,6 +1225,7 @@ bool CreateTypedMaskLayer(int kind) {
 
 void ResetActiveMaskLayer() {
     EnsureRegions();
+    if (g_cfg.regions.empty()) return;
     HdrRegion& r = g_cfg.regions[g_activeRegion];
     const int keepShape = r.shape;
     const double kx = r.x, ky = r.y, kw = r.w, kh = r.h;
