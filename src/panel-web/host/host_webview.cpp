@@ -320,9 +320,7 @@ public:
                 RECT rc{};
                 if (g_hwnd && IsWindow(g_hwnd)) GetClientRect(g_hwnd, &rc);
                 g_controller->put_Bounds(rc);
-                // Keep WebView2 hidden while HTML/JS boots so the native Win11
-                // GDI+ splash animates smoothly without a white/blank flash.
-                g_controller->put_IsVisible(g_webviewRevealed ? TRUE : FALSE);
+                g_controller->put_IsVisible(TRUE);
                 g_webview->Navigate(url_.c_str());
             }
         } else {
