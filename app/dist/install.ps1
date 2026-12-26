@@ -101,7 +101,7 @@ $uninst = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\RtxHdrWallp
 if ($admin) {
     New-Item -Path $uninst -Force | Out-Null
     Set-ItemProperty -Path $uninst -Name DisplayName     -Value 'RTX HDR for Wallpaper Engine'
-    Set-ItemProperty -Path $uninst -Name DisplayVersion  -Value '1.2.1'
+    Set-ItemProperty -Path $uninst -Name DisplayVersion  -Value '1.2.5'
     Set-ItemProperty -Path $uninst -Name Publisher       -Value 'local'
     Set-ItemProperty -Path $uninst -Name InstallLocation -Value $app
     Set-ItemProperty -Path $uninst -Name UninstallString -Value ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $app 'uninstall.ps1') + '"')
