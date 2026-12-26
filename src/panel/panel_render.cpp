@@ -1,6 +1,106 @@
 // RTX HDR panel — GDI+ drawing primitives, canvas/curve rendering and panel painting.
 #include "panel_internal.h"
 
+// ---------------- Cached GDI back-buffer & GDI+ font suite (Phase 2B) ----------------
+// All GDI+ objects are held via raw pointers and released explicitly by
+// ReleasePanelRenderCache() before GdiplusShutdown(), never in static dtors.
+struct PanelRenderCache {
+    HDC memDc = nullptr;
+    HBITMAP memBmp = nullptr;
+    HGDIOBJ oldBmp = nullptr;
+    int capW = 0;
+    int capH = 0;
+
+    UINT fontDpi = 0;
+    FontFamily* ff = nullptr;
+    Font* fHeader = nullptr;
+    Font* fSection = nullptr;
+    Font* fLabel = nullptr;
+    Font* fLabelBold = nullptr;
+    Font* fSub = nullptr;
+    Font* fBadge = nullptr;
+    Font* fValue = nullptr;
+    Font* fCanvasSwatch = nullptr;
+    Font* fCanvasHint = nullptr;
+};
+
+static PanelRenderCache g_renderCache;
+
+static void ReleaseRenderFonts() {
+    auto delFont = [](Font*& f) { if (f) { delete f; f = nullptr; } };
+    delFont(g_renderCache.fHeader);
+    delFont(g_renderCache.fSection);
+    delFont(g_renderCache.fLabel);
+    delFont(g_renderCache.fLabelBold);
+    delFont(g_renderCache.fSub);
+    delFont(g_renderCache.fBadge);
+    delFont(g_renderCache.fValue);
+    delFont(g_renderCache.fCanvasSwatch);
+    delFont(g_renderCache.fCanvasHint);
+    if (g_renderCache.ff) { delete g_renderCache.ff; g_renderCache.ff = nullptr; }
+    g_renderCache.fontDpi = 0;
+}
+
+static void ReleaseRenderSurface() {
+    if (g_renderCache.memDc && g_renderCache.oldBmp) {
+        SelectObject(g_renderCache.memDc, g_renderCache.oldBmp);
+    }
+    g_renderCache.oldBmp = nullptr;
+    if (g_renderCache.memBmp) { DeleteObject(g_renderCache.memBmp); g_renderCache.memBmp = nullptr; }
+    if (g_renderCache.memDc) { DeleteDC(g_renderCache.memDc); g_renderCache.memDc = nullptr; }
+    g_renderCache.capW = 0;
+    g_renderCache.capH = 0;
+}
+
+void ReleasePanelRenderCache() {
+    ReleaseRenderFonts();
+    ReleaseRenderSurface();
+}
+
+static bool EnsureRenderFonts() {
+    if (g_renderCache.ff && g_renderCache.fontDpi == g_dpi && g_renderCache.fHeader) return true;
+    ReleaseRenderFonts();
+    g_renderCache.ff = new FontFamily(L"Microsoft YaHei UI");
+    g_renderCache.fHeader       = new Font(g_renderCache.ff, S(17.5f), FontStyleBold, UnitPixel);
+    g_renderCache.fSection      = new Font(g_renderCache.ff, S(13.0f), FontStyleBold, UnitPixel);
+    g_renderCache.fLabel        = new Font(g_renderCache.ff, S(12.5f), FontStyleRegular, UnitPixel);
+    g_renderCache.fLabelBold    = new Font(g_renderCache.ff, S(12.5f), FontStyleBold, UnitPixel);
+    g_renderCache.fSub          = new Font(g_renderCache.ff, S(11.0f), FontStyleRegular, UnitPixel);
+    g_renderCache.fBadge        = new Font(g_renderCache.ff, S(10.5f), FontStyleBold, UnitPixel);
+    g_renderCache.fValue        = new Font(g_renderCache.ff, S(11.5f), FontStyleBold, UnitPixel);
+    g_renderCache.fCanvasSwatch = new Font(g_renderCache.ff, S(10.5f), FontStyleBold, UnitPixel);
+    g_renderCache.fCanvasHint   = new Font(g_renderCache.ff, S(10.0f), FontStyleRegular, UnitPixel);
+    g_renderCache.fontDpi = g_dpi;
+    return true;
+}
+
+// High-water offscreen back-buffer: grows when needed (e.g. 500 -> 860), never
+// reallocates during 500 <-> 860 animation, and only shrinks if the requested
+// size drops below half of the cached capacity (e.g. moving to a much lower DPI).
+static HDC EnsureRenderSurface(HDC refDc, int cw, int ch) {
+    if (cw <= 0 || ch <= 0) return nullptr;
+    const bool needRebuild = !g_renderCache.memDc || !g_renderCache.memBmp
+                          || cw > g_renderCache.capW || ch > g_renderCache.capH
+                          || (cw * 2 < g_renderCache.capW) || (ch * 2 < g_renderCache.capH);
+    if (!needRebuild) return g_renderCache.memDc;
+
+    ReleaseRenderSurface();
+    HDC dc = CreateCompatibleDC(refDc);
+    if (!dc) return nullptr;
+    HBITMAP bmp = CreateCompatibleBitmap(refDc, cw, ch);
+    if (!bmp) {
+        DeleteDC(dc);
+        return nullptr;
+    }
+    HGDIOBJ old = SelectObject(dc, bmp);
+    g_renderCache.memDc = dc;
+    g_renderCache.memBmp = bmp;
+    g_renderCache.oldBmp = old;
+    g_renderCache.capW = cw;
+    g_renderCache.capH = ch;
+    return dc;
+}
+
 // ---------------- GDI+ Drawing primitives ----------------
 void AddRoundedRect(GraphicsPath& path, const RectF& r, float radius) {
     float d = radius * 2.0f;
@@ -498,11 +598,10 @@ static void DrawRegionCanvas(Graphics& g) {
             StrokeRoundRect(g, swR.Scaled(), S(6.0f), Color(200, 118, 185, 0), S(1.0f));
             SolidBrush sbr(Color(255, r8, g8, b8));
             g.FillEllipse(&sbr, S(bx + 6.0f), S(by + 5.0f), S(12.0f), S(12.0f));
-            FontFamily ff(L"Microsoft YaHei UI");
-            Font fSw(&ff, S(10.5f), FontStyleBold, UnitPixel);
+            EnsureRenderFonts();
             wchar_t hbuf[32];
             swprintf_s(hbuf, L"色相 %d°", (int)std::lround(hue));
-            DrawTextLeft(g, hbuf, fSw, Color(255, 238, 244, 252), bx + 22.0f, by, 68.0f, 22.0f);
+            DrawTextLeft(g, hbuf, *g_renderCache.fCanvasSwatch, Color(255, 238, 244, 252), bx + 22.0f, by, 68.0f, 22.0f);
         }
     } else if (brushTab && g_canvasMouseIn && cv.Contains(g_canvasMouseLx, g_canvasMouseLy)) {
         float rad = S((float)g_brushRadius * cv.h / (float)kMaskH);
@@ -517,8 +616,8 @@ static void DrawRegionCanvas(Graphics& g) {
 
     // 6) Subtle contextual corner hint pill inside canvas (auto-sized to text)
     {
-        FontFamily ff(L"Microsoft YaHei UI");
-        Font fHint(&ff, S(10.0f), FontStyleRegular, UnitPixel);
+        EnsureRenderFonts();
+        const Font& fHint = *g_renderCache.fCanvasHint;
         const wchar_t* tip = L"左键拖拽移动 / 手柄缩放 · 空白处拖拽重画";
         if (g_eyedropperActive) {
             tip = L"吸管取色：点击壁纸拾取目标色相 · 右键或 ESC 取消";
@@ -600,12 +699,12 @@ static void DrawCurveEditor(Graphics& g, const RectL& r) {
     }
 }
 
-// Renders the complete client area into hdc. Kept separate from WM_PAINT so the
-// same drawing code can be exercised by the temporary render test.
+// Renders the complete client area into hdc using the cached back-buffer and
+// DPI-cached font suite (rebuilt only on size growth or DPI changes).
 void RenderPanelToDC(HDC hdc, int cw, int ch) {
-    HDC memDc = CreateCompatibleDC(hdc);
-    HBITMAP memBmp = CreateCompatibleBitmap(hdc, cw, ch);
-    HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
+    HDC memDc = EnsureRenderSurface(hdc, cw, ch);
+    if (!memDc) return;
+    EnsureRenderFonts();
 
     {
         Graphics g(memDc);
@@ -615,14 +714,13 @@ void RenderPanelToDC(HDC hdc, int cw, int ch) {
         SolidBrush bgBr(Color(255, 18, 20, 26));
         g.FillRectangle(&bgBr, 0, 0, cw, ch);
 
-        FontFamily ff(L"Microsoft YaHei UI");
-        Font fHeader(&ff, S(17.5f), FontStyleBold, UnitPixel);
-        Font fSection(&ff, S(13.0f), FontStyleBold, UnitPixel);
-        Font fLabel(&ff, S(12.5f), FontStyleRegular, UnitPixel);
-        Font fLabelBold(&ff, S(12.5f), FontStyleBold, UnitPixel);
-        Font fSub(&ff, S(11.0f), FontStyleRegular, UnitPixel);
-        Font fBadge(&ff, S(10.5f), FontStyleBold, UnitPixel);
-        Font fValue(&ff, S(11.5f), FontStyleBold, UnitPixel);
+        const Font& fHeader    = *g_renderCache.fHeader;
+        const Font& fSection   = *g_renderCache.fSection;
+        const Font& fLabel     = *g_renderCache.fLabel;
+        const Font& fLabelBold = *g_renderCache.fLabelBold;
+        const Font& fSub       = *g_renderCache.fSub;
+        const Font& fBadge     = *g_renderCache.fBadge;
+        const Font& fValue     = *g_renderCache.fValue;
 
         const float winW = (float)CurrentLogicalW();
 
@@ -1474,9 +1572,6 @@ void RenderPanelToDC(HDC hdc, int cw, int ch) {
     }
 
     BitBlt(hdc, 0, 0, cw, ch, memDc, 0, 0, SRCCOPY);
-    SelectObject(memDc, oldBmp);
-    DeleteObject(memBmp);
-    DeleteDC(memDc);
 }
 
 void PaintWindow(HWND hwnd) {

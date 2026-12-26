@@ -52,10 +52,11 @@
    ├─ lib/x64/   (nvsdk_ngx_s.lib 等)
    └─ bin/x64/   (nvngx_truehdr.dll)
    ```
-3. 执行构建脚本：
+3. 执行构建与回归测试脚本：
    ```powershell
-   cd src\proxy ; cmd /c build.bat    # 生成 dxgi.dll
-   cd ..\panel  ; cmd /c build.bat    # 生成 RtxHdrPanel.exe
+   cd src\proxy ; cmd /c build.bat    # 生成 dxgi.dll（/W4 零告警）
+   cd ..\panel  ; cmd /c build.bat    # 生成 RtxHdrPanel.exe（/W4 /WX 零告警）
+   cd ..\..     ; cmd /c tests\run_tests.bat  # 运行 proxy + panel 全套自动化回归测试
    ```
 
 ---

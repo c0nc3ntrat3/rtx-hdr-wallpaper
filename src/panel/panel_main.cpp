@@ -1440,6 +1440,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             CloseOverlay(false, L"", false);
         }
         ReleaseWallpaperBackdrop();
+        ReleasePanelRenderCache();
         PostQuitMessage(0);
         return 0;
     }
@@ -1497,6 +1498,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         DispatchMessageW(&msg);
     }
 
+    ReleasePanelRenderCache();
     GdiplusShutdown(gdipToken);
     CoUninitialize();
     return 0;

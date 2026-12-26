@@ -1233,8 +1233,11 @@ static void TestOffscreenRenderStability() {
 
     for (int i = 0; i < 200; ++i) {
         PrepareRenderCase(i % 10, i / 10);
+        // Exercise DPI font-cache rebuilds mid-stream too (96 -> 144 -> 96).
+        g_dpi = (i == 100) ? 144 : 96;
         RenderPanelToDC(dstDc, CurrentLogicalW(), LogicalH());
     }
+    g_dpi = 96;
 
     GdiFlush();
     const DWORD gdiAfter = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
@@ -1246,6 +1249,13 @@ static void TestOffscreenRenderStability() {
     }
     CHECK(gdiAfter == gdiBefore);
     CHECK(userAfter == userBefore);
+
+    // Ensure explicit cache teardown releases its cached GDI surface cleanly
+    // before GdiplusShutdown().
+    ReleasePanelRenderCache();
+    GdiFlush();
+    const DWORD gdiAfterRelease = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    CHECK(gdiAfterRelease <= gdiBefore);
 
     SelectObject(dstDc, oldBmp);
     DeleteObject(dstBmp);

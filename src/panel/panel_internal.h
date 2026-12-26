@@ -796,6 +796,7 @@ const wchar_t* ModeNameLong(int mode);
 const wchar_t* ShapeName(int shape);
 void PaintMaskPreview(Graphics& g, const RectF& dst, const std::vector<uint8_t>& buf, float opacityMul = 1.0f);
 void RenderPanelToDC(HDC hdc, int cw, int ch);
+void ReleasePanelRenderCache();
 void PaintWindow(HWND hwnd);
 HICON CreateAppIcon();
 
