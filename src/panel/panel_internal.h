@@ -80,6 +80,17 @@ constexpr DWORD kResizeAnimMs = 210;
 constexpr float kTabShift = 10.0f;
 constexpr float kMonShift = 38.0f;
 
+// Window size / overlay preferences persisted separately in panel-ui.json so
+// they never touch config.json (which the DXGI proxy hot-reloads).
+struct PanelUiPrefs {
+    int narrowW = LOGICAL_W;
+    int narrowH = LOGICAL_H;
+    int wideW = LOGICAL_W_WIDE;
+    int wideH = LOGICAL_H;
+    bool showOverlay = true;
+};
+extern PanelUiPrefs g_uiPrefs;
+
 // State needed by the inline scale helpers below (full state declarations follow
 // the data model definitions).
 extern UINT g_dpi;
@@ -123,6 +134,9 @@ struct HdrRegion {
     int temp = 0;                       // local colour temperature
     int contrast = 0;                   // local contrast
     int saturation = 0;                 // local saturation
+    // Phase 1 per-layer mask flags (mirrored in the proxy's HdrRegion)
+    bool visible = true;
+    bool inverted = false;
 };
 
 struct Config {
@@ -681,6 +695,10 @@ std::wstring ConfigPath();
 std::wstring CachePath();
 std::wstring ProfilesPath();
 std::wstring MaskDir();
+std::wstring UiPrefsPath();
+void SanitizePanelUiPrefs(PanelUiPrefs& p);
+void LoadPanelUiPrefs();
+void SavePanelUiPrefs();
 bool FileExistsW(const std::wstring& p);
 std::string ReadAll(const std::wstring& p);
 void WriteAll(const std::wstring& p, const std::string& s);

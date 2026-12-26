@@ -510,7 +510,7 @@ void FillRegionCb(ScState* s, bool postActive) {
         cb.color[i][0] = r.temp / 50.0f;                    // local temp [-1..1]
         cb.color[i][1] = r.contrast / 50.0f;                // local contrast [-1..1]
         cb.color[i][2] = r.saturation / 50.0f;              // local saturation [-1..1]
-        cb.color[i][3] = 0.0f;                              // reserved
+        cb.color[i][3] = (r.visible ? 0.0f : 1.0f) + (r.inverted ? 2.0f : 0.0f); // bit0=hidden, bit1=inverted
     }
     if (!WriteDynamicBuffer(s->ctx, s->regionCb, &cb, sizeof(cb))) {
         static int warned = 0;

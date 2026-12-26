@@ -704,6 +704,32 @@ static void TestParams() {
         CHECK(rb.whiteBalanceTemp == 13); // round to nearest
         CHECK(rb.regionMaskRev == 0);   // negative -> clamp 0
     }
+
+    // ---- per-layer visible / inverted flags (true/false/1/0 + backwards-compatible defaults)
+    {
+        Params vf;
+        ApplyParamsFromJson(
+            "{\"regions\":["
+            "{\"x\":0.0,\"y\":0.0,\"w\":0.5,\"h\":1.0},"
+            "{\"x\":0.0,\"y\":0.0,\"w\":0.5,\"h\":1.0,\"visible\":false,\"inverted\":true},"
+            "{\"x\":0.0,\"y\":0.0,\"w\":0.5,\"h\":1.0,\"visible\":1,\"inverted\":0},"
+            "{\"x\":0.0,\"y\":0.0,\"w\":0.5,\"h\":1.0,\"visible\":0,\"inverted\":1},"
+            "{\"x\":0.0,\"y\":0.0,\"w\":0.5,\"h\":1.0,\"visible\":\"no\",\"inverted\":null}"
+            "]}", vf, true);
+        CHECK(vf.regions.size() == 5);
+        if (vf.regions.size() == 5) {
+            CHECK(vf.regions[0].visible && !vf.regions[0].inverted); // omitted => defaults
+            CHECK(!vf.regions[1].visible && vf.regions[1].inverted);
+            CHECK(vf.regions[2].visible && !vf.regions[2].inverted); // numeric 1/0
+            CHECK(!vf.regions[3].visible && vf.regions[3].inverted);
+            CHECK(vf.regions[4].visible && !vf.regions[4].inverted); // wrong types => defaults
+        }
+        // SanitizeHdrRegion must preserve both flags.
+        HdrRegion in;
+        in.visible = false; in.inverted = true;
+        const HdrRegion san = SanitizeHdrRegion(in);
+        CHECK(!san.visible && san.inverted);
+    }
 }
 
 // ============================================================ 3. cbuffers + shader compile/reflection
@@ -1498,6 +1524,124 @@ static void TestBrushMask(PipeFixture& f) {
     ReleaseBrushMask(&s);
 }
 
+// ---- 4e. per-layer visible / inverted: RegionCB flags (0..3) + WARP compositing
+static void TestRegionFlags(PipeFixture& f) {
+    ScState& s = f.s;
+    const UINT W = f.W, H = f.H;
+    std::vector<float> img;
+    const float hdrCol[3] = { 2.0f, 1.0f, 0.5f };
+    const float sdrLin = SrgbToLinearF(128.0f / 255.0f); // sdrW = 1.0
+    const float dim = 0.2f * sdrLin;                     // mode 2 strength 80% => sdrLin * 0.2
+
+    s.winSdrWhiteNits = 80.0;
+    s.params = Params{};
+    s.params.regionEnabled = 1;
+    s.params.regionBaseHdr = 1;
+    s.params.regionFeather = 0.0;
+    s.params.regionShowBorder = 1;
+    s.params.regions.clear();
+
+    static const bool kFlags[4][2] = {
+        { true,  false }, // 0: visible, not inverted
+        { false, false }, // 1: hidden
+        { true,  true  }, // 2: visible, inverted
+        { false, true  }, // 3: hidden + inverted
+    };
+    for (int i = 0; i < 4; ++i) {
+        HdrRegion r;
+        r.x = 0.0f; r.y = 0.0f; r.w = 0.5f; r.h = 1.0f;
+        r.mode = 2; r.shape = 0; r.strength = 80.0f;
+        r.featherInherit = false; r.feather = 0.0f;
+        r.visible = kFlags[i][0];
+        r.inverted = kFlags[i][1];
+        s.params.regions.push_back(r);
+    }
+    FillRegionCb(&s, false);
+
+    // Read the uploaded RegionP back through a staging buffer to verify the bitmask.
+    D3D11_BUFFER_DESC sd{};
+    sd.ByteWidth = sizeof(RegionCB);
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ID3D11Buffer* stg = nullptr;
+    CHECK(SUCCEEDED(s.dev->CreateBuffer(&sd, nullptr, &stg)) && stg);
+    if (!stg) return;
+    s.ctx->CopyResource(stg, s.regionCb);
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (SUCCEEDED(s.ctx->Map(stg, 0, D3D11_MAP_READ, 0, &m))) {
+        RegionCB cb{};
+        memcpy(&cb, m.pData, sizeof(cb));
+        for (int i = 0; i < 4; ++i) {
+            const float expected = (kFlags[i][0] ? 0.0f : 1.0f) + (kFlags[i][1] ? 2.0f : 0.0f);
+            CHECK_NEAR(cb.color[i][3], expected, 0.0f);
+        }
+        for (int i = 4; i < 8; ++i) CHECK_NEAR(cb.color[i][3], 0.0f, 0.0f);
+        s.ctx->Unmap(stg, 0);
+    } else {
+        CHECK(false);
+    }
+    SafeRelease(stg);
+
+    UploadRgba8(s.ctx, s.shadowTex, W, H, 128, 128, 128);
+    Upload16f(s.ctx, s.outTex, W, H, hdrCol[0], hdrCol[1], hdrCol[2]);
+    const float br = SrgbToLinearF(96.0f / 255.0f);
+    const float bg = SrgbToLinearF(165.0f / 255.0f);
+    const float bb = SrgbToLinearF(250.0f / 255.0f); // mode 2 border colour (#60A5FA)
+
+    auto render = [&]() -> bool {
+        return RenderPostToRealBack(&s, f.realBack, false) &&
+               Readback16f(s.dev, s.ctx, f.realBack, img) && !img.empty();
+    };
+    s.params.regions.resize(1);
+
+    // (a) visible=true, inverted=false: left half dimmed, right untouched, border drawn.
+    s.params.regions[0].visible = true;
+    s.params.regions[0].inverted = false;
+    CHECK(render());
+    if (!img.empty()) {
+        CheckPixelNear("visible layer inside", PixelAt(img, W, W / 4, H / 2), dim, dim, dim, 5e-3f);
+        CheckPixelNear("visible layer outside", PixelAt(img, W, 3 * W / 4, H / 2),
+                       hdrCol[0], hdrCol[1], hdrCol[2], 4e-3f);
+        CheckPixelNear("visible layer border", PixelAt(img, W, W / 2 - 1, H / 2), br, bg, bb, 5e-3f);
+    }
+
+    // (b) visible=false: no dim on either side and no border on the wallpaper.
+    s.params.regions[0].visible = false;
+    CHECK(render());
+    if (!img.empty()) {
+        CheckPixelNear("hidden layer inside", PixelAt(img, W, W / 4, H / 2),
+                       hdrCol[0], hdrCol[1], hdrCol[2], 4e-3f);
+        CheckPixelNear("hidden layer outside", PixelAt(img, W, 3 * W / 4, H / 2),
+                       hdrCol[0], hdrCol[1], hdrCol[2], 4e-3f);
+        CheckPixelNear("hidden layer no border", PixelAt(img, W, W / 2 - 1, H / 2),
+                       hdrCol[0], hdrCol[1], hdrCol[2], 4e-3f);
+    }
+
+    // (c) inverted=true: spatialMask * gate inverted => inside/outside weights swapped.
+    s.params.regions[0].visible = true;
+    s.params.regions[0].inverted = true;
+    CHECK(render());
+    if (!img.empty()) {
+        CheckPixelNear("inverted layer inside", PixelAt(img, W, W / 4, H / 2),
+                       hdrCol[0], hdrCol[1], hdrCol[2], 4e-3f);
+        CheckPixelNear("inverted layer outside", PixelAt(img, W, 3 * W / 4, H / 2),
+                       dim, dim, dim, 5e-3f);
+    }
+
+    // (d) hidden + inverted (flags=3): bit0 still wins, layer fully skipped.
+    s.params.regions[0].visible = false;
+    s.params.regions[0].inverted = true;
+    CHECK(render());
+    if (!img.empty()) {
+        CheckPixelNear("hidden inverted inside", PixelAt(img, W, W / 4, H / 2),
+                       hdrCol[0], hdrCol[1], hdrCol[2], 4e-3f);
+        CheckPixelNear("hidden inverted outside", PixelAt(img, W, 3 * W / 4, H / 2),
+                       hdrCol[0], hdrCol[1], hdrCol[2], 4e-3f);
+        CheckPixelNear("hidden inverted no border", PixelAt(img, W, W / 2 - 1, H / 2),
+                       hdrCol[0], hdrCol[1], hdrCol[2], 4e-3f);
+    }
+}
+
 // ---- 4d. cached RTV lifecycle: reuse, 4-entry eviction, zero leak
 static void TestCachedRtvLifecycle(Gpu& gpu) {
     ScState s;
@@ -1579,7 +1723,10 @@ static void TestWarpRendering() {
             }
             // Resources were torn down; re-create them for the brush test.
             CHECK(EnsureProcessingResources(&f.s, f.W, f.H, DXGI_FORMAT_R16G16B16A16_FLOAT));
-            if (f.s.ready) TestBrushMask(f);
+            if (f.s.ready) {
+                TestBrushMask(f);
+                TestRegionFlags(f);
+            }
         } else {
             CHECK(false);
             std::printf("  WARP pipeline resources unavailable: %s\n", g_lastHdrLog);
@@ -1670,7 +1817,7 @@ int main() {
     TestShaderLayouts();
     std::printf("[4/5] ReloadParamsForState\n");
     TestReloadParams();
-    std::printf("[5/5] WARP D3D11 rendering (bloom / curve / local grade / brush / RTV cache)\n");
+    std::printf("[5/5] WARP D3D11 rendering (bloom / curve / local grade / brush / flags / RTV cache)\n");
     TestWarpRendering();
 
     std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);

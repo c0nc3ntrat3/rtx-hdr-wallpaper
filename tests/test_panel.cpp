@@ -199,6 +199,7 @@ static bool ProfileBlockFor(const std::string& id, std::string& out) {
 // ============================================================ shared fixtures
 static void ResetPanelState() {
     g_cfg = Config();
+    g_uiPrefs = PanelUiPrefs();
     g_activeMonKey.clear();
     g_multiMon = false;
     g_postSubTab = 0;
@@ -373,6 +374,8 @@ static Config MakeProfileConfig() {
     r.temp = 14;
     r.contrast = -9;
     r.saturation = 21;
+    r.visible = false;
+    r.inverted = true;
     c.regions.clear();
     c.regions.push_back(r);
     NormalizeRegions(c.regions);
@@ -428,6 +431,8 @@ static void CheckCleanGlobalTop(const Config& c, bool expectedHdrEnabled) {
         CHECK(r.temp == 1);
         CHECK(r.contrast == 2);
         CHECK(r.saturation == 3);
+        CHECK(r.visible);          // legacy JSON without flags => defaults
+        CHECK(!r.inverted);
     }
 }
 
@@ -480,6 +485,8 @@ static void CheckProfilePayload(const Config& c, const std::string& expectedMask
         CHECK(r.temp == 14);
         CHECK(r.contrast == -9);
         CHECK(r.saturation == 21);
+        CHECK(!r.visible);         // profile flags survive serialization
+        CHECK(r.inverted);
     }
 }
 
@@ -1013,6 +1020,173 @@ static void TestCurveConsistency() {
     CHECK(EvalCurve(identity, qnan) == (double)identityLut[0]);
 }
 
+// ============================================================ 4b. per-layer mask flags
+static void TestRegionMaskFlags() {
+    ResetPanelState();
+    ClearAllTestData();
+
+    static const bool kFlags[4][2] = {
+        { true,  false }, // visible, not inverted
+        { false, false }, // hidden
+        { true,  true  }, // visible, inverted
+        { false, true  }, // hidden + inverted
+    };
+
+    // Old JSON without visible/inverted must default to visible=true, inverted=false.
+    const std::string legacy = R"JSON({"regionEnabled":true,"regions":[
+        {"mode":0,"shape":0,"x":0.0,"y":0.0,"w":0.5,"h":1.0,"strength":100.0}
+    ]})JSON";
+    Config legacyCfg;
+    ParseConfigFields(legacy, legacyCfg, true);
+    CHECK(legacyCfg.regions.size() == 1);
+    if (legacyCfg.regions.size() == 1) {
+        CHECK(legacyCfg.regions[0].visible);
+        CHECK(!legacyCfg.regions[0].inverted);
+    }
+    HdrRegion sanIn;
+    sanIn.visible = false;
+    sanIn.inverted = true;
+    const HdrRegion sanOut = SanitizeRegion(sanIn);
+    CHECK(!sanOut.visible && sanOut.inverted);
+
+    // Serialise / parse round-trip for all four flag combinations.
+    Config cfg;
+    cfg.regions.clear();
+    for (int i = 0; i < 4; ++i) {
+        HdrRegion r;
+        r.mode = i % 3;
+        r.shape = 0;
+        r.x = 0.0; r.y = 0.0; r.w = 0.25; r.h = 1.0;
+        r.visible = kFlags[i][0];
+        r.inverted = kFlags[i][1];
+        cfg.regions.push_back(r);
+    }
+    NormalizeRegions(cfg.regions);
+    const std::string body = SerializeConfigBody(cfg, false, "    ");
+    CHECK(body.find("\"visible\": false") != std::string::npos);
+    CHECK(body.find("\"inverted\": true") != std::string::npos);
+    Config parsed;
+    ParseConfigFields(body, parsed, false);
+    CHECK(parsed.regions.size() == 4);
+    if (parsed.regions.size() == 4) {
+        for (int i = 0; i < 4; ++i) {
+            CHECK(parsed.regions[i].visible == kFlags[i][0]);
+            CHECK(parsed.regions[i].inverted == kFlags[i][1]);
+        }
+    }
+
+    // Independent wallpaper profile round-trip; config.json must stay untouched.
+    g_wpId = "wpFlags";
+    g_wpHasProfile = false;
+    g_cfg = cfg;
+    CHECK(WriteTestFile(ConfigPath(), MakeBaseGlobalJson()));
+    const std::string cfgBefore = ReadAll(ConfigPath());
+    SaveAsWallpaperProfile();
+    CHECK(ReadAll(ConfigPath()) == cfgBefore);
+    std::string profileBlock;
+    CHECK(ProfileBlockFor("wpFlags", profileBlock));
+    Config prof;
+    ParseConfigFields(profileBlock, prof, false);
+    CHECK(prof.regions.size() == 4);
+    if (prof.regions.size() == 4) {
+        for (int i = 0; i < 4; ++i) {
+            CHECK(prof.regions[i].visible == kFlags[i][0]);
+            CHECK(prof.regions[i].inverted == kFlags[i][1]);
+        }
+    }
+    g_wpHasProfile = true;
+    LoadConfigForCurrentWallpaper();
+    CHECK(g_cfg.regions.size() == 4);
+    if (g_cfg.regions.size() == 4) {
+        for (int i = 0; i < 4; ++i) {
+            CHECK(g_cfg.regions[i].visible == kFlags[i][0]);
+            CHECK(g_cfg.regions[i].inverted == kFlags[i][1]);
+        }
+    }
+}
+
+// ============================================================ 4c. panel-ui.json preferences
+static void TestPanelUiPrefs() {
+    ResetPanelState();
+    ClearAllTestData();
+    CHECK(UiPrefsPath() == DataDir() + L"\\panel-ui.json");
+    CHECK(UiPrefsPath() != ConfigPath());
+
+    // Missing file => defaults.
+    LoadPanelUiPrefs();
+    CHECK(g_uiPrefs.narrowW == LOGICAL_W);
+    CHECK(g_uiPrefs.narrowH == LOGICAL_H);
+    CHECK(g_uiPrefs.wideW == LOGICAL_W_WIDE);
+    CHECK(g_uiPrefs.wideH == LOGICAL_H);
+    CHECK(g_uiPrefs.showOverlay);
+
+    // Save/load round-trip; config.json must not be touched (no proxy hot-reload).
+    CHECK(WriteTestFile(ConfigPath(), MakeBaseGlobalJson()));
+    const std::string cfgBefore = ReadAll(ConfigPath());
+    g_uiPrefs.narrowW = 640;
+    g_uiPrefs.narrowH = 800;
+    g_uiPrefs.wideW = 1200;
+    g_uiPrefs.wideH = 820;
+    g_uiPrefs.showOverlay = false;
+    SavePanelUiPrefs();
+    CHECK(ReadAll(ConfigPath()) == cfgBefore);
+    const std::string uiJson = ReadAll(UiPrefsPath());
+    CHECK(!uiJson.empty());
+    CHECK(uiJson.find("\"narrowW\": 640") != std::string::npos);
+    CHECK(uiJson.find("\"showOverlay\": false") != std::string::npos);
+    LoadPanelUiPrefs();
+    CHECK(g_uiPrefs.narrowW == 640);
+    CHECK(g_uiPrefs.narrowH == 800);
+    CHECK(g_uiPrefs.wideW == 1200);
+    CHECK(g_uiPrefs.wideH == 820);
+    CHECK(!g_uiPrefs.showOverlay);
+
+    // Out-of-range values on load are clamped to the safe ranges.
+    CHECK(WriteTestFile(UiPrefsPath(),
+        R"JSON({"narrowW":100,"narrowH":9999,"wideW":10,"wideH":9999,"showOverlay":true})JSON"));
+    LoadPanelUiPrefs();
+    CHECK(g_uiPrefs.narrowW == 460);
+    CHECK(g_uiPrefs.narrowH == 1400);
+    CHECK(g_uiPrefs.wideW == 780);
+    CHECK(g_uiPrefs.wideH == 1400);
+    CHECK(g_uiPrefs.showOverlay);
+
+    // Out-of-range values on save are clamped as well.
+    g_uiPrefs.narrowW = 5000; g_uiPrefs.narrowH = 10;
+    g_uiPrefs.wideW = 5000; g_uiPrefs.wideH = 10;
+    SavePanelUiPrefs();
+    LoadPanelUiPrefs();
+    CHECK(g_uiPrefs.narrowW == 1600);
+    CHECK(g_uiPrefs.narrowH == 620);
+    CHECK(g_uiPrefs.wideW == 2400);
+    CHECK(g_uiPrefs.wideH == 620);
+
+    // Corrupted / wrong-root / wrong-type files fall back to defaults.
+    const char* const kCorrupt[] = {
+        "{not valid json",
+        "[]",
+        R"JSON({"narrowW":"bad","showOverlay":1})JSON",
+        ""
+    };
+    for (const char* text : kCorrupt) {
+        CHECK(WriteTestFile(UiPrefsPath(), text));
+        LoadPanelUiPrefs();
+        CHECK(g_uiPrefs.narrowW == LOGICAL_W);
+        CHECK(g_uiPrefs.narrowH == LOGICAL_H);
+        CHECK(g_uiPrefs.wideW == LOGICAL_W_WIDE);
+        CHECK(g_uiPrefs.wideH == LOGICAL_H);
+        CHECK(g_uiPrefs.showOverlay);
+    }
+
+    // Save recreates the parent directory and still never writes config.json.
+    CHECK(RemoveDirTree(DataDir()));
+    SavePanelUiPrefs();
+    CHECK(FileExistsW(UiPrefsPath()));
+    CHECK(!FileExistsW(ConfigPath()));
+    LoadPanelUiPrefs();
+    CHECK(g_uiPrefs.narrowW == LOGICAL_W && g_uiPrefs.showOverlay);
+}
+
 // ============================================================ 5. offscreen rendering stability
 static void InitRenderFixture() {
     ResetPanelState();
@@ -1276,17 +1450,21 @@ int main() {
     CHECK(gdipStatus == Ok);
 
     if (gdipStatus == Ok) {
-        std::printf("[1/5] config/profile/global isolation + wallpaper mask switching\n");
+        std::printf("[1/7] config/profile/global isolation + wallpaper mask switching\n");
         TestWallpaperProfileIsolation();
         TestAutoPromotionToWallpaperProfile();
         TestMaskIsolationAndLoadUndo();
-        std::printf("[2/5] multi-monitor partial override preservation\n");
+        std::printf("[2/7] multi-monitor partial override preservation\n");
         TestMultiMonitorPartialOverridePreserved();
-        std::printf("[3/5] eyedropper + magic wand (connectivity/tolerance/feather/channels)\n");
+        std::printf("[3/7] eyedropper + magic wand (connectivity/tolerance/feather/channels)\n");
         TestEyedropperAndMagicWand();
-        std::printf("[4/5] 5-point curve consistency (all 256 samples)\n");
+        std::printf("[4/7] 5-point curve consistency (all 256 samples)\n");
         TestCurveConsistency();
-        std::printf("[5/5] offscreen rendering (200 iterations, GDI/USER handles)\n");
+        std::printf("[5/7] per-layer visible/inverted flags round-trip\n");
+        TestRegionMaskFlags();
+        std::printf("[6/7] panel-ui.json window preferences\n");
+        TestPanelUiPrefs();
+        std::printf("[7/7] offscreen rendering (200 iterations, GDI/USER handles)\n");
         TestOffscreenRenderStability();
     }
 

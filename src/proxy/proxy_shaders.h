@@ -42,7 +42,7 @@ cbuffer PostP : register(b1) {
 //   slots 19..26 g_regEffect[8] x: feather(0..0.20), y: strength(0..1.5), z: lumaMin(0..0.95), w: hueEnabled(0/1)
 //   slots 27..34 g_regHue[8]   x: hueCenterDeg, y: hueRangeDeg, z: polyOffset(vertex slots, 0..96), w: polyCount(0..12)
 //   slots 35..82 g_regPolyPts[48] two vertices per float4 (x0,y0,x1,y1), up to 96 vertices
-//   slots 83..90 g_regColor[8] x: local temp [-1..1], y: contrast [-1..1], z: saturation [-1..1], w: reserved
+//   slots 83..90 g_regColor[8] x: local temp [-1..1], y: contrast [-1..1], z: saturation [-1..1], w: flags (bit0=hidden, bit1=inverted)
 cbuffer RegionP : register(b2) {
     float4 g_regMeta;
     float4 g_regScreen;
@@ -324,9 +324,12 @@ float3 ComposeRegions(float2 uv, float3 sdrSrgb, float3 hdrCol, float sdrW, floa
     // Layers are composited in array order: index 0 (bottom) -> count-1 (top).
     [loop] for (int k = 0; k < 8; k++) {
         if (k >= count) break;
+        int flags = (int)floor(g_regColor[k].w + 0.5);
+        if ((flags & 1) != 0) continue; // hidden layer: no effect, no border
         float spatialMask = RegionLayerSpatialMask(uv, k, aspect);
         float gate = RegionLayerGate(sdrSrgb, k); // 1 when lumaMin == 0 && hue disabled
         float w = spatialMask * gate;
+        if ((flags & 2) != 0) w = 1.0 - w; // invert spatialMask * gate
         int mode = RegionLayerMode(k);
         float strength = g_regEffect[k].y;
         float3 target;
@@ -358,6 +361,8 @@ float3 ComposeRegions(float2 uv, float3 sdrSrgb, float3 hdrCol, float sdrW, floa
     if (g_regMeta.w > 0.5) {
         [loop] for (int kb = 0; kb < 8; kb++) {
             if (kb >= count) break;
+            int bflags = (int)floor(g_regColor[kb].w + 0.5);
+            if ((bflags & 1) != 0) continue; // hidden layer: no border
             float a = RegionLayerBorderAlpha(uv, kb, aspect, invHeight);
             if (a > 0.0) cur = lerp(cur, RegionBorderColor(RegionLayerMode(kb), sdrW), a);
         }

@@ -57,6 +57,9 @@ struct HdrRegion {
     float temp = 0.0f;         // local colour temperature
     float contrast = 0.0f;     // local contrast
     float saturation = 0.0f;   // local saturation
+    // Phase 1 per-layer mask flags (packed into RegionCB::color[k][3] as bit0=hidden, bit1=inverted)
+    bool visible = true;
+    bool inverted = false;
 };
 
 struct Params {
@@ -111,7 +114,7 @@ struct alignas(16) RegionCB {
     float effect[8][4];   // slots 19..26
     float hue[8][4];      // slots 27..34
     float polyPts[48][4]; // slots 35..82 (96 vertex slots, 2 per float4)
-    float color[8][4];    // slots 83..90 (local temp / contrast / saturation, reserved)
+    float color[8][4];    // slots 83..90 (local temp / contrast / saturation, flags in [k][3])
 };
 static_assert(sizeof(RegionCB) == 1456, "RegionP must be 1456 bytes");
 static_assert(sizeof(RegionCB) == 91 * 16, "RegionP must be 91 float4");

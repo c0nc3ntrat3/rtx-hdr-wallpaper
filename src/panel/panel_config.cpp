@@ -2,6 +2,7 @@
 #include "panel_internal.h"
 
 Config g_cfg;
+PanelUiPrefs g_uiPrefs;
 std::vector<uint8_t> g_brushMask(kMaskPixels, 0);
 std::wstring g_brushLoadedFile;
 
@@ -17,6 +18,7 @@ std::wstring DataDir() {
 std::wstring ConfigPath() { return DataDir() + L"\\config.json"; }
 std::wstring CachePath() { return DataDir() + L"\\wallpapers.json"; }
 std::wstring ProfilesPath() { return DataDir() + L"\\wallpaper-profiles.json"; }
+std::wstring UiPrefsPath() { return DataDir() + L"\\panel-ui.json"; }
 std::wstring MaskDir() {
     std::wstring d = DataDir() + L"\\masks";
     CreateDirectoryW(d.c_str(), nullptr);
@@ -458,6 +460,8 @@ HdrRegion SanitizeRegion(const HdrRegion& in) {
     auto fin = [](double v, double fb) { return std::isfinite(v) ? v : fb; };
     r.mode = ClampI(r.mode, 0, 2);
     r.shape = ClampI(r.shape, 0, 3);
+    r.visible = in.visible;
+    r.inverted = in.inverted;
     if (r.shape == 2) {
         r.x = Round6(ClampD(fin(r.x, 0.0), 0.0, 1.0));
         r.y = Round6(ClampD(fin(r.y, 0.0), 0.0, 1.0));
@@ -603,6 +607,8 @@ static bool ParseRegionsValue(const JVal& root, double fallbackFeather, std::vec
         if (el.GetNum("temp", &v)) r.temp = RoundClampI(v, -50, 50);
         if (el.GetNum("contrast", &v)) r.contrast = RoundClampI(v, -50, 50);
         if (el.GetNum("saturation", &v)) r.saturation = RoundClampI(v, -50, 50);
+        if (el.GetBool("visible", &b)) { r.visible = b; any = true; }
+        if (el.GetBool("inverted", &b)) { r.inverted = b; any = true; }
         const JVal* pts = el.Get("pts");
         if (pts && pts->kind == JVal::K_ARR) {
             any = true;
@@ -725,6 +731,53 @@ static void AppendF(std::string& out, const char* fmt, ...) {
         out.resize(old + (size_t)n);
     }
     va_end(ap2);
+}
+
+// ---------------- panel-ui.json (window size / overlay preferences) ----------------
+// Stored separately from config.json so saving window geometry never triggers
+// the DXGI proxy's config hot-reload path.
+void SanitizePanelUiPrefs(PanelUiPrefs& p) {
+    p.narrowW = ClampI(p.narrowW, 460, 1600);
+    p.narrowH = ClampI(p.narrowH, 620, 1400);
+    p.wideW = ClampI(p.wideW, 780, 2400);
+    p.wideH = ClampI(p.wideH, 620, 1400);
+    p.showOverlay = p.showOverlay ? true : false;
+}
+
+void LoadPanelUiPrefs() {
+    PanelUiPrefs p;
+    const std::string j = ReadAll(UiPrefsPath());
+    JVal root;
+    if (!j.empty() && ParseJson(j, root) && root.kind == JVal::K_OBJ) {
+        double v = 0.0;
+        bool b = false;
+        if (root.GetNum("narrowW", &v)) p.narrowW = RoundClampI(v, 460, 1600);
+        if (root.GetNum("narrowH", &v)) p.narrowH = RoundClampI(v, 620, 1400);
+        if (root.GetNum("wideW", &v)) p.wideW = RoundClampI(v, 780, 2400);
+        if (root.GetNum("wideH", &v)) p.wideH = RoundClampI(v, 620, 1400);
+        if (root.GetBool("showOverlay", &b)) p.showOverlay = b;
+    }
+    SanitizePanelUiPrefs(p);
+    g_uiPrefs = p;
+}
+
+void SavePanelUiPrefs() {
+    PanelUiPrefs p = g_uiPrefs;
+    SanitizePanelUiPrefs(p);
+    const std::wstring path = UiPrefsPath();
+    const size_t slash = path.find_last_of(L'\\');
+    if (slash != std::wstring::npos) CreateDirectoryW(path.substr(0, slash).c_str(), nullptr);
+    std::string out;
+    AppendF(out, "{\n"
+                 "  \"narrowW\": %d,\n"
+                 "  \"narrowH\": %d,\n"
+                 "  \"wideW\": %d,\n"
+                 "  \"wideH\": %d,\n"
+                 "  \"showOverlay\": %s\n"
+                 "}\n",
+            p.narrowW, p.narrowH, p.wideW, p.wideH,
+            p.showOverlay ? "true" : "false");
+    WriteAll(path, out);
 }
 
 // ---------------- Safe mask file names / .rhm IO ----------------
@@ -949,7 +1002,9 @@ std::string SerializeConfigBody(const Config& c, bool includeMaster, const char*
         for (size_t k = 0; k < r.pts.size(); ++k) {
             AppendF(out, "%s[%.6f, %.6f]", (k == 0) ? "" : ", ", r.pts[k].x, r.pts[k].y);
         }
-        AppendF(out, "]}%s\n", (i + 1 < regs.size()) ? "," : "");
+        AppendF(out, "], \"visible\": %s, \"inverted\": %s}%s\n",
+                r.visible ? "true" : "false", r.inverted ? "true" : "false",
+                (i + 1 < regs.size()) ? "," : "");
     }
     AppendF(out, "%s]", indent);
     out += includeMaster ? "\n}\n" : "\n  }";

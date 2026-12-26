@@ -317,6 +317,8 @@ static bool ParseRegionsArray(const std::string& json, std::vector<HdrRegion>& o
         if (ReadJsonNumber(block, "temp", v)) { r.temp = ClampToFloat(v, 0.0f); any = true; }
         if (ReadJsonNumber(block, "contrast", v)) { r.contrast = ClampToFloat(v, 0.0f); any = true; }
         if (ReadJsonNumber(block, "saturation", v)) { r.saturation = ClampToFloat(v, 0.0f); any = true; }
+        if (ReadJsonBool(block, "visible", b)) { r.visible = (b != 0); any = true; }
+        if (ReadJsonBool(block, "inverted", b)) { r.inverted = (b != 0); any = true; }
         std::vector<float> rawPts;
         if (ParsePtsArray(block, rawPts)) { r.pts.swap(rawPts); any = true; }
         if (legacyMode1) r.mode = 1;
