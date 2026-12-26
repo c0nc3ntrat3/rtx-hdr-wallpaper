@@ -1503,6 +1503,32 @@ static void TestHierarchicalMaskingAndDynamicResize() {
     CHECK(RegionCount() == 1);
     CHECK(DeleteRegionAt(0));
     CHECK(RegionCount() == 0);
+
+    // Explicit "regions": [] must stay 0 on reload (aligned with proxy regionsExplicit);
+    // malformed non-array "regions" must preserve existing layers.
+    {
+        Config reloaded;
+        reloaded.regions.assign(1, HdrRegion());
+        ParseConfigFields("{\"regionEnabled\":false,\"regions\":[]}", reloaded, true);
+        CHECK(reloaded.regions.empty());
+
+        Config malformedKeep;
+        malformedKeep.regions.assign(1, HdrRegion());
+        malformedKeep.regions[0].x = 0.25;
+        ParseConfigFields("{\"regions\":123}", malformedKeep, true);
+        CHECK(malformedKeep.regions.size() == 1);
+        CHECK_NEAR(malformedKeep.regions[0].x, 0.25, 1e-4);
+
+        // Save/reload round-trip with 0 masks keeps 0 masks
+        Config emptySrc;
+        emptySrc.regions.clear();
+        emptySrc.regionEnabled = false;
+        std::string savedJson = SerializeConfigBody(emptySrc, true, "  ");
+        Config roundTrip;
+        roundTrip.regions.assign(1, HdrRegion());
+        ParseConfigFields(savedJson, roundTrip, true);
+        CHECK(roundTrip.regions.empty());
+    }
     // 6. Responsive Tab 0 & Tab 1 layout (narrow 1-col vs wide/maximized 2-col)
     g_activeTab = 0;
     g_wpId = "123456";

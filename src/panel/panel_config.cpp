@@ -525,7 +525,7 @@ static bool ParseRegionsValue(const JVal& root, double fallbackFeather, std::vec
     out.clear();
     const JVal* arr = root.Get("regions");
     if (!arr) return false;
-    if (arr->kind != JVal::K_ARR) return true; // malformed -> treated as empty -> default single region
+    if (arr->kind != JVal::K_ARR) return false; // malformed -> keep caller's existing regions
     for (const JVal& el : arr->arr) {
         if (out.size() >= (size_t)kMaxRegions) break;
         if (el.kind != JVal::K_OBJ) continue;
@@ -640,11 +640,6 @@ void ParseConfigFields(const JVal& root, Config& c, bool includeMaster) {
 
     std::vector<HdrRegion> regs;
     if (ParseRegionsValue(root, (double)c.regionFeather, regs)) {
-        if (regs.empty()) {
-            HdrRegion d;
-            d.feather = ClampD((double)c.regionFeather, 0.0, 20.0);
-            regs.assign(1, SanitizeRegion(d));
-        }
         c.regions = regs;
     }
     if (legacyMode >= 0) {
