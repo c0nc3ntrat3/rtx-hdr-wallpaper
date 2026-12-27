@@ -10,7 +10,7 @@ import {
 import { Config, HostState, ThemeMode } from '../types';
 import { clampInt } from '../lib/hdrMath';
 import { matchActivePreset, STYLE_PRESETS } from '../lib/presets';
-import { FluentSlider, FluentToggle } from './FluentControls';
+import { FluentSegmented, FluentSlider, FluentToggle } from './FluentControls';
 import { SettingsPopover } from './SettingsPopover';
 
 interface CompactViewProps {
@@ -103,19 +103,22 @@ export const CompactView: React.FC<CompactViewProps> = ({
 
       {/* Multi-monitor switcher (only shown when >1 monitor) */}
       {monitors.length > 1 && (
-        <div className="f-segmented">
-          {monitors.map((m, idx) => (
-            <button
-              key={m.key || idx}
-              type="button"
-              className={`f-seg-item${m.key === activeMonitor ? ' active' : ''}`}
-              onClick={() => onSelectMonitor(idx)}
-            >
-              <Monitor size={12} />
-              {m.primary ? '主屏' : `副屏 ${idx + 1}`}
-            </button>
-          ))}
-        </div>
+        <FluentSegmented
+          value={activeMonitor}
+          onChange={(key) => {
+            const idx = monitors.findIndex((m) => m.key === key);
+            if (idx >= 0) onSelectMonitor(idx);
+          }}
+          options={monitors.map((m, idx) => ({
+            value: m.key || String(idx),
+            label: (
+              <>
+                <Monitor size={12} />
+                {m.primary ? '主屏' : `副屏 ${idx + 1}`}
+              </>
+            ),
+          }))}
+        />
       )}
 
       {/* Hero Master Switch Card */}

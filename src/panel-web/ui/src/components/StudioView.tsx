@@ -32,7 +32,7 @@ import {
 } from '../types';
 import { ParsedCubeLut } from '../lib/hdrMath';
 import { matchActivePreset, STYLE_PRESETS } from '../lib/presets';
-import { FluentAccordion, FluentSlider, FluentToggle } from './FluentControls';
+import { FluentAccordion, FluentSegmented, FluentSlider, FluentToggle, useAnimatedMount } from './FluentControls';
 import { FloatingMaskList } from './FloatingMaskList';
 import { HistogramCurve } from './HistogramCurve';
 import { MaskPanel } from './MaskPanel';
@@ -162,6 +162,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
 }) => {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [histogram, setHistogram] = useState<HistogramData | null>(null);
+  const floatingMaskAnim = useAnimatedMount(inspectorTab === 'masks', 155);
   const [tiers, setTiers] = useState({
     l1: true,
     l2: true,
@@ -187,19 +188,22 @@ export const StudioView: React.FC<StudioViewProps> = ({
           {monitors.length > 1 && (
             <>
               <div className="stage-dock-sep" />
-              <div className="f-segmented">
-                {monitors.map((m, idx) => (
-                  <button
-                    key={m.key || idx}
-                    type="button"
-                    className={`f-seg-item${m.key === activeMonitor ? ' active' : ''}`}
-                    style={{ height: 24, padding: '0 8px' }}
-                    onClick={() => onSelectMonitor(idx)}
-                  >
-                    <Monitor size={12} /> {m.primary ? '主屏' : `屏 ${idx + 1}`}
-                  </button>
-                ))}
-              </div>
+              <FluentSegmented
+                value={activeMonitor}
+                onChange={(key) => {
+                  const idx = monitors.findIndex((m) => m.key === key);
+                  if (idx >= 0) onSelectMonitor(idx);
+                }}
+                itemStyle={{ height: 24, padding: '0 8px' }}
+                options={monitors.map((m, idx) => ({
+                  value: m.key || String(idx),
+                  label: (
+                    <>
+                      <Monitor size={12} /> {m.primary ? '主屏' : `屏 ${idx + 1}`}
+                    </>
+                  ),
+                }))}
+              />
               <button
                 type="button"
                 className="f-btn f-btn-ghost f-btn-icon f-btn-sm"
@@ -331,8 +335,9 @@ export const StudioView: React.FC<StudioViewProps> = ({
           compareOriginal={compareOriginal}
           showRedOverlay={showRedOverlay}
           overlaySlot={
-            inspectorTab === 'masks' ? (
+            floatingMaskAnim.mounted ? (
               <FloatingMaskList
+                closing={floatingMaskAnim.closing}
                 config={config}
                 maskBuf={maskBuf}
                 maskRevision={maskRevision}
@@ -373,51 +378,60 @@ export const StudioView: React.FC<StudioViewProps> = ({
         {/* Right Unified Inspector */}
         <aside className="studio-inspector">
           <div className="inspector-head">
-            <div className="f-segmented" style={{ width: '100%' }}>
-              <button
-                type="button"
-                className={`f-seg-item${inspectorTab === 'grade' ? ' active' : ''}`}
-                onClick={() => onSetInspectorTab('grade')}
-              >
-                <Sliders size={13} /> 全局调色
-              </button>
-              <button
-                type="button"
-                className={`f-seg-item${inspectorTab === 'masks' ? ' active' : ''}`}
-                onClick={() => onSetInspectorTab('masks')}
-              >
-                <Layers size={13} /> 区域蒙版
-                {maskCount > 0 && (
-                  <span className="badge accent" style={{ padding: '0 5px', fontSize: 10 }}>
-                    {maskCount}
-                  </span>
-                )}
-              </button>
-            </div>
+            <FluentSegmented
+              value={inspectorTab}
+              onChange={onSetInspectorTab}
+              style={{ width: '100%' }}
+              options={[
+                {
+                  value: 'grade',
+                  label: (
+                    <>
+                      <Sliders size={13} /> 全局调色
+                    </>
+                  ),
+                },
+                {
+                  value: 'masks',
+                  label: (
+                    <>
+                      <Layers size={13} /> 区域蒙版
+                      {maskCount > 0 && (
+                        <span className="badge accent" style={{ padding: '0 5px', fontSize: 10 }}>
+                          {maskCount}
+                        </span>
+                      )}
+                    </>
+                  ),
+                },
+              ]}
+            />
           </div>
 
           <div className="inspector-scroll">
             {inspectorTab === 'masks' ? (
-              <MaskPanel
-                config={config}
-                maskTarget={maskTarget}
-                activeRegionIdx={activeRegionIdx}
-                brushTool={brushTool}
-                wandTool={wandTool}
-                eyedropperActive={eyedropperActive}
-                onPatchConfig={onPatchConfig}
-                onCreateMask={onCreateMask}
-                onUpdateRegion={onUpdateRegion}
-                onDuplicateRegion={onDuplicateRegion}
-                onClearBrushChannels={onClearBrushChannels}
-                onBrushToolChange={onBrushToolChange}
-                onWandToolChange={onWandToolChange}
-                onToggleEyedropper={onToggleEyedropper}
-                onOpenNativeOverlay={(tool) => onOpenNativeOverlay(tool)}
-                onDragStateChange={onDragStateChange}
-              />
+              <div key="tab-masks" className="fluent-tab-pane">
+                <MaskPanel
+                  config={config}
+                  maskTarget={maskTarget}
+                  activeRegionIdx={activeRegionIdx}
+                  brushTool={brushTool}
+                  wandTool={wandTool}
+                  eyedropperActive={eyedropperActive}
+                  onPatchConfig={onPatchConfig}
+                  onCreateMask={onCreateMask}
+                  onUpdateRegion={onUpdateRegion}
+                  onDuplicateRegion={onDuplicateRegion}
+                  onClearBrushChannels={onClearBrushChannels}
+                  onBrushToolChange={onBrushToolChange}
+                  onWandToolChange={onWandToolChange}
+                  onToggleEyedropper={onToggleEyedropper}
+                  onOpenNativeOverlay={(tool) => onOpenNativeOverlay(tool)}
+                  onDragStateChange={onDragStateChange}
+                />
+              </div>
             ) : (
-              <>
+              <div key="tab-grade" className="fluent-tab-pane">
                 {/* L1: Core Exposure, HDR & Tone Curve (Default Open) */}
                 <FluentAccordion
                   title="核心光影与 HDR"
@@ -684,7 +698,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
                     onCommit={(v) => onPatchConfig({ bloomStrength: v }, { commit: true })}
                   />
                   {config.bloomStrength > 0 && (
-                    <>
+                    <div className="fluent-sub-reveal">
                       <FluentSlider
                         label="亮部起辉阈值"
                         value={config.bloomThreshold}
@@ -711,7 +725,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
                         onChange={(v) => onPatchConfig({ bloomRadius: v })}
                         onCommit={(v) => onPatchConfig({ bloomRadius: v }, { commit: true })}
                       />
-                    </>
+                    </div>
                   )}
                 </FluentAccordion>
 
@@ -810,7 +824,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
                     </div>
                   )}
                 </FluentAccordion>
-              </>
+              </div>
             )}
           </div>
         </aside>

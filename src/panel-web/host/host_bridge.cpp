@@ -336,15 +336,23 @@ std::string HandleBridgeMessage(const std::string& rawJson, HWND hwnd) {
         return PushState();
     }
 
+    if (type == "uiPainted") {
+        return "{\"type\":\"ok\"}";
+    }
+
     if (type == "setConfig") {
         bool saveToWallpaper = false;
+        bool live = false;
+        GetBoolField(root, "live", &live);
         std::string err;
         if (!ApplyConfigPatchJson(rawJson, saveToWallpaper, err)) return ErrorReply(err);
         if (saveToWallpaper && !g_wpId.empty()) g_wpHasProfile = true;
-        // SaveCurrentSettings syncs hdrEnabled to config.json AND writes the
-        // per-wallpaper profile when g_wpHasProfile is set.
+        // SaveCurrentSettings syncs hdrEnabled to config.json, writes the
+        // per-wallpaper profile when g_wpHasProfile is set, and bumps IPC configSeq.
         SaveCurrentSettings();
-        return PushState();
+        // During live slider/curve/canvas dragging, omit PushState() so async
+        // state echoes never snap back the active drag handle in React.
+        return live ? "" : PushState();
     }
 
     if (type == "setWallpaperHdr") {

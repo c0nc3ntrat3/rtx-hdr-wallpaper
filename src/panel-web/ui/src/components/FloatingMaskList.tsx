@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Brush,
-  ChevronDown,
   ChevronUp,
   Circle,
   Eye,
@@ -28,9 +27,10 @@ import {
   MAX_REGIONS,
 } from '../types';
 import { clamp, isRangeOnlyMask, maskDisplayName, modeColorHex, modeLabel } from '../lib/hdrMath';
-import { FluentToggle } from './FluentControls';
+import { FluentToggle, useAnimatedMount } from './FluentControls';
 
 interface FloatingMaskListProps {
+  closing?: boolean;
   config: Config;
   maskBuf: Uint8Array;
   maskRevision: number;
@@ -135,6 +135,7 @@ const MiniBrushThumb: React.FC<{ buf: Uint8Array; rev: number }> = ({ buf, rev }
  * Anchored at top-right by default and freely draggable within the stage bounds.
  */
 export const FloatingMaskList: React.FC<FloatingMaskListProps> = ({
+  closing = false,
   config,
   maskBuf,
   maskRevision,
@@ -154,6 +155,8 @@ export const FloatingMaskList: React.FC<FloatingMaskListProps> = ({
   const panelRef = useRef<HTMLDivElement>(null);
   const [collapsed, setCollapsed] = useState(false);
   const [createMenuOpen, setCreateMenuOpen] = useState(false);
+  const createMenuAnim = useAnimatedMount(createMenuOpen, 140);
+  const [isDraggingPanel, setIsDraggingPanel] = useState(false);
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
 
@@ -212,6 +215,7 @@ export const FloatingMaskList: React.FC<FloatingMaskListProps> = ({
       minY,
       maxY,
     };
+    setIsDraggingPanel(true);
   };
 
   const handleHeaderPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -225,6 +229,7 @@ export const FloatingMaskList: React.FC<FloatingMaskListProps> = ({
   const handleHeaderPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!moveRef.current) return;
     moveRef.current = null;
+    setIsDraggingPanel(false);
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
@@ -235,7 +240,9 @@ export const FloatingMaskList: React.FC<FloatingMaskListProps> = ({
   return (
     <div
       ref={panelRef}
-      className={`fmask-panel${collapsed ? ' collapsed' : ''}`}
+      className={`fmask-panel${collapsed ? ' collapsed' : ''}${closing ? ' closing' : ''}${
+        isDraggingPanel ? ' dragging' : ''
+      }${createMenuAnim.mounted ? ' menu-open' : ''}`}
       style={{ transform: `translate(${offset.x}px, ${offset.y}px)` }}
       onWheel={(e) => e.stopPropagation()}
     >
@@ -267,28 +274,34 @@ export const FloatingMaskList: React.FC<FloatingMaskListProps> = ({
             type="button"
             className="f-btn f-btn-ghost f-btn-icon fmask-icon-btn"
             title={collapsed ? '展开蒙版列表' : '折叠蒙版列表'}
-            onClick={() => setCollapsed((v) => !v)}
+            onClick={() => {
+              setCreateMenuOpen(false);
+              setCollapsed((v) => !v);
+            }}
           >
-            {collapsed ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
+            <span className="fmask-chevron">
+              <ChevronUp size={13} />
+            </span>
           </button>
         </div>
       </div>
 
-      {!collapsed && (
-        <div className="fmask-body">
-          {/* Compact Toolbar: + New, Base SDR/HDR toggle, Clear */}
-          <div className="fmask-toolbar">
-            <div className="f-popover-wrap" style={{ flex: 1 }}>
-              <button
-                type="button"
-                className="f-btn f-btn-primary fmask-new-btn"
-                onClick={() => setCreateMenuOpen((v) => !v)}
-              >
-                <Plus size={12} /> 新建
-              </button>
+      <div className="fmask-body-collapse" aria-hidden={collapsed}>
+        <div className="fmask-body-collapse-inner">
+          <div className="fmask-body">
+            {/* Compact Toolbar: + New, Base SDR/HDR toggle, Clear */}
+            <div className="fmask-toolbar">
+              <div className="f-popover-wrap" style={{ flex: 1 }}>
+                <button
+                  type="button"
+                  className="f-btn f-btn-primary fmask-new-btn"
+                  onClick={() => setCreateMenuOpen((v) => !v)}
+                >
+                  <Plus size={12} /> 新建
+                </button>
 
-              {createMenuOpen && (
-                <div className="f-popover fmask-create-pop">
+                {createMenuAnim.mounted && (
+                  <div className={`f-popover fmask-create-pop${createMenuAnim.closing ? ' closing' : ''}`}>
                   <span className="section-label" style={{ padding: '0 6px' }}>手绘与选区</span>
                   {(
                     [
@@ -511,7 +524,8 @@ export const FloatingMaskList: React.FC<FloatingMaskListProps> = ({
             </div>
           </div>
         </div>
-      )}
+        </div>
+      </div>
     </div>
   );
 };

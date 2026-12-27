@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Check, Copy, Download, Share2, X } from 'lucide-react';
 import { Config } from '../types';
 import { decodeShareCode, encodeShareCode } from '../lib/shareCode';
+import { FluentSegmented, useAnimatedMount } from './FluentControls';
 
 interface ShareCodeModalProps {
   open: boolean;
@@ -22,6 +23,7 @@ export const ShareCodeModal: React.FC<ShareCodeModalProps> = ({
   const [recipeName, setRecipeName] = useState('');
   const [copied, setCopied] = useState(false);
   const [importInput, setImportInput] = useState('');
+  const { mounted, closing } = useAnimatedMount(open, 160);
 
   const shareCode = useMemo(
     () => encodeShareCode(config, recipeName || wallpaperTitle),
@@ -33,7 +35,7 @@ export const ShareCodeModal: React.FC<ShareCodeModalProps> = ({
     return decodeShareCode(importInput);
   }, [importInput]);
 
-  if (!open) return null;
+  if (!mounted) return null;
 
   const handleCopy = async () => {
     try {
@@ -54,7 +56,10 @@ export const ShareCodeModal: React.FC<ShareCodeModalProps> = ({
   };
 
   return (
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+    <div
+      className={`modal-backdrop${closing ? ' closing' : ''}`}
+      onMouseDown={(e) => e.target === e.currentTarget && onClose()}
+    >
       <div className="modal-card">
         <div className="row-between">
           <div className="row-gap" style={{ fontWeight: 650, fontSize: 14 }}>
@@ -66,25 +71,17 @@ export const ShareCodeModal: React.FC<ShareCodeModalProps> = ({
           </button>
         </div>
 
-        <div className="f-segmented">
-          <button
-            type="button"
-            className={`f-seg-item${tab === 'export' ? ' active' : ''}`}
-            onClick={() => setTab('export')}
-          >
-            生成分享码
-          </button>
-          <button
-            type="button"
-            className={`f-seg-item${tab === 'import' ? ' active' : ''}`}
-            onClick={() => setTab('import')}
-          >
-            导入分享码
-          </button>
-        </div>
+        <FluentSegmented
+          value={tab}
+          onChange={setTab}
+          options={[
+            { value: 'export', label: '生成分享码' },
+            { value: 'import', label: '导入分享码' },
+          ]}
+        />
 
         {tab === 'export' ? (
-          <div className="col-gap">
+          <div key="share-export" className="col-gap fluent-tab-pane">
             <label className="col-gap" style={{ gap: 4 }}>
               <span className="hint-text">配方名称（可选，方便对方识别）</span>
               <input
@@ -114,7 +111,7 @@ export const ShareCodeModal: React.FC<ShareCodeModalProps> = ({
             </div>
           </div>
         ) : (
-          <div className="col-gap">
+          <div key="share-import" className="col-gap fluent-tab-pane">
             <span className="hint-text">粘贴朋友或社区分享的 RTX1- 开头配方码，套用后支持 Ctrl+Z 撤销</span>
             <textarea
               className="f-textarea"

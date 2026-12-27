@@ -111,6 +111,8 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
 
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [isPanning, setIsPanning] = useState(false);
+  const [refreshSpin, setRefreshSpin] = useState(0);
   const [spaceDown, setSpaceDown] = useState(false);
   const [cursorNorm, setCursorNorm] = useState<{ x: number; y: number } | null>(null);
   const dragRef = useRef<DragHandle | null>(null);
@@ -357,6 +359,7 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
     // Spacebar or middle button -> Pan canvas
     if (spaceDown || e.button === 1) {
       e.currentTarget.setPointerCapture(e.pointerId);
+      setIsPanning(true);
       dragRef.current = {
         kind: 'pan',
         startX: e.clientX,
@@ -514,6 +517,7 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
     const d = dragRef.current;
     if (!d) return;
     dragRef.current = null;
+    if (d.kind === 'pan') setIsPanning(false);
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {
@@ -715,7 +719,7 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
       <div className="stage-viewport">
         <div
           ref={frameRef}
-          className="stage-canvas-frame"
+          className={`stage-canvas-frame${isPanning ? ' no-transition' : ''}`}
           style={{
             transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
             cursor,
@@ -812,9 +816,12 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
           type="button"
           className="f-btn f-btn-ghost f-btn-sm"
           title="从渲染管线 backbuffer 抓取当前壁纸最新干净帧"
-          onClick={onRefreshBackbuffer}
+          onClick={() => {
+            setRefreshSpin((n) => n + 1);
+            onRefreshBackbuffer();
+          }}
         >
-          <RefreshCw size={13} /> 刷新画面
+          <RefreshCw key={refreshSpin} size={13} className={refreshSpin > 0 ? 'spin-once' : undefined} /> 刷新画面
         </button>
 
         <button

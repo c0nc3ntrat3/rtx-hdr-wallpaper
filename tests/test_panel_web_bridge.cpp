@@ -5,7 +5,7 @@
 #error "tests/test_panel_web_bridge.cpp must be compiled with /DRTX_WEB_BRIDGE_TEST"
 #endif
 
-#define RTX_IPC_MAPPING_NAME L"Local\\RtxHdrIpcCtrlBridgeTestV1"
+#define RTX_IPC_MAPPING_NAME L"Local\\RtxHdrIpcCtrlBridgeTestV2"
 #include "../src/panel-web/host/host_internal.h"
 
 #include <tlhelp32.h>
@@ -245,7 +245,7 @@ static void TestBuildStateJson() {
     JVal root;
     CHECK(ParseState(json, root));
     CHECK(Str(root, "type") == "state");
-    CHECK(Str(root, "version") == "1.2.5");
+    CHECK(Str(root, "version") == "1.2.6");
     CHECK(Bool(root, "systemDark"));
     CHECK(Bool(root, "proxyInstalled"));
     const JVal* we = root.Get("weRunning");
@@ -459,7 +459,7 @@ static void TestBridgeMessages() {
     // ready
     JVal root;
     CHECK(ParseState(HandleBridgeMessage("{\"type\":\"ready\"}", nullptr), root));
-    CHECK(Str(root, "version") == "1.2.5");
+    CHECK(Str(root, "version") == "1.2.6");
 
     // setUiPrefs + panel-ui.json persistence
     CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"setUiPrefs","theme":"light","mode":"studio","ghostDrag":false,"showOverlay":false})JSON",
@@ -736,6 +736,29 @@ static void TestCaptureBackbuffer() {
     CHECK(!g_wpBgIsDesktopCapture && !g_wpBgIsLivePreview);
     wp = root.Get("wallpaper");
     CHECK(wp && Str(*wp, "previewSource") == "thumbnail");
+
+    // Live slider drag setConfig (live: true) persists atomically, bumps IPC
+    // configSeq, and returns empty string (no PushState echo).
+    RtxHdrIpcCtrl* liveIpc = HostGetLiveIpc();
+    CHECK(liveIpc != nullptr);
+    const LONG seqBefore = liveIpc ? InterlockedCompareExchange(&liveIpc->configSeq, 0, 0) : 0;
+    const std::string liveReply = HandleBridgeMessage(
+        R"JSON({"type":"setConfig","live":true,"config":{"contrast":0.82,"bloomStrength":38}})JSON",
+        nullptr);
+    CHECK(liveReply.empty());
+    CHECK_NEAR(g_cfg.contrast, 0.82, 1e-6);
+    CHECK(g_cfg.bloomStrength == 38);
+    if (liveIpc) {
+        CHECK(InterlockedCompareExchange(&liveIpc->configSeq, 0, 0) == seqBefore + 1);
+    }
+    // Commit setConfig (without live: true) still returns full state snapshot.
+    CHECK(ParseState(HandleBridgeMessage(
+        R"JSON({"type":"setConfig","config":{"contrast":0.84,"bloomStrength":40}})JSON",
+        nullptr), root));
+    CHECK_NEAR(g_cfg.contrast, 0.84, 1e-6);
+    if (liveIpc) {
+        CHECK(InterlockedCompareExchange(&liveIpc->configSeq, 0, 0) == seqBefore + 2);
+    }
 }
 
 int main() {

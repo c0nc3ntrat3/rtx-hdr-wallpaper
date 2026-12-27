@@ -32,7 +32,7 @@ import {
   modeLabel,
   polygonPresetPts,
 } from '../lib/hdrMath';
-import { FluentAccordion, FluentSlider, FluentToggle } from './FluentControls';
+import { FluentAccordion, FluentSegmented, FluentSlider, FluentToggle } from './FluentControls';
 
 interface MaskPanelProps {
   config: Config;
@@ -92,7 +92,7 @@ export const MaskPanel: React.FC<MaskPanelProps> = ({
   // ---------------- Brush Tool Parameters ----------------
   if (maskTarget === 'brush') {
     return (
-      <div className="col-gap">
+      <div key="mask-brush" className="col-gap fluent-tab-pane">
         <section className="f-card col-gap" style={{ padding: 12, gap: 11 }}>
           <div className="row-between">
             <div className="row-gap">
@@ -110,29 +110,15 @@ export const MaskPanel: React.FC<MaskPanelProps> = ({
             />
           </div>
 
-          <div className="f-segmented">
-            <button
-              type="button"
-              className={`f-seg-item${brushTool.mode === 0 ? ' active' : ''}`}
-              onClick={() => onBrushToolChange({ mode: 0 })}
-            >
-              HDR 点亮
-            </button>
-            <button
-              type="button"
-              className={`f-seg-item${brushTool.mode === 1 ? ' active' : ''}`}
-              onClick={() => onBrushToolChange({ mode: 1 })}
-            >
-              SDR 排除
-            </button>
-            <button
-              type="button"
-              className={`f-seg-item${brushTool.mode === 2 ? ' active' : ''}`}
-              onClick={() => onBrushToolChange({ mode: 2 })}
-            >
-              <Eraser size={12} /> 橡皮
-            </button>
-          </div>
+          <FluentSegmented
+            value={brushTool.mode}
+            onChange={(mode) => onBrushToolChange({ mode })}
+            options={[
+              { value: 0, label: 'HDR 点亮' },
+              { value: 1, label: 'SDR 排除' },
+              { value: 2, label: <><Eraser size={12} /> 橡皮</> },
+            ]}
+          />
 
           <FluentSlider
             label="画笔大小（快捷键 [ / ]）"
@@ -217,7 +203,7 @@ export const MaskPanel: React.FC<MaskPanelProps> = ({
   // ---------------- Magic Wand Tool Parameters ----------------
   if (maskTarget === 'wand') {
     return (
-      <div className="col-gap">
+      <div key="mask-wand" className="col-gap fluent-tab-pane">
         <section className="f-card col-gap" style={{ padding: 12, gap: 11 }}>
           <div className="row-between">
             <div className="row-gap">
@@ -235,29 +221,15 @@ export const MaskPanel: React.FC<MaskPanelProps> = ({
             />
           </div>
 
-          <div className="f-segmented">
-            <button
-              type="button"
-              className={`f-seg-item${wandTool.target === 0 ? ' active' : ''}`}
-              onClick={() => onWandToolChange({ target: 0 })}
-            >
-              点亮 HDR
-            </button>
-            <button
-              type="button"
-              className={`f-seg-item${wandTool.target === 1 ? ' active' : ''}`}
-              onClick={() => onWandToolChange({ target: 1 })}
-            >
-              排除 SDR
-            </button>
-            <button
-              type="button"
-              className={`f-seg-item${wandTool.target === 2 ? ' active' : ''}`}
-              onClick={() => onWandToolChange({ target: 2 })}
-            >
-              擦除
-            </button>
-          </div>
+          <FluentSegmented
+            value={wandTool.target}
+            onChange={(target) => onWandToolChange({ target })}
+            options={[
+              { value: 0, label: '点亮 HDR' },
+              { value: 1, label: '排除 SDR' },
+              { value: 2, label: '擦除' },
+            ]}
+          />
 
           <FluentSlider
             label="色彩容差"
@@ -313,7 +285,7 @@ export const MaskPanel: React.FC<MaskPanelProps> = ({
   if (activeReg) {
     const maxStr = maxRegionStrength(activeReg.mode);
     return (
-      <div className="col-gap">
+      <div key={`mask-layer-${activeRegionIdx}`} className="col-gap fluent-tab-pane">
         <div className="f-card row-between" style={{ padding: '8px 10px' }}>
           <div className="row-gap" style={{ minWidth: 0 }}>
             <span
@@ -385,33 +357,26 @@ export const MaskPanel: React.FC<MaskPanelProps> = ({
         </div>
 
         {/* Shape Selector */}
-        <div className="f-segmented">
-          {[
-            { id: 0, label: '矩形' },
-            { id: 1, label: '椭圆' },
-            { id: 2, label: '渐变' },
-            { id: 3, label: '多边形' },
-          ].map((s) => (
-            <button
-              key={s.id}
-              type="button"
-              className={`f-seg-item${activeReg.shape === s.id ? ' active' : ''}`}
-              onClick={() => {
-                const patch: Partial<HdrRegion> = { shape: s.id };
-                if (s.id === 2 && activeReg.shape !== 2) {
-                  patch.x = 0.5; patch.y = 0.15; patch.w = 0.5; patch.h = 0.85;
-                } else if (s.id === 3 && activeReg.pts.length < 3) {
-                  patch.pts = defaultDiamondPts(activeReg.x, activeReg.y, activeReg.w, activeReg.h);
-                } else if ((s.id === 0 || s.id === 1) && activeReg.shape === 2) {
-                  patch.x = 0.25; patch.y = 0.2; patch.w = 0.5; patch.h = 0.6;
-                }
-                onUpdateRegion(activeRegionIdx, patch, true);
-              }}
-            >
-              {s.label}
-            </button>
-          ))}
-        </div>
+        <FluentSegmented
+          value={activeReg.shape}
+          onChange={(shapeId) => {
+            const patch: Partial<HdrRegion> = { shape: shapeId };
+            if (shapeId === 2 && activeReg.shape !== 2) {
+              patch.x = 0.5; patch.y = 0.15; patch.w = 0.5; patch.h = 0.85;
+            } else if (shapeId === 3 && activeReg.pts.length < 3) {
+              patch.pts = defaultDiamondPts(activeReg.x, activeReg.y, activeReg.w, activeReg.h);
+            } else if ((shapeId === 0 || shapeId === 1) && activeReg.shape === 2) {
+              patch.x = 0.25; patch.y = 0.2; patch.w = 0.5; patch.h = 0.6;
+            }
+            onUpdateRegion(activeRegionIdx, patch, true);
+          }}
+          options={[
+            { value: 0, label: '矩形' },
+            { value: 1, label: '椭圆' },
+            { value: 2, label: '渐变' },
+            { value: 3, label: '多边形' },
+          ]}
+        />
 
         {/* Section 1: Effect & Feather */}
         <FluentAccordion
@@ -420,32 +385,32 @@ export const MaskPanel: React.FC<MaskPanelProps> = ({
           onToggle={() => setOpenSec((s) => ({ ...s, effect: !s.effect }))}
           icon={<SlidersHorizontal size={13} />}
         >
-          <div className="f-segmented">
-            {[0, 1, 2].map((m) => (
-              <button
-                key={m}
-                type="button"
-                className={`f-seg-item${activeReg.mode === m ? ' active' : ''}`}
-                onClick={() =>
-                  onUpdateRegion(
-                    activeRegionIdx,
-                    { mode: m, strength: Math.min(activeReg.strength, maxRegionStrength(m)) },
-                    true
-                  )
-                }
-              >
-                <span
-                  style={{
-                    width: 7,
-                    height: 7,
-                    borderRadius: '50%',
-                    background: modeColorHex(m),
-                  }}
-                />
-                {modeLabel(m)}
-              </button>
-            ))}
-          </div>
+          <FluentSegmented
+            value={activeReg.mode}
+            onChange={(m) =>
+              onUpdateRegion(
+                activeRegionIdx,
+                { mode: m, strength: Math.min(activeReg.strength, maxRegionStrength(m)) },
+                true
+              )
+            }
+            options={[0, 1, 2].map((m) => ({
+              value: m,
+              label: (
+                <>
+                  <span
+                    style={{
+                      width: 7,
+                      height: 7,
+                      borderRadius: '50%',
+                      background: modeColorHex(m),
+                    }}
+                  />
+                  {modeLabel(m)}
+                </>
+              ),
+            }))}
+          />
 
           <FluentSlider
             label="作用强度"
@@ -644,7 +609,7 @@ export const MaskPanel: React.FC<MaskPanelProps> = ({
             </div>
           </div>
           {activeReg.hueEnabled && (
-            <>
+            <div className="fluent-sub-reveal">
               <FluentSlider
                 label="目标色相"
                 value={Math.round(activeReg.hueCenter)}
@@ -670,7 +635,7 @@ export const MaskPanel: React.FC<MaskPanelProps> = ({
                 onChange={(v) => onUpdateRegion(activeRegionIdx, { hueRange: v })}
                 onCommit={(v) => onUpdateRegion(activeRegionIdx, { hueRange: v }, true)}
               />
-            </>
+            </div>
           )}
         </FluentAccordion>
 

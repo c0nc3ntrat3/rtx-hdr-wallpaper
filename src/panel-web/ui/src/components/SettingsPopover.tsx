@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { FolderOpen, Ghost, Monitor, Moon, Sun, Wrench } from 'lucide-react';
 import { ThemeMode, UiPrefs } from '../types';
-import { FluentToggle } from './FluentControls';
+import { FluentSegmented, FluentToggle, useAnimatedMount } from './FluentControls';
 
 interface SettingsPopoverProps {
   open: boolean;
@@ -29,6 +29,7 @@ export const SettingsPopover: React.FC<SettingsPopoverProps> = ({
   onRunRepair,
 }) => {
   const wrapRef = useRef<HTMLDivElement>(null);
+  const { mounted, closing } = useAnimatedMount(open, 140);
 
   useEffect(() => {
     if (!open) return;
@@ -41,10 +42,10 @@ export const SettingsPopover: React.FC<SettingsPopoverProps> = ({
     return () => window.removeEventListener('mousedown', onDown);
   }, [open, onClose]);
 
-  if (!open) return null;
+  if (!mounted) return null;
 
   return (
-    <div ref={wrapRef} className="f-popover" style={{ minWidth: 272 }}>
+    <div ref={wrapRef} className={`f-popover${closing ? ' closing' : ''}`} style={{ minWidth: 272 }}>
       <div className="row-between">
         <span style={{ fontWeight: 600, fontSize: 13 }}>外观与偏好设置</span>
         <span className="badge">v{version}</span>
@@ -53,29 +54,15 @@ export const SettingsPopover: React.FC<SettingsPopoverProps> = ({
       {/* Theme Mode */}
       <div className="col-gap" style={{ gap: 5 }}>
         <span className="section-label">主题模式（Win11 Fluent）</span>
-        <div className="f-segmented">
-          <button
-            type="button"
-            className={`f-seg-item${uiPrefs.theme === 'light' ? ' active' : ''}`}
-            onClick={() => onSetTheme('light')}
-          >
-            <Sun size={13} /> 浅色
-          </button>
-          <button
-            type="button"
-            className={`f-seg-item${uiPrefs.theme === 'dark' ? ' active' : ''}`}
-            onClick={() => onSetTheme('dark')}
-          >
-            <Moon size={13} /> 深色
-          </button>
-          <button
-            type="button"
-            className={`f-seg-item${uiPrefs.theme === 'system' ? ' active' : ''}`}
-            onClick={() => onSetTheme('system')}
-          >
-            <Monitor size={13} /> 跟随系统
-          </button>
-        </div>
+        <FluentSegmented
+          value={uiPrefs.theme}
+          onChange={onSetTheme}
+          options={[
+            { value: 'light', label: <><Sun size={13} /> 浅色</> },
+            { value: 'dark', label: <><Moon size={13} /> 深色</> },
+            { value: 'system', label: <><Monitor size={13} /> 跟随系统</> },
+          ]}
+        />
       </div>
 
       {/* Ghost Drag */}

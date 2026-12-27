@@ -126,7 +126,7 @@ export function createMockState(): HostState {
     window.matchMedia('(prefers-color-scheme: dark)').matches;
   return {
     type: 'state',
-    version: '1.2.5',
+    version: '1.2.6',
     systemDark: prefersDark,
     proxyInstalled: true,
     weRunning: true,

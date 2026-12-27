@@ -2,9 +2,14 @@
 #pragma once
 
 #include "panel_internal.h"
+#ifdef RTX_WEB_BRIDGE_TEST
+#ifndef RTX_IPC_MAPPING_NAME
+#define RTX_IPC_MAPPING_NAME L"Local\\RtxHdrIpcCtrlBridgeTestV2"
+#endif
+#endif
 #include "live_ipc.h"
 
-constexpr const char* kPanelVersion = "1.2.5";
+constexpr const char* kPanelVersion = "1.2.6";
 constexpr UINT kResUiHtml = 101;
 constexpr size_t kMaskRawBytes = kMaskFileBytes - kMaskHeaderBytes; // 294,912
 extern HWND g_hwnd; // defined in host_shims.cpp
@@ -24,6 +29,7 @@ void HostBumpPreviewRev();
 void HostWebviewSetTheme(bool dark);
 void HostWebviewReveal();
 bool HostWebviewIsRevealed();
+void HostStartSplashFade();
 HRESULT HostWebviewInit();
 void HostWebviewResize();
 void HostWebviewShutdown();

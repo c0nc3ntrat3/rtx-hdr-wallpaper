@@ -1,4 +1,4 @@
-# RTX HDR for Wallpaper Engine v1.2.5 图文操作指南
+# RTX HDR for Wallpaper Engine v1.2.6 图文操作指南
 
 本工具为 Steam 版 **Wallpaper Engine（`wallpaper64.exe`）** 的动态壁纸（支持 **Scene 场景壁纸** 与 **Video 视频壁纸**）实时接入 **NVIDIA RTX HDR（TrueHDR）**，并提供 Windows 11 Fluent 2 双模式控制面板、WebGL2 实时预览、线性 `scRGB` 画面后处理、Lightroom 风格分层蒙版与分享码。
 
@@ -20,7 +20,7 @@
 
 ### 安装、升级与卸载
 
-1. **安装 / 升级**：解压 `RtxHdrWallpaper-v1.2.5.zip`，右键 **`install.ps1`** → **使用 PowerShell 运行**（自动申请管理员权限并定位 Steam 中的 Wallpaper Engine；覆盖升级会完整保留原有配置、独立壁纸预设与画笔蒙版）。
+1. **安装 / 升级**：解压 `RtxHdrWallpaper-v1.2.6.zip`，右键 **`install.ps1`** → **使用 PowerShell 运行**（自动申请管理员权限并定位 Steam 中的 Wallpaper Engine；覆盖升级会完整保留原有配置、独立壁纸预设与画笔蒙版）。
 2. **启动**：双击桌面或开始菜单快捷方式 **「RTX HDR Wallpaper」** 打开控制面板。
 3. **修复安装**：若 Steam 更新或校验完整性覆盖了 `dxgi.dll`，点击面板右上角 **设置（⚙）→ 修复安装**（或管理员运行 `repair.ps1`）一键恢复。
 4. **卸载**：在 Windows「设置 → 应用 → 安装的应用」中卸载 *RTX HDR for Wallpaper Engine*，或管理员运行 `uninstall.ps1`。

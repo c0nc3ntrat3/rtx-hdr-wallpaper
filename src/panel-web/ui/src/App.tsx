@@ -52,6 +52,7 @@ export const App: React.FC = () => {
   const [maskRevision, setMaskRevision] = useState(0);
   const [parsedLut, setParsedLut] = useState<ParsedCubeLut | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [toastClosing, setToastClosing] = useState(false);
 
   const [inspectorTab, setInspectorTab] = useState<StudioInspectorTab>('grade');
   const [maskTarget, setMaskTarget] = useState<MaskEditTarget>('none');
@@ -79,15 +80,27 @@ export const App: React.FC = () => {
   const [undoMeta, setUndoMeta] = useState({ canUndo: false, canRedo: false });
   const dragSnapshotRef = useRef<Config | null>(null);
   const liveSaveTimerRef = useRef<number | null>(null);
+  const liveSaveLastMsRef = useRef<number>(0);
+  const pendingLiveRef = useRef<{ config: Config; saveToWallpaper: boolean } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const toastExitRef = useRef<number | null>(null);
+  const uiPaintedSentRef = useRef(false);
   const compareActiveRef = useRef(false);
   const stateRef = useRef(state);
   stateRef.current = state;
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
+    setToastClosing(false);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 2600);
+    if (toastExitRef.current) window.clearTimeout(toastExitRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastClosing(true);
+      toastExitRef.current = window.setTimeout(() => {
+        setToast(null);
+        setToastClosing(false);
+      }, 175);
+    }, 2400);
   }, []);
 
   const syncUndoMeta = useCallback(() => {
@@ -140,6 +153,23 @@ export const App: React.FC = () => {
     sendBridge('ready');
     return unsub;
   }, [showToast]);
+
+  // Notify native Win11 layered splash to smoothly dissolve only AFTER React
+  // has hydrated and Chromium has painted the first live frame of the workspace.
+  useEffect(() => {
+    if (!hostHydrated || uiPaintedSentRef.current) return;
+    uiPaintedSentRef.current = true;
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        sendBridge('uiPainted');
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+    };
+  }, [hostHydrated]);
 
   // Fetch RG8 brush mask whenever host maskRev changes
   useEffect(() => {
@@ -196,7 +226,9 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  // Core config update with throttled live write + clean Undo snapshot on commit
+  // Core config update with leading+trailing throttled live write (16ms ~60Hz)
+  // so dragging any slider, tone curve node, or mask geometry updates the live
+  // wallpaper continuously instead of waiting for pointer release.
   const patchConfig = useCallback(
     (patch: Partial<Config>, opts?: { commit?: boolean; saveToWallpaper?: boolean }) => {
       const commit = Boolean(opts?.commit);
@@ -204,6 +236,15 @@ export const App: React.FC = () => {
       const beforeSnap = dragSnapshotRef.current ?? stateRef.current.config;
 
       const nextCfg: Config = { ...stateRef.current.config, ...patch };
+      const nextHasProfile =
+        saveToWallpaper && stateRef.current.wallpaper.id
+          ? true
+          : stateRef.current.wallpaper.hasProfile;
+      stateRef.current = {
+        ...stateRef.current,
+        wallpaper: { ...stateRef.current.wallpaper, hasProfile: nextHasProfile },
+        config: nextCfg,
+      };
       setState((prev) => ({
         ...prev,
         wallpaper: {
@@ -216,20 +257,39 @@ export const App: React.FC = () => {
       if (commit) {
         pushUndoSnapshot(beforeSnap);
         dragSnapshotRef.current = null;
+        pendingLiveRef.current = null;
         if (liveSaveTimerRef.current) {
           window.clearTimeout(liveSaveTimerRef.current);
           liveSaveTimerRef.current = null;
         }
+        liveSaveLastMsRef.current = performance.now();
         sendBridge('setConfig', { config: nextCfg, saveToWallpaper });
       } else {
         if (!dragSnapshotRef.current) {
-          dragSnapshotRef.current = cloneConfig(stateRef.current.config);
+          dragSnapshotRef.current = cloneConfig(beforeSnap);
         }
-        if (liveSaveTimerRef.current) window.clearTimeout(liveSaveTimerRef.current);
-        liveSaveTimerRef.current = window.setTimeout(() => {
-          liveSaveTimerRef.current = null;
-          sendBridge('setConfig', { config: stateRef.current.config, saveToWallpaper });
-        }, 45);
+        pendingLiveRef.current = { config: nextCfg, saveToWallpaper };
+        const flushLive = () => {
+          const pending = pendingLiveRef.current;
+          if (!pending) return;
+          pendingLiveRef.current = null;
+          liveSaveLastMsRef.current = performance.now();
+          sendBridge('setConfig', {
+            config: pending.config,
+            saveToWallpaper: pending.saveToWallpaper,
+            live: true,
+          });
+        };
+        const elapsed = performance.now() - liveSaveLastMsRef.current;
+        if (elapsed >= 16 && liveSaveTimerRef.current === null) {
+          flushLive();
+        } else if (liveSaveTimerRef.current === null) {
+          const delay = Math.max(1, Math.ceil(16 - elapsed));
+          liveSaveTimerRef.current = window.setTimeout(() => {
+            liveSaveTimerRef.current = null;
+            flushLive();
+          }, delay);
+        }
       }
     },
     [pushUndoSnapshot]
@@ -595,6 +655,7 @@ export const App: React.FC = () => {
         </div>
       ) : state.uiPrefs.mode === 'compact' ? (
         <CompactView
+          key="mode-compact"
           state={state}
           comparing={compareOriginal}
           onCompareHold={handleCompareHold}
@@ -611,6 +672,7 @@ export const App: React.FC = () => {
         />
       ) : (
         <StudioView
+          key="mode-studio"
           state={state}
           previewUrl={previewUrl}
           maskBuf={maskBuf}
@@ -713,7 +775,7 @@ export const App: React.FC = () => {
         }}
       />
 
-      {toast && <div className="toast-banner">{toast}</div>}
+      {toast && <div className={`toast-banner${toastClosing ? ' closing' : ''}`}>{toast}</div>}
     </div>
   );
 };

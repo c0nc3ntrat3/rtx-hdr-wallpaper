@@ -78,10 +78,7 @@ void HostWebviewReveal() {
         HostWebviewResize();
         g_controller->put_IsVisible(TRUE);
     }
-    if (g_hwnd && IsWindow(g_hwnd)) {
-        KillTimer(g_hwnd, 2); // kTimerSplash
-        KillTimer(g_hwnd, 3); // kTimerSplashFallback
-    }
+    HostStartSplashFade();
 }
 
 void HostWebviewSetTheme(bool dark) {
@@ -265,7 +262,7 @@ public:
         CoTaskMemFree(raw);
         std::string reply = HandleBridgeMessage(msg, g_hwnd);
         if (!reply.empty()) PostJsonToWeb(reply);
-        if (!g_webviewRevealed && msg.find("\"ready\"") != std::string::npos) {
+        if (!g_webviewRevealed && msg.find("\"uiPainted\"") != std::string::npos) {
             HostWebviewReveal();
         }
         return S_OK;
@@ -327,7 +324,7 @@ public:
             MessageBoxW(g_hwnd,
                         (L"无法初始化 WebView2 控制器（" + HrText(result) +
                          L"），请确认 WebView2 Runtime 正常且数据目录可写。").c_str(),
-                        L"RTX HDR 1.2.5", MB_OK | MB_ICONERROR);
+                        L"RTX HDR 1.2.6", MB_OK | MB_ICONERROR);
         }
         return S_OK;
     }
@@ -364,7 +361,7 @@ public:
             if (FAILED(hr)) {
                 MessageBoxW(g_hwnd,
                             (L"无法创建 WebView2 窗口控制器（" + HrText(hr) + L"）。").c_str(),
-                            L"RTX HDR 1.2.5",
+                            L"RTX HDR 1.2.6",
                             MB_OK | MB_ICONERROR);
             }
         } else {
@@ -372,7 +369,7 @@ public:
                 L"未检测到 Microsoft Edge WebView2 Runtime，或其启动失败（" + HrText(result) +
                 L"）。\n\n请安装 \"Evergreen WebView2 Runtime\" 后重新启动本面板。\n"
                 L"可从 https://developer.microsoft.com/microsoft-edge/webview2/ 下载。";
-            MessageBoxW(g_hwnd, msg.c_str(), L"RTX HDR for Wallpaper Engine 1.2.5",
+            MessageBoxW(g_hwnd, msg.c_str(), L"RTX HDR for Wallpaper Engine 1.2.6",
                         MB_OK | MB_ICONERROR);
         }
         return S_OK;
@@ -426,7 +423,7 @@ HRESULT HostWebviewInit() {
                     (L"无法创建 WebView2 数据目录：\n" + userData +
                      L"\n错误码 " + HrText(HRESULT_FROM_WIN32(err)) +
                      L"。\n请检查当前程序与目录权限（不要以低完整性级别运行）。").c_str(),
-                    L"RTX HDR 1.2.5", MB_OK | MB_ICONERROR);
+                    L"RTX HDR 1.2.6", MB_OK | MB_ICONERROR);
         return HRESULT_FROM_WIN32(err);
     }
     // Ensure the virtual origin bypasses any system proxy so WebResourceRequested
@@ -434,7 +431,8 @@ HRESULT HostWebviewInit() {
     ComPtr<ICoreWebView2EnvironmentOptions> opts =
         Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
     if (opts) {
-        opts->put_AdditionalBrowserArguments(L"--proxy-bypass-list=rtxhdr.local");
+        opts->put_AdditionalBrowserArguments(
+            L"--proxy-bypass-list=rtxhdr.local --disable-features=CalculateNativeWinOcclusion");
     }
     ComPtr<EnvironmentCompletedHandler> envHandler;
     envHandler.Attach(new EnvironmentCompletedHandler(ResolveDevUrl()));

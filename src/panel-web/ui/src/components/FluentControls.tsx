@@ -1,6 +1,35 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight } from 'lucide-react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { ChevronRight } from 'lucide-react';
 import { clamp } from '../lib/hdrMath';
+
+/**
+ * Keeps popovers, modals, and overlays mounted long enough to play their exit
+ * animation smoothly before unmounting.
+ */
+export function useAnimatedMount(open: boolean, exitMs = 150): {
+  mounted: boolean;
+  closing: boolean;
+} {
+  const [mounted, setMounted] = useState(open);
+  const [closing, setClosing] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setMounted(true);
+      setClosing(false);
+      return;
+    }
+    if (!mounted) return;
+    setClosing(true);
+    const t = window.setTimeout(() => {
+      setMounted(false);
+      setClosing(false);
+    }, exitMs);
+    return () => window.clearTimeout(t);
+  }, [open, mounted, exitMs]);
+
+  return { mounted, closing };
+}
 
 export interface FluentSliderProps {
   label: string;
@@ -246,6 +275,98 @@ export const FluentToggle: React.FC<FluentToggleProps> = ({
   />
 );
 
+export interface FluentSegmentedOption<T extends string | number> {
+  value: T;
+  label: React.ReactNode;
+  title?: string;
+}
+
+export interface FluentSegmentedProps<T extends string | number> {
+  value: T;
+  options: FluentSegmentedOption<T>[];
+  onChange: (value: T) => void;
+  style?: React.CSSProperties;
+  itemStyle?: React.CSSProperties;
+}
+
+/**
+ * Win11 Fluent 2 segmented control with smoothly gliding active pill & accent bar.
+ */
+export function FluentSegmented<T extends string | number>({
+  value,
+  options,
+  onChange,
+  style,
+  itemStyle,
+}: FluentSegmentedProps<T>) {
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const btnRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const [pill, setPill] = useState<{ left: number; width: number; ready: boolean }>({
+    left: 0,
+    width: 0,
+    ready: false,
+  });
+
+  const activeIdx = options.findIndex((o) => o.value === value);
+
+  const measure = () => {
+    const btn = activeIdx >= 0 ? btnRefs.current[activeIdx] : null;
+    if (!btn) {
+      setPill((p) => (p.ready ? { ...p, ready: false } : p));
+      return;
+    }
+    const left = btn.offsetLeft;
+    const width = btn.offsetWidth;
+    setPill((p) =>
+      p.left === left && p.width === width && p.ready ? p : { left, width, ready: width > 0 }
+    );
+  };
+
+  useLayoutEffect(() => {
+    measure();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeIdx, options.length]);
+
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => measure());
+    ro.observe(el);
+    return () => ro.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeIdx, options.length]);
+
+  return (
+    <div ref={wrapRef} className={`f-segmented${pill.ready ? ' has-pill' : ''}`} style={style}>
+      {pill.ready && (
+        <span
+          className="f-seg-pill"
+          aria-hidden="true"
+          style={{
+            width: pill.width,
+            transform: `translateX(${pill.left}px)`,
+          }}
+        />
+      )}
+      {options.map((opt, idx) => (
+        <button
+          key={String(opt.value)}
+          ref={(el) => {
+            btnRefs.current[idx] = el;
+          }}
+          type="button"
+          title={opt.title}
+          className={`f-seg-item${opt.value === value ? ' active' : ''}`}
+          style={itemStyle}
+          onClick={() => onChange(opt.value)}
+        >
+          {opt.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export interface FluentAccordionProps {
   title: string;
   tier?: string;
@@ -265,17 +386,34 @@ export const FluentAccordion: React.FC<FluentAccordionProps> = ({
   rightSlot,
   children,
 }) => (
-  <section className="f-accordion">
-    <div className="f-accordion-head" onClick={onToggle} role="button" tabIndex={0}
-         onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onToggle(); } }}>
+  <section className={`f-accordion${open ? ' open' : ''}`}>
+    <div
+      className="f-accordion-head"
+      onClick={onToggle}
+      role="button"
+      tabIndex={0}
+      aria-expanded={open}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onToggle();
+        }
+      }}
+    >
       <div className="f-accordion-head-left">
-        {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        <span className="f-accordion-chevron">
+          <ChevronRight size={14} />
+        </span>
         {icon}
         <span>{title}</span>
         {tier && <span className="f-accordion-tier">{tier}</span>}
       </div>
       {rightSlot && <div onClick={(e) => e.stopPropagation()}>{rightSlot}</div>}
     </div>
-    {open && <div className="f-accordion-body">{children}</div>}
+    <div className="f-accordion-collapse" aria-hidden={!open}>
+      <div className="f-accordion-collapse-inner">
+        <div className="f-accordion-body">{children}</div>
+      </div>
+    </div>
   </section>
 );
