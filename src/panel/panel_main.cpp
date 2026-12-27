@@ -1125,6 +1125,11 @@ ControlId HitTest(float lx, float ly) {
     return CTL_NONE;
 }
 
+static bool IsUiOnlySlider(ControlId ctl) {
+    return ctl == CTL_SLIDER_WAND_TOL || ctl == CTL_SLIDER_WAND_FEATHER
+        || ctl == CTL_SLIDER_BRUSH_SIZE || ctl == CTL_SLIDER_BRUSH_FEATHER;
+}
+
 // `lx` must be in the coordinate space of the slider's own Layout rect
 // (callers use SliderInputX() for that).
 void UpdateSliderFromX(ControlId ctl, float lx, bool liveSave) {
@@ -1133,138 +1138,151 @@ void UpdateSliderFromX(ControlId ctl, float lx, bool liveSave) {
         float t = (lx - (r.x + pad)) / (r.w - pad * 2.0f);
         return (std::max)(0.0f, (std::min)(1.0f, t));
     };
+    bool changed = false;
+    auto setI = [&](int& dst, int v) {
+        if (dst != v) { dst = v; changed = true; }
+    };
+    auto setD = [&](double& dst, double v) {
+        if (std::fabs(dst - v) > 1e-9) { dst = v; changed = true; }
+    };
+    auto setB = [&](bool& dst, bool v) {
+        if (dst != v) { dst = v; changed = true; }
+    };
+
     if (ctl == CTL_SLIDER_CONTRAST) {
         int v = (int)std::round(frac(g_L.sliderContrast) * 200.0f);
-        g_cfg.contrast = v / 200.0;
+        setD(g_cfg.contrast, v / 200.0);
         g_cfg.preset = DetectPreset(g_cfg.contrast, g_cfg.saturation);
     } else if (ctl == CTL_SLIDER_SAT) {
         int v = (int)std::round(frac(g_L.sliderSat) * 200.0f);
-        g_cfg.saturation = v / 200.0;
+        setD(g_cfg.saturation, v / 200.0);
         g_cfg.preset = DetectPreset(g_cfg.contrast, g_cfg.saturation);
     } else if (ctl == CTL_SLIDER_MG) {
-        g_cfg.middleGrayNits = ClampI((int)std::round(10.0f + frac(g_L.sliderMg) * 90.0f), 10, 100);
+        setI(g_cfg.middleGrayNits, ClampI((int)std::round(10.0f + frac(g_L.sliderMg) * 90.0f), 10, 100));
     } else if (ctl == CTL_SLIDER_PEAK) {
         int raw = (int)std::round(400.0f + frac(g_L.sliderPeak) * 1600.0f);
         raw = ((raw + 5) / 10) * 10;
-        g_cfg.peakNits = ClampI(raw, 400, 2000);
+        setI(g_cfg.peakNits, ClampI(raw, 400, 2000));
     } else if (ctl == CTL_SLIDER_ROLLOFF) {
-        g_cfg.highlightRolloff = ClampI((int)std::round(frac(g_L.sliderRolloff) * 100.0f), 0, 100);
-        if (g_cfg.highlightRolloff > 0) g_cfg.postEnabled = true;
+        setI(g_cfg.highlightRolloff, ClampI((int)std::round(frac(g_L.sliderRolloff) * 100.0f), 0, 100));
+        if (g_cfg.highlightRolloff > 0) setB(g_cfg.postEnabled, true);
     } else if (ctl == CTL_SLIDER_SHADOW) {
         int v = ClampI((int)std::round(-50.0f + frac(g_L.sliderShadow) * 100.0f), -50, 50);
         if (std::abs(v) <= 2) v = 0;
-        g_cfg.shadowLift = v;
-        if (v != 0) g_cfg.postEnabled = true;
+        setI(g_cfg.shadowLift, v);
+        if (v != 0) setB(g_cfg.postEnabled, true);
     } else if (ctl == CTL_SLIDER_VIBRANCE) {
         int v = ClampI((int)std::round(-100.0f + frac(g_L.sliderVibrance) * 200.0f), -100, 100);
         if (std::abs(v) <= 3) v = 0;
-        g_cfg.vibrance = v;
-        if (v != 0) g_cfg.postEnabled = true;
+        setI(g_cfg.vibrance, v);
+        if (v != 0) setB(g_cfg.postEnabled, true);
     } else if (ctl == CTL_SLIDER_LUT_STR) {
-        g_cfg.lutStrength = ClampI((int)std::round(frac(g_L.sliderLutStr) * 100.0f), 0, 100);
+        setI(g_cfg.lutStrength, ClampI((int)std::round(frac(g_L.sliderLutStr) * 100.0f), 0, 100));
     } else if (ctl == CTL_SLIDER_WB_TEMP) {
         int v = ClampI((int)std::round(-50.0f + frac(g_L.sliderWbTemp) * 100.0f), -50, 50);
         if (std::abs(v) <= 1) v = 0;
-        g_cfg.whiteBalanceTemp = v;
-        if (v != 0) g_cfg.postEnabled = true;
+        setI(g_cfg.whiteBalanceTemp, v);
+        if (v != 0) setB(g_cfg.postEnabled, true);
     } else if (ctl == CTL_SLIDER_WB_TINT) {
         int v = ClampI((int)std::round(-50.0f + frac(g_L.sliderWbTint) * 100.0f), -50, 50);
         if (std::abs(v) <= 1) v = 0;
-        g_cfg.whiteBalanceTint = v;
-        if (v != 0) g_cfg.postEnabled = true;
+        setI(g_cfg.whiteBalanceTint, v);
+        if (v != 0) setB(g_cfg.postEnabled, true);
     } else if (ctl == CTL_SLIDER_BLOOM_STRENGTH) {
-        g_cfg.bloomStrength = ClampI((int)std::round(frac(g_L.sliderBloomStrength) * 100.0f), 0, 100);
-        if (g_cfg.bloomStrength > 0) g_cfg.postEnabled = true;
+        setI(g_cfg.bloomStrength, ClampI((int)std::round(frac(g_L.sliderBloomStrength) * 100.0f), 0, 100));
+        if (g_cfg.bloomStrength > 0) setB(g_cfg.postEnabled, true);
     } else if (ctl == CTL_SLIDER_BLOOM_THRESHOLD) {
-        g_cfg.bloomThreshold = ClampI((int)std::round(100.0f + frac(g_L.sliderBloomThreshold) * 200.0f), 100, 300);
+        setI(g_cfg.bloomThreshold, ClampI((int)std::round(100.0f + frac(g_L.sliderBloomThreshold) * 200.0f), 100, 300));
     } else if (ctl == CTL_SLIDER_BLOOM_RADIUS) {
-        g_cfg.bloomRadius = ClampI((int)std::round(10.0f + frac(g_L.sliderBloomRadius) * 90.0f), 10, 100);
+        setI(g_cfg.bloomRadius, ClampI((int)std::round(10.0f + frac(g_L.sliderBloomRadius) * 90.0f), 10, 100));
     } else if (ctl == CTL_SLIDER_STRENGTH) {
         if (g_cfg.regions.empty()) return;
         ClampActiveRegion();
         HdrRegion& a = g_cfg.regions[g_activeRegion];
         int mx = (int)MaxRegionStrength(a.mode);
-        a.strength = (double)ClampI((int)std::round(frac(g_R.sliderStrength) * (float)mx), 0, mx);
-        g_cfg.regionEnabled = true;
+        setD(a.strength, (double)ClampI((int)std::round(frac(g_R.sliderStrength) * (float)mx), 0, mx));
+        setB(g_cfg.regionEnabled, true);
     } else if (ctl == CTL_SLIDER_FEATHER) {
         if (g_cfg.regions.empty()) return;
         ClampActiveRegion();
-        g_cfg.regions[g_activeRegion].feather = (double)ClampI((int)std::round(frac(g_R.sliderFeather) * 20.0f), 0, 20);
-        g_cfg.regionEnabled = true;
+        setD(g_cfg.regions[g_activeRegion].feather, (double)ClampI((int)std::round(frac(g_R.sliderFeather) * 20.0f), 0, 20));
+        setB(g_cfg.regionEnabled, true);
     } else if (ctl == CTL_SLIDER_RADIUS) {
         if (g_cfg.regions.empty()) return;
         ClampActiveRegion();
-        g_cfg.regions[g_activeRegion].radius = (double)ClampI((int)std::round(frac(g_R.sliderRadius) * 100.0f), 0, 100);
-        g_cfg.regionEnabled = true;
+        setD(g_cfg.regions[g_activeRegion].radius, (double)ClampI((int)std::round(frac(g_R.sliderRadius) * 100.0f), 0, 100));
+        setB(g_cfg.regionEnabled, true);
     } else if (ctl == CTL_SLIDER_ANGLE) {
         if (g_cfg.regions.empty()) return;
         ClampActiveRegion();
         HdrRegion& a = g_cfg.regions[g_activeRegion];
         int ang = ClampI((int)std::round(-180.0f + frac(g_R.sliderAngle) * 360.0f), -180, 180);
         if (std::abs(ang) <= 3) ang = 0; // Gentle snap to 0°
-        a.angle = (double)ang;
-        g_cfg.regionEnabled = true;
+        setD(a.angle, (double)ang);
+        setB(g_cfg.regionEnabled, true);
     } else if (ctl == CTL_SLIDER_LUMA) {
         if (g_cfg.regions.empty()) return;
         ClampActiveRegion();
-        g_cfg.regions[g_activeRegion].lumaMin = (double)ClampI((int)std::round(frac(g_R.sliderLuma) * 95.0f), 0, 95);
-        g_cfg.regionEnabled = true;
+        setD(g_cfg.regions[g_activeRegion].lumaMin, (double)ClampI((int)std::round(frac(g_R.sliderLuma) * 95.0f), 0, 95));
+        setB(g_cfg.regionEnabled, true);
     } else if (ctl == CTL_SLIDER_HUE_CENTER) {
         if (g_cfg.regions.empty()) return;
         ClampActiveRegion();
-        g_cfg.regions[g_activeRegion].hueCenter = (double)ClampI((int)std::round(frac(g_R.rainbowBar) * 360.0f), 0, 360);
-        g_cfg.regions[g_activeRegion].hueEnabled = true; // dragging rainbow bar auto-enables hue lock
-        g_cfg.regionEnabled = true;
+        setD(g_cfg.regions[g_activeRegion].hueCenter, (double)ClampI((int)std::round(frac(g_R.rainbowBar) * 360.0f), 0, 360));
+        setB(g_cfg.regions[g_activeRegion].hueEnabled, true); // dragging rainbow bar auto-enables hue lock
+        setB(g_cfg.regionEnabled, true);
     } else if (ctl == CTL_SLIDER_HUE_RANGE) {
         if (g_cfg.regions.empty()) return;
         ClampActiveRegion();
-        g_cfg.regions[g_activeRegion].hueRange = (double)ClampI((int)std::round(5.0f + frac(g_R.sliderHueRange) * 85.0f), 5, 90);
-        g_cfg.regions[g_activeRegion].hueEnabled = true;
-        g_cfg.regionEnabled = true;
+        setD(g_cfg.regions[g_activeRegion].hueRange, (double)ClampI((int)std::round(5.0f + frac(g_R.sliderHueRange) * 85.0f), 5, 90));
+        setB(g_cfg.regions[g_activeRegion].hueEnabled, true);
+        setB(g_cfg.regionEnabled, true);
     } else if (ctl == CTL_SLIDER_BRUSH_SIZE) {
         g_brushRadius = ClampI((int)std::round(4.0f + frac(g_R.sliderBrushSize) * 116.0f), 4, 120);
     } else if (ctl == CTL_SLIDER_BRUSH_FEATHER) {
         g_brushFeather = ClampI((int)std::round(frac(g_R.sliderBrushFeather) * 100.0f), 0, 100);
     } else if (ctl == CTL_SLIDER_BRUSH_STRENGTH) {
-        g_cfg.regionBrushStrength = ClampI((int)std::round(frac(g_R.sliderBrushStrength) * 150.0f), 0, 150);
-        g_cfg.regionEnabled = true;
+        setI(g_cfg.regionBrushStrength, ClampI((int)std::round(frac(g_R.sliderBrushStrength) * 150.0f), 0, 150));
+        setB(g_cfg.regionEnabled, true);
     } else if (ctl == CTL_SLIDER_BRUSH_LUMA) {
-        g_cfg.regionBrushLumaMin = ClampI((int)std::round(frac(g_R.sliderBrushLuma) * 95.0f), 0, 95);
-        g_cfg.regionEnabled = true;
+        setI(g_cfg.regionBrushLumaMin, ClampI((int)std::round(frac(g_R.sliderBrushLuma) * 95.0f), 0, 95));
+        setB(g_cfg.regionEnabled, true);
     } else if (ctl == CTL_SLIDER_WAND_TOL) {
         g_wandTolerance = ClampI((int)std::round(5.0f + frac(g_R.sliderWandTol) * 55.0f), 5, 60);
     } else if (ctl == CTL_SLIDER_WAND_FEATHER) {
         g_wandFeather = ClampI((int)std::round(frac(g_R.sliderWandFeather) * 4.0f), 0, 4);
     } else if (ctl == CTL_SLIDER_BRUSH_EXCLUDE) {
-        g_cfg.regionBrushExcludeStrength = ClampI((int)std::round(frac(g_R.sliderBrushStrength) * 100.0f), 0, 100);
-        g_cfg.regionEnabled = true;
+        setI(g_cfg.regionBrushExcludeStrength, ClampI((int)std::round(frac(g_R.sliderBrushStrength) * 100.0f), 0, 100));
+        setB(g_cfg.regionEnabled, true);
     } else if (ctl == CTL_SLIDER_REG_TEMP) {
         if (g_cfg.regions.empty()) NormalizeRegions(g_cfg.regions);
         ClampActiveRegion();
         int v = ClampI((int)std::round(-50.0f + frac(g_R.sliderLcTemp) * 100.0f), -50, 50);
         if (std::abs(v) <= 1) v = 0;
-        g_cfg.regions[g_activeRegion].temp = v;
-        g_cfg.regionEnabled = true;
+        setI(g_cfg.regions[g_activeRegion].temp, v);
+        setB(g_cfg.regionEnabled, true);
     } else if (ctl == CTL_SLIDER_REG_CONTRAST) {
         if (g_cfg.regions.empty()) NormalizeRegions(g_cfg.regions);
         ClampActiveRegion();
         int v = ClampI((int)std::round(-50.0f + frac(g_R.sliderLcContrast) * 100.0f), -50, 50);
         if (std::abs(v) <= 1) v = 0;
-        g_cfg.regions[g_activeRegion].contrast = v;
-        g_cfg.regionEnabled = true;
+        setI(g_cfg.regions[g_activeRegion].contrast, v);
+        setB(g_cfg.regionEnabled, true);
     } else if (ctl == CTL_SLIDER_REG_SATURATION) {
         if (g_cfg.regions.empty()) NormalizeRegions(g_cfg.regions);
         ClampActiveRegion();
         int v = ClampI((int)std::round(-50.0f + frac(g_R.sliderLcSaturation) * 100.0f), -50, 50);
         if (std::abs(v) <= 1) v = 0;
-        g_cfg.regions[g_activeRegion].saturation = v;
-        g_cfg.regionEnabled = true;
+        setI(g_cfg.regions[g_activeRegion].saturation, v);
+        setB(g_cfg.regionEnabled, true);
     }
 
-    DWORD now = GetTickCount();
-    if (liveSave && (now - g_lastDragSave > 200)) {
-        g_lastDragSave = now;
-        SaveCurrentSettings();
+    if (liveSave && changed && !IsUiOnlySlider(ctl)) {
+        DWORD now = GetTickCount();
+        if (g_lastDragSave == 0 || (DWORD)(now - g_lastDragSave) >= 25) {
+            g_lastDragSave = now;
+            SaveCurrentSettings();
+        }
     }
 }
 
@@ -1289,9 +1307,19 @@ void CurveDragMove(float ox, float cy) {
     y = ClampD(y, 0.0, 1.0);
     const double lo = (g_curveDragPoint > 0) ? g_cfg.curvePoints[g_curveDragPoint - 1] : 0.0;
     const double hi = (g_curveDragPoint < 4) ? g_cfg.curvePoints[g_curveDragPoint + 1] : 1.0;
-    g_cfg.curvePoints[g_curveDragPoint] = ClampD(y, lo, hi);
+    const double clamped = ClampD(y, lo, hi);
+    const bool changed = (std::fabs(g_cfg.curvePoints[g_curveDragPoint] - clamped) > 1e-6)
+        || !g_cfg.curveEnabled || !g_cfg.postEnabled;
+    g_cfg.curvePoints[g_curveDragPoint] = clamped;
     g_cfg.curveEnabled = true;
     g_cfg.postEnabled = true;
+    if (changed) {
+        DWORD now = GetTickCount();
+        if (g_lastDragSave == 0 || (DWORD)(now - g_lastDragSave) >= 25) {
+            g_lastDragSave = now;
+            SaveCurrentSettings();
+        }
+    }
 }
 
 
@@ -1564,6 +1592,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case CTL_SLIDER_BLOOM_THRESHOLD:
         case CTL_SLIDER_BLOOM_RADIUS:
             g_drag = hit;
+            g_lastDragSave = 0;
             SetCapture(hwnd);
             UpdateSliderFromX(hit, SliderInputX(hit, lx), true);
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -2196,6 +2225,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case CTL_SLIDER_REG_SATURATION:
             if (g_cfg.regions.empty()) { NormalizeRegions(g_cfg.regions); ClampActiveRegion(); }
             g_drag = hit;
+            g_lastDragSave = 0;
             SetCapture(hwnd);
             UpdateSliderFromX(hit, lx, true);
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -2225,8 +2255,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             CanvasMouseUp(hwnd);
         } else if (g_drag != CTL_NONE) {
             ReleaseCapture();
-            const bool uiOnlySlider = (g_drag == CTL_SLIDER_WAND_TOL || g_drag == CTL_SLIDER_WAND_FEATHER
-                                    || g_drag == CTL_SLIDER_BRUSH_SIZE || g_drag == CTL_SLIDER_BRUSH_FEATHER);
+            const bool uiOnlySlider = IsUiOnlySlider(g_drag);
             if (g_drag == CTL_CURVE_GRAPH) g_curveDragPoint = -1;
             g_drag = CTL_NONE;
             if (!uiOnlySlider) {

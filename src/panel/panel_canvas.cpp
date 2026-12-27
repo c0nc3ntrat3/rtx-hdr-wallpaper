@@ -835,9 +835,9 @@ void CanvasMouseMove(float lx, float ly) {
     g_cfg.regions[g_activeRegion] = SanitizeRegion(nr);
     g_cfg.regionEnabled = true;
 
-    // Throttled hot-save while dragging (150 ms); mouse-up always saves immediately.
+    // Throttled hot-save while dragging (25 ms); mouse-up always saves immediately.
     DWORD now = GetTickCount();
-    if (g_canvasLastSave == 0 || now - g_canvasLastSave >= 150) {
+    if (g_canvasLastSave == 0 || (DWORD)(now - g_canvasLastSave) >= 25) {
         g_canvasLastSave = now;
         SaveCurrentSettings();
     }

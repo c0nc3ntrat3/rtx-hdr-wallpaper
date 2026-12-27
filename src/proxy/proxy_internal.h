@@ -248,6 +248,8 @@ struct ScState {
     std::string wpId;          // wallpaper id selected for this chain's monitor
     bool paramsValid = false;
     DWORD paramsTick = 0;
+    LONG lastConfigSeq = 0;
+    DWORD lastParamsLogTick = 0;
     ULONGLONG stampCfg = 0, stampWp = 0, stampProf = 0, stampWe = 0;
     // Hot-reload throttling: CCD monitor-path lookup is refreshed at most once
     // per 2000 ms (or immediately when WE's config.json changes). weJson caches

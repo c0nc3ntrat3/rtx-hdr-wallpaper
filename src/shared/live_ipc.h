@@ -18,11 +18,11 @@
 // Tests can override this before including the header so they never touch the
 // real system-wide named mapping used by the running proxy/panel.
 #ifndef RTX_IPC_MAPPING_NAME
-#define RTX_IPC_MAPPING_NAME L"Local\\RtxHdrIpcCtrlV1"
+#define RTX_IPC_MAPPING_NAME L"Local\\RtxHdrIpcCtrlV2"
 #endif
 
 static constexpr uint32_t kRtxHdrIpcMagic = 0x52545849u; // "RTXI"
-static constexpr uint32_t kRtxHdrIpcVersion = 1u;
+static constexpr uint32_t kRtxHdrIpcVersion = 2u;
 
 // 32/64-bit identical layout: only fixed-width POD fields, no pointers.
 struct RtxHdrIpcCtrl {
@@ -37,9 +37,10 @@ struct RtxHdrIpcCtrl {
     volatile LONG captureH;     // height of the captured BMP
     char captureMonitorKey[32]; // target monitor key ("Monitor0"), empty = any/primary
     char captureWpId[64];       // proxy writes the wallpaper id of the captured frame
+    volatile LONG configSeq;    // panel increments after atomic config write for 1-frame live reload
 };
 
-static_assert(sizeof(RtxHdrIpcCtrl) == 132, "RtxHdrIpcCtrl must be exactly 132 bytes");
+static_assert(sizeof(RtxHdrIpcCtrl) == 136, "RtxHdrIpcCtrl must be exactly 136 bytes");
 static_assert(offsetof(RtxHdrIpcCtrl, magic) == 0, "magic offset");
 static_assert(offsetof(RtxHdrIpcCtrl, version) == 4, "version offset");
 static_assert(offsetof(RtxHdrIpcCtrl, proxyPid) == 8, "proxyPid offset");
@@ -51,6 +52,7 @@ static_assert(offsetof(RtxHdrIpcCtrl, captureW) == 28, "captureW offset");
 static_assert(offsetof(RtxHdrIpcCtrl, captureH) == 32, "captureH offset");
 static_assert(offsetof(RtxHdrIpcCtrl, captureMonitorKey) == 36, "captureMonitorKey offset");
 static_assert(offsetof(RtxHdrIpcCtrl, captureWpId) == 68, "captureWpId offset");
+static_assert(offsetof(RtxHdrIpcCtrl, configSeq) == 132, "configSeq offset");
 
 // RAII owner of the named file mapping + mapped view.
 class LiveIpcHandle {

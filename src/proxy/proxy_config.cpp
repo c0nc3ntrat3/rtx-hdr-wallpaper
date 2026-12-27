@@ -688,7 +688,10 @@ int LookupWallpaper(const std::string& id) {
 void ReloadParamsForState(ScState* s) {
     if (!s) return;
     const DWORD now = GetTickCount();
-    if (s->paramsTick && now - s->paramsTick < 250) return;
+    RtxHdrIpcCtrl* ipc = ProxyLiveIpc();
+    const LONG ipcSeq = ipc ? InterlockedCompareExchange(&ipc->configSeq, 0, 0) : 0;
+    const bool ipcBumped = (ipc != nullptr && ipcSeq != s->lastConfigSeq);
+    if (!ipcBumped && s->paramsTick && now - s->paramsTick < 250) return;
     s->paramsTick = now;
 
     // The WE directory never moves while the process runs; resolve it once.
@@ -768,7 +771,7 @@ void ReloadParamsForState(ScState* s) {
     // monitor key instead of flickering to the top-level-only config.
     if (monKey.empty() && s->monPath.empty() && s->paramsValid) monKey = s->monitorKey;
 
-    if (s->paramsValid && cfgStamp == s->stampCfg && wpStamp == s->stampWp &&
+    if (!ipcBumped && s->paramsValid && cfgStamp == s->stampCfg && wpStamp == s->stampWp &&
         profStamp == s->stampProf && weStamp == s->stampWe && monKey == s->monitorKey) {
         return;
     }
@@ -776,6 +779,7 @@ void ReloadParamsForState(ScState* s) {
     s->stampWp = wpStamp;
     s->stampProf = profStamp;
     s->stampWe = weStamp;
+    if (ipc) s->lastConfigSeq = ipcSeq;
 
     const std::string cfgJson = ReadFileA(cfgPath);
     const std::string wpId = WallpaperIdFromWeConfig(s->weJson, monKey);
@@ -784,12 +788,16 @@ void ReloadParamsForState(ScState* s) {
     s->params = BuildParamsForMonitor(cfgJson, monKey, profJson, wpId, known);
     s->monitorKey = monKey;
     s->wpId = wpId;
+    const bool firstLoad = !s->paramsValid;
     s->paramsValid = true;
-    HdrLog("params reloaded: hwnd=%p monitor=%s wp=%s known=%d hdr=%d wb=%d/%d curve=%d bloom=%d/%d/%d exclude=%d",
-           (void*)s->hwnd, monKey.c_str(), wpId.c_str(), known,
-           s->params.hdrEnabled, s->params.whiteBalanceTemp, s->params.whiteBalanceTint,
-           s->params.curveEnabled, s->params.bloomStrength, s->params.bloomThreshold,
-           s->params.bloomRadius, (int)(s->params.regionBrushExcludeStrength + 0.5));
+    if (firstLoad || !ipcBumped || s->lastParamsLogTick == 0 || (DWORD)(now - s->lastParamsLogTick) >= 500) {
+        s->lastParamsLogTick = now;
+        HdrLog("params reloaded: hwnd=%p monitor=%s wp=%s known=%d hdr=%d wb=%d/%d curve=%d bloom=%d/%d/%d exclude=%d",
+               (void*)s->hwnd, monKey.c_str(), wpId.c_str(), known,
+               s->params.hdrEnabled, s->params.whiteBalanceTemp, s->params.whiteBalanceTint,
+               s->params.curveEnabled, s->params.bloomStrength, s->params.bloomThreshold,
+               s->params.bloomRadius, (int)(s->params.regionBrushExcludeStrength + 0.5));
+    }
 }
 
 void ReleaseLut3D(ScState* s) {

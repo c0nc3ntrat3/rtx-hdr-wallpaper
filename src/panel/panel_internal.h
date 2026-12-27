@@ -895,6 +895,8 @@ void SaveConfigWithMonitors(const Config& top, const std::map<std::string, std::
 void SaveCurrentSettings();
 void SaveAsWallpaperProfile();
 void ClearWallpaperProfile();
+void NotifyProxyConfigChanged();
+LONG GetPanelLiveConfigSeq();
 bool WriteMaskAndCommit(const std::vector<uint8_t>& buf, bool enableBrush);
 bool CommitBrushMask();
 bool ClearBrushMaskChannels(int channels);

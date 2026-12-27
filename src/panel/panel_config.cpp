@@ -1,5 +1,30 @@
 // RTX HDR panel — configuration, profiles, wallpaper isolation and mask storage.
 #include "panel_internal.h"
+#ifdef RTX_WEB_BRIDGE_TEST
+#ifndef RTX_IPC_MAPPING_NAME
+#define RTX_IPC_MAPPING_NAME L"Local\\RtxHdrIpcCtrlBridgeTestV2"
+#endif
+#elif defined(RTX_PANEL_TEST)
+#ifndef RTX_IPC_MAPPING_NAME
+#define RTX_IPC_MAPPING_NAME L"Local\\RtxHdrIpcCtrlPanelTestV2"
+#endif
+#endif
+#include "../shared/live_ipc.h"
+
+static RtxHdrIpcCtrl* PanelLiveIpc() {
+    static LiveIpcHandle ipc = OpenOrCreateLiveIpc();
+    return ipc.get();
+}
+
+void NotifyProxyConfigChanged() {
+    RtxHdrIpcCtrl* ipc = PanelLiveIpc();
+    if (ipc) InterlockedIncrement(&ipc->configSeq);
+}
+
+LONG GetPanelLiveConfigSeq() {
+    RtxHdrIpcCtrl* ipc = PanelLiveIpc();
+    return ipc ? InterlockedCompareExchange(&ipc->configSeq, 0, 0) : 0;
+}
 
 Config g_cfg;
 PanelUiPrefs g_uiPrefs;
@@ -43,9 +68,19 @@ std::string ReadAll(const std::wstring& p) {
 }
 
 void WriteAll(const std::wstring& p, const std::string& s) {
-    FILE* f = _wfopen(p.c_str(), L"wb");
+    const std::wstring tmp = p + L".tmp." + std::to_wstring(GetCurrentProcessId());
+    FILE* f = _wfopen(tmp.c_str(), L"wb");
+    if (f) {
+        const bool ok = (s.empty() || fwrite(s.data(), 1, s.size(), f) == s.size()) && fflush(f) == 0;
+        fclose(f);
+        if (ok && MoveFileExW(tmp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            return;
+        }
+        DeleteFileW(tmp.c_str());
+    }
+    f = _wfopen(p.c_str(), L"wb");
     if (!f) return;
-    fwrite(s.data(), 1, s.size(), f);
+    if (!s.empty()) fwrite(s.data(), 1, s.size(), f);
     fclose(f);
 }
 
@@ -1152,6 +1187,7 @@ void SaveCurrentSettings() {
         if (!key.empty()) monMap[key] = SerializeMonitorBlock(g_cfg);
         SaveConfigWithMonitors(g_cfg, monMap);
     }
+    NotifyProxyConfigChanged();
 }
 
 void SaveAsWallpaperProfile() {
@@ -1160,6 +1196,7 @@ void SaveAsWallpaperProfile() {
     profs[g_wpId] = SerializeConfigBody(g_cfg, false, "    ");
     WriteProfilesMap(profs);
     g_wpHasProfile = true;
+    NotifyProxyConfigChanged();
 }
 
 void ClearWallpaperProfile() {
@@ -1169,6 +1206,7 @@ void ClearWallpaperProfile() {
     WriteProfilesMap(profs);
     g_wpHasProfile = false;
     LoadConfigForCurrentWallpaper();
+    NotifyProxyConfigChanged();
 }
 
 // Atomically store a mask buffer, bump regionMaskRev, optionally enable brush/region and

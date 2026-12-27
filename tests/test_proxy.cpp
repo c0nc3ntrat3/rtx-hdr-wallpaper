@@ -1851,6 +1851,20 @@ static void TestReloadParams() {
     CHECK(s.params.hdrEnabled == 1);
     CHECK(s.monPathTick == firstMonTick);
 
+    // Live IPC configSeq bump: bypasses the 250 ms throttle AND same-timestamp
+    // short-circuit so slider dragging applies on the very next frame.
+    RtxHdrIpcCtrl* ipc = ProxyLiveIpc();
+    CHECK(ipc != nullptr);
+    if (ipc) {
+        CHECK(WriteTextFile(cfgPath, "{\"hdrEnabled\":true,\"contrast\":0.91,\"bloomStrength\":47}"));
+        s.paramsTick = GetTickCount(); // strictly inside the 250 ms window
+        InterlockedIncrement(&ipc->configSeq);
+        ReloadParamsForState(&s);
+        CHECK_NEAR(s.params.contrast, 0.91, 1e-12);
+        CHECK(s.params.bloomStrength == 47);
+        CHECK(s.lastConfigSeq == InterlockedCompareExchange(&ipc->configSeq, 0, 0));
+    }
+
     DeleteFileW(cfgPath.c_str());
     DeleteFileW(wpPath.c_str());
     DeleteFileW(profPath.c_str());
@@ -1860,7 +1874,7 @@ static void TestReloadParams() {
 // ============================================================ main
 // ============================================================ 6. shared live IPC
 static void TestLiveIpcLayout() {
-    static_assert(sizeof(RtxHdrIpcCtrl) == 132, "RtxHdrIpcCtrl POD size");
+    static_assert(sizeof(RtxHdrIpcCtrl) == 136, "RtxHdrIpcCtrl POD size");
     static_assert(offsetof(RtxHdrIpcCtrl, magic) == 0, "magic");
     static_assert(offsetof(RtxHdrIpcCtrl, version) == 4, "version");
     static_assert(offsetof(RtxHdrIpcCtrl, proxyPid) == 8, "proxyPid");
@@ -1872,10 +1886,11 @@ static void TestLiveIpcLayout() {
     static_assert(offsetof(RtxHdrIpcCtrl, captureH) == 32, "captureH");
     static_assert(offsetof(RtxHdrIpcCtrl, captureMonitorKey) == 36, "captureMonitorKey");
     static_assert(offsetof(RtxHdrIpcCtrl, captureWpId) == 68, "captureWpId");
+    static_assert(offsetof(RtxHdrIpcCtrl, configSeq) == 132, "configSeq");
     volatile uint32_t magic = kRtxHdrIpcMagic;
     volatile uint32_t version = kRtxHdrIpcVersion;
     CHECK(magic == 0x52545849u);
-    CHECK(version == 1u);
+    CHECK(version == 2u);
     CHECK(SanitizePreviewMonitorKey("Monitor0") == "Monitor0");
     CHECK(SanitizePreviewMonitorKey("Monitor-1_A") == "Monitor-1_A");
     CHECK(SanitizePreviewMonitorKey("bad/..\\key!") == "badkey");

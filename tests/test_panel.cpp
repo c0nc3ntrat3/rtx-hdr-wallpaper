@@ -1613,6 +1613,41 @@ static void TestHierarchicalMaskingAndDynamicResize() {
     CHECK(HitTest(g_L.sliderRolloff.x + 20.0f, g_L.sliderRolloff.y + 10.0f) == CTL_SLIDER_ROLLOFF);
     CHECK(HitTest(g_L.curveToggle.x + 10.0f, g_L.curveToggle.y + 10.0f) == CTL_CURVE_TOGGLE);
     CHECK(HitTest(g_L.sliderBloomStrength.x + 20.0f, g_L.sliderBloomStrength.y + 6.0f) == CTL_SLIDER_BLOOM_STRENGTH);
+
+    // 7. Live slider/curve drag pushes atomic config writes + increments IPC configSeq
+    {
+        g_activeTab = 0;
+        ComputeMonitorStrip(); ComputeTab01Layout();
+        g_cfg.contrast = 0.5;
+        g_lastDragSave = 0;
+        const LONG seq0 = GetPanelLiveConfigSeq();
+        const float targetX = g_L.sliderContrast.x + g_L.sliderContrast.w * 0.85f;
+        UpdateSliderFromX(CTL_SLIDER_CONTRAST, targetX, true);
+        const LONG seq1 = GetPanelLiveConfigSeq();
+        CHECK(seq1 == seq0 + 1);
+        // Atomic write leaves no leftover .tmp.<pid> file
+        const std::wstring tmpPath = ConfigPath() + L".tmp." + std::to_wstring(GetCurrentProcessId());
+        CHECK(!FileExistsW(tmpPath));
+        // Same position -> value unchanged -> no redundant save/bump
+        g_lastDragSave = 0;
+        UpdateSliderFromX(CTL_SLIDER_CONTRAST, targetX, true);
+        CHECK(GetPanelLiveConfigSeq() == seq1);
+        // UI-only brush size slider must NOT bump configSeq
+        g_activeTab = 2;
+        ComputeMonitorStrip(); ComputeStudioLayout();
+        g_lastDragSave = 0;
+        UpdateSliderFromX(CTL_SLIDER_BRUSH_SIZE, g_R.sliderBrushSize.x + g_R.sliderBrushSize.w * 0.7f, true);
+        CHECK(GetPanelLiveConfigSeq() == seq1);
+        // Curve node drag live-saves & bumps configSeq
+        g_activeTab = 1;
+        ComputeMonitorStrip(); ComputeTab01Layout();
+        g_curveDragPoint = 2;
+        g_cfg.curvePoints[2] = 0.5;
+        g_lastDragSave = 0;
+        CurveDragMove(g_L.curveGraph.x + g_L.curveGraph.w * 0.5f, g_L.curveGraph.y + g_L.curveGraph.h * 0.25f);
+        CHECK(GetPanelLiveConfigSeq() == seq1 + 1);
+        g_curveDragPoint = -1;
+    }
 }
 
 static void TestOffscreenRenderStability() {
