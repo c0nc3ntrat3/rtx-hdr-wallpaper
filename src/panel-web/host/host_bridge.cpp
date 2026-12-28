@@ -40,6 +40,21 @@ static bool GetStrField(const JVal& root, const char* key, std::string* out) {
     return p->GetStr(key, out) || root.GetStr(key, out);
 }
 
+// ---------------- Structured panel logging ----------------
+std::wstring HostLogsDir() {
+    return RtxEnsureLogsDir(DataDir());
+}
+
+void HostLog(const char* level, _In_z_ _Printf_format_string_ const char* fmt, ...) {
+    char buf[1536];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    buf[sizeof(buf) - 1] = '\0';
+    RtxAppendLogLine(HostLogsDir() + L"\\panel.log", level, "panel", buf);
+}
+
 // ---------------- Shared live IPC (compare bypass + proxy liveness) ----------------
 RtxHdrIpcCtrl* HostGetLiveIpc() {
     static LiveIpcHandle ipc = OpenOrCreateLiveIpc();
@@ -584,6 +599,35 @@ std::string HandleBridgeMessage(const std::string& rawJson, HWND hwnd) {
 #else
         (void)hwnd;
 #endif
+        return "{\"type\":\"ok\"}";
+    }
+
+    if (type == "openLogsDir") {
+        const std::wstring logs = HostLogsDir();
+#ifndef RTX_WEB_BRIDGE_TEST
+        ShellExecuteW(hwnd, L"open", logs.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#else
+        (void)hwnd;
+        (void)logs;
+#endif
+        return "{\"type\":\"ok\"}";
+    }
+
+    if (type == "clientError") {
+        std::string source, message, stack;
+        GetStrField(root, "source", &source);
+        GetStrField(root, "message", &message);
+        GetStrField(root, "stack", &stack);
+        if (source.empty()) source = "ui";
+        if (message.size() > 600) message.resize(600);
+        if (stack.size() > 2400) stack.resize(2400);
+        HostLog("ERROR", "UI error (%s): %s", source.c_str(), message.c_str());
+        std::string reason = source + ": " + message;
+        if (!stack.empty()) {
+            reason += "\r\n--- JS Stack ---\r\n";
+            reason += stack;
+        }
+        RtxWriteCrashReport(DataDir(), "ui", kPanelVersion, reason.c_str(), nullptr, false);
         return "{\"type\":\"ok\"}";
     }
 

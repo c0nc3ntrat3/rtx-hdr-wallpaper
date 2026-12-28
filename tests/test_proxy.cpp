@@ -23,6 +23,7 @@
 #include "hdr_math.h"
 #include "proxy_internal.h"
 #include "proxy_shaders.h"
+#include "../src/shared/crash_log.h"
 
 #include <cstdio>
 #include <cstdarg>
@@ -1913,6 +1914,29 @@ static void TestLiveIpcLayout() {
         InterlockedExchange(&ipc.get()->compareActive, 0);
         CHECK(!IsLiveProcessAlive(0x7FFFFFFF));
         CHECK(IsLiveProcessAlive((LONG)GetCurrentProcessId()));
+    }
+
+    // Shared crash_log.h report + log rotation checks in the isolated test DataDir
+    {
+        const std::wstring dir = DataDir();
+        CreateDirectoryW(dir.c_str(), nullptr);
+        const std::wstring reportPath = RtxWriteCrashReport(dir, "proxy", "1.2.7", "unit_test_crash", nullptr, false);
+        CHECK(!reportPath.empty());
+        const std::string body = ReadFileA(reportPath);
+        CHECK(body.find("Component : proxy") != std::string::npos);
+        CHECK(body.find("Version   : 1.2.7") != std::string::npos);
+        CHECK(body.find("Reason    : unit_test_crash") != std::string::npos);
+        CHECK(body.find("Stack Backtrace:") != std::string::npos);
+
+        const std::wstring rotPath = dir + L"\\logs\\rot.log";
+        RtxAppendLogLine(rotPath, "INFO", "proxy", "hello rotation");
+        RtxRotateLogIfNeeded(rotPath, 10);
+        CHECK(GetFileAttributesW((rotPath + L".1").c_str()) != INVALID_FILE_ATTRIBUTES);
+
+        DeleteFileW(reportPath.c_str());
+        DeleteFileW(rotPath.c_str());
+        DeleteFileW((rotPath + L".1").c_str());
+        RemoveDirectoryW((dir + L"\\logs").c_str());
     }
 }
 

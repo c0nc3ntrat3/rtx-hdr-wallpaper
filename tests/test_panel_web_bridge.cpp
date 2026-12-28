@@ -245,7 +245,7 @@ static void TestBuildStateJson() {
     JVal root;
     CHECK(ParseState(json, root));
     CHECK(Str(root, "type") == "state");
-    CHECK(Str(root, "version") == "1.2.6");
+    CHECK(Str(root, "version") == "1.2.7");
     CHECK(Bool(root, "systemDark"));
     CHECK(Bool(root, "proxyInstalled"));
     const JVal* we = root.Get("weRunning");
@@ -459,7 +459,7 @@ static void TestBridgeMessages() {
     // ready
     JVal root;
     CHECK(ParseState(HandleBridgeMessage("{\"type\":\"ready\"}", nullptr), root));
-    CHECK(Str(root, "version") == "1.2.6");
+    CHECK(Str(root, "version") == "1.2.7");
 
     // setUiPrefs + panel-ui.json persistence
     CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"setUiPrefs","theme":"light","mode":"studio","ghostDrag":false,"showOverlay":false})JSON",
@@ -759,6 +759,20 @@ static void TestCaptureBackbuffer() {
     if (liveIpc) {
         CHECK(InterlockedCompareExchange(&liveIpc->configSeq, 0, 0) == seqBefore + 2);
     }
+
+    // openLogsDir and clientError bridge messages create logs/panel.log and crash-ui-*.log
+    const std::string logsReply = HandleBridgeMessage(R"JSON({"type":"openLogsDir"})JSON", nullptr);
+    CHECK(logsReply.find("\"ok\"") != std::string::npos);
+    const std::string errReply = HandleBridgeMessage(
+        R"JSON({"type":"clientError","source":"ReactErrorBoundary","message":"boom test","stack":"at App.tsx:1"})JSON",
+        nullptr);
+    CHECK(errReply.find("\"ok\"") != std::string::npos);
+    const std::string panelLog = ReadAll(HostLogsDir() + L"\\panel.log");
+    CHECK(panelLog.find("boom test") != std::string::npos);
+    WIN32_FIND_DATAW fd{};
+    HANDLE fh = FindFirstFileW((HostLogsDir() + L"\\crash-ui-*.log").c_str(), &fd);
+    CHECK(fh != INVALID_HANDLE_VALUE);
+    if (fh != INVALID_HANDLE_VALUE) FindClose(fh);
 }
 
 int main() {

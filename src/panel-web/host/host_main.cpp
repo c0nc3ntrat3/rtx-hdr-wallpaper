@@ -585,6 +585,9 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
+    RtxInstallCrashHandlers(DataDir(), "panel", kPanelVersion, true);
+    HostLog("INFO", "panel startup v%s (%s)", kPanelVersion, RtxQueryWindowsBuildString().c_str());
+
     typedef BOOL(WINAPI* PFN_SetDpiCtx)(DPI_AWARENESS_CONTEXT);
     if (HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
         if (auto fn = (PFN_SetDpiCtx)GetProcAddress(u32, "SetProcessDpiAwarenessContext")) {
@@ -654,14 +657,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     const int x = (GetSystemMetrics(SM_CXSCREEN) - winW) / 2;
     const int y = (GetSystemMetrics(SM_CYSCREEN) - winH) / 2;
 
-    HWND win = CreateWindowExW(exStyle, kWindowClass, L"RTX HDR · 壁纸增强 1.2.6",
+    HWND win = CreateWindowExW(exStyle, kWindowClass, L"RTX HDR · 壁纸增强 1.2.7",
                                style, x, y, winW, winH, nullptr, nullptr, inst, nullptr);
     if (!win) {
+        HostLog("ERROR", "CreateWindowExW failed (err=%lu)", (unsigned long)GetLastError());
         GdiplusShutdown(gdipToken);
         CoUninitialize();
         if (mutex) CloseHandle(mutex);
         return 1;
     }
+    HostLog("INFO", "window ready dpi=%u mode=%s monitors=%zu installOk=%d proxyLive=%d wp=%s",
+            g_dpi, g_uiPrefs.mode.c_str(), g_monitors.size(),
+            g_installOk ? 1 : 0, HostIsLiveProxyRunning() ? 1 : 0, g_wpId.c_str());
     ShowWindow(win, SW_SHOW);
     UpdateWindow(win);
     CreateSplashOverlay(inst, win);
@@ -672,6 +679,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+
+    HostLog("INFO", "panel shutdown cleanly");
 
     if (g_appIcon) { DestroyIcon(g_appIcon); g_appIcon = nullptr; }
     GdiplusShutdown(gdipToken);

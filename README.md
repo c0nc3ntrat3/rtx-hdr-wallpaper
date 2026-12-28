@@ -8,7 +8,7 @@
 
 ![五组实拍效果对比：左 SDR / 右 RTX HDR](docs/images/comparison-sdr-vs-hdr.jpg)
 
-## v1.2.6 界面预览
+## v1.2.7 界面预览
 
 | 精简模式（浅色 / 深色） | 专业台 · 全局调色与实时直方图 |
 | :---: | :---: |
@@ -16,7 +16,7 @@
 
 ![专业台 · 区域蒙版与右上角可拖拽悬浮蒙版列表](docs/images/v125_studio_masks.png)
 
-## 核心特性（v1.2.6）
+## 核心特性（v1.2.7）
 
 - **全新 Win11 Fluent 2 双模式面板（单文件 < 1 MB）**：
   - **精简模式**：窄窗不挡桌面，提供总开关、单壁纸开关、6 组一键风格预设（柔和 / 自然 / 鲜明 / 通透 / 电影感 / 夜间护眼）、3 条直觉微调滑块与按住对比原图。
@@ -32,17 +32,17 @@
 - **分享码与独立预设**：
   - 支持导入/导出紧凑 **`RTX1-...`** 调色分享码（自动排除本机 LUT 路径与私有蒙版）。
   - 专业台一键 **「保存壁纸预设」**，将当前全套参数绑定到当前壁纸；多显示器各屏独立保存并支持一键同步。
-- **稳定底层管线**：Shadow Back Buffer 架构 + 完整 `IDXGISwapChain4` 包装，全实时热生效，自动跟随 Windows 系统 HDR（`Win+Alt+B`）与 SDR 内容亮度滑块。
+- **稳定底层管线与完整诊断体系（v1.2.7 新增）**：Shadow Back Buffer 架构 + 完整 `IDXGISwapChain4` 包装，全实时热生效，自动跟随 Windows 系统 HDR（`Win+Alt+B`）与 SDR 内容亮度滑块；内置安装/修复全量日志（`install.log` / `repair.log`）、面板与代理运行日志轮转及自动崩溃报告（`crash-*.log` + `.dmp`），问题可一键定位。
 
 ---
 
 ## 普通用户安装（无需下载 SDK）
 
-前往 **GitHub Releases** 下载预编译成品包 `RtxHdrWallpaper-v1.2.6.zip`（已内置运行时 `nvngx_truehdr.dll` 与许可声明）：
+前往 **GitHub Releases** 下载预编译成品包 `RtxHdrWallpaper-v1.2.7.zip`（已内置运行时 `nvngx_truehdr.dll` 与许可声明）：
 
 1. 环境要求：**Windows 10 / 11**（已自带 Edge WebView2 Runtime）、**NVIDIA RTX 20 系及以上显卡**，并在 Windows 显示设置中开启 **HDR**。
-2. 解压 `RtxHdrWallpaper-v1.2.6.zip`。
-3. 右键 `install.ps1` → **使用 PowerShell 运行**（自动申请管理员权限并定位 Steam 中的 Wallpaper Engine；覆盖升级自动保留旧配置与蒙版）。
+2. 完整解压 `RtxHdrWallpaper-v1.2.7.zip` 到普通文件夹（不要在压缩包内直接运行）。
+3. 双击 **`一键安装.bat`**（或右键 `install.ps1` → **使用 PowerShell 运行**），自动申请管理员权限并定位 Steam 中的 Wallpaper Engine；覆盖升级自动保留旧配置与蒙版。若安装异常，脚本会暂停显示具体报错并将日志保存到 `%LOCALAPPDATA%\RtxHdrWallpaper\logs\install.log` 与同目录 `install-error.log`。
 4. 双击桌面快捷方式 **RTX HDR Wallpaper** 打开控制面板。
 5. **卸载**：在 Windows「设置 → 应用」中卸载 *RTX HDR for Wallpaper Engine*，或管理员运行 `uninstall.ps1`。
 

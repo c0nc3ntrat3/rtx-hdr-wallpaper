@@ -17,6 +17,7 @@ static ComPtr<ICoreWebView2Controller> g_controller;
 static ComPtr<ICoreWebView2> g_webview;
 static EventRegistrationToken g_resToken = {};
 static EventRegistrationToken g_msgToken = {};
+static EventRegistrationToken g_procFailToken = {};
 
 void PostJsonToWeb(const std::string& json) {
     if (!g_webview) return;
@@ -287,6 +288,38 @@ private:
     ULONG ref_ = 1;
 };
 
+class ProcessFailedHandler final : public ICoreWebView2ProcessFailedEventHandler {
+public:
+    STDMETHODIMP Invoke(ICoreWebView2* sender, ICoreWebView2ProcessFailedEventArgs* args) override {
+        (void)sender;
+        COREWEBVIEW2_PROCESS_FAILED_KIND kind = COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
+        if (args) args->get_ProcessFailedKind(&kind);
+        char reason[128];
+        std::snprintf(reason, sizeof(reason), "webview2_process_failed kind=%d", (int)kind);
+        HostLog("ERROR", "%s", reason);
+        RtxWriteCrashReport(DataDir(), "webview", kPanelVersion, reason, nullptr, false);
+        return S_OK;
+    }
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(ICoreWebView2ProcessFailedEventHandler)) {
+            *ppv = static_cast<ICoreWebView2ProcessFailedEventHandler*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return ++ref_; }
+    STDMETHODIMP_(ULONG) Release() override {
+        ULONG n = --ref_;
+        if (n == 0) delete this;
+        return n;
+    }
+private:
+    ULONG ref_ = 1;
+};
+
 class ControllerCompletedHandler final : public ICoreWebView2CreateCoreWebView2ControllerCompletedHandler {
 public:
     explicit ControllerCompletedHandler(std::wstring url) : url_(std::move(url)) {}
@@ -314,17 +347,23 @@ public:
                 ComPtr<WebMessageHandler> msgHandler;
                 msgHandler.Attach(new WebMessageHandler());
                 g_webview->add_WebMessageReceived(msgHandler.Get(), &g_msgToken);
+                ComPtr<ProcessFailedHandler> pfHandler;
+                pfHandler.Attach(new ProcessFailedHandler());
+                g_webview->add_ProcessFailed(pfHandler.Get(), &g_procFailToken);
                 RECT rc{};
                 if (g_hwnd && IsWindow(g_hwnd)) GetClientRect(g_hwnd, &rc);
                 g_controller->put_Bounds(rc);
                 g_controller->put_IsVisible(TRUE);
+                HostLog("INFO", "WebView2 ready, navigating UI bundle");
                 g_webview->Navigate(url_.c_str());
             }
         } else {
+            HostLog("ERROR", "CreateCoreWebView2Controller completed with hr=0x%08lX", (unsigned long)result);
             MessageBoxW(g_hwnd,
                         (L"无法初始化 WebView2 控制器（" + HrText(result) +
-                         L"），请确认 WebView2 Runtime 正常且数据目录可写。").c_str(),
-                        L"RTX HDR 1.2.6", MB_OK | MB_ICONERROR);
+                         L"），请确认 WebView2 Runtime 正常且数据目录可写。\n\n详细日志已保存到：" +
+                         HostLogsDir() + L"\\panel.log").c_str(),
+                        L"RTX HDR 1.2.7", MB_OK | MB_ICONERROR);
         }
         return S_OK;
     }
@@ -359,17 +398,20 @@ public:
             ctrlHandler.Attach(new ControllerCompletedHandler(url_));
             HRESULT hr = g_env->CreateCoreWebView2Controller(g_hwnd, ctrlHandler.Get());
             if (FAILED(hr)) {
+                HostLog("ERROR", "CreateCoreWebView2Controller call failed hr=0x%08lX", (unsigned long)hr);
                 MessageBoxW(g_hwnd,
                             (L"无法创建 WebView2 窗口控制器（" + HrText(hr) + L"）。").c_str(),
-                            L"RTX HDR 1.2.6",
+                            L"RTX HDR 1.2.7",
                             MB_OK | MB_ICONERROR);
             }
         } else {
+            HostLog("ERROR", "CreateCoreWebView2Environment failed hr=0x%08lX", (unsigned long)result);
             std::wstring msg =
                 L"未检测到 Microsoft Edge WebView2 Runtime，或其启动失败（" + HrText(result) +
                 L"）。\n\n请安装 \"Evergreen WebView2 Runtime\" 后重新启动本面板。\n"
-                L"可从 https://developer.microsoft.com/microsoft-edge/webview2/ 下载。";
-            MessageBoxW(g_hwnd, msg.c_str(), L"RTX HDR for Wallpaper Engine 1.2.6",
+                L"可从 https://developer.microsoft.com/microsoft-edge/webview2/ 下载。\n\n"
+                L"详细日志：" + HostLogsDir() + L"\\panel.log";
+            MessageBoxW(g_hwnd, msg.c_str(), L"RTX HDR for Wallpaper Engine 1.2.7",
                         MB_OK | MB_ICONERROR);
         }
         return S_OK;
@@ -419,11 +461,12 @@ HRESULT HostWebviewInit() {
     const std::wstring userData = DataDir() + L"\\webview2";
     if (!CreateDirectoryW(userData.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
         const DWORD err = GetLastError();
+        HostLog("ERROR", "CreateDirectoryW webview2 userData failed err=%lu", (unsigned long)err);
         MessageBoxW(g_hwnd,
                     (L"无法创建 WebView2 数据目录：\n" + userData +
                      L"\n错误码 " + HrText(HRESULT_FROM_WIN32(err)) +
                      L"。\n请检查当前程序与目录权限（不要以低完整性级别运行）。").c_str(),
-                    L"RTX HDR 1.2.6", MB_OK | MB_ICONERROR);
+                    L"RTX HDR 1.2.7", MB_OK | MB_ICONERROR);
         return HRESULT_FROM_WIN32(err);
     }
     // Ensure the virtual origin bypasses any system proxy so WebResourceRequested
@@ -452,8 +495,10 @@ void HostWebviewShutdown() {
     if (g_webview) {
         if (g_resToken.value) g_webview->remove_WebResourceRequested(g_resToken);
         if (g_msgToken.value) g_webview->remove_WebMessageReceived(g_msgToken);
+        if (g_procFailToken.value) g_webview->remove_ProcessFailed(g_procFailToken);
         g_resToken = {};
         g_msgToken = {};
+        g_procFailToken = {};
     }
     if (g_controller) g_controller->Close();
     g_webview.Reset();

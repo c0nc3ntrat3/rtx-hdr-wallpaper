@@ -14,6 +14,7 @@
 //    restore full D3D11 context state, and present.
 
 #include "proxy_internal.h"
+#include "../shared/crash_log.h"
 
 // ---------------------------------------------------------------- Forwarded system dxgi.dll
 typedef HRESULT(WINAPI* PFN_CreateDXGIFactory)(REFIID, void**);
@@ -61,6 +62,7 @@ std::wstring DataDir() {
 // at compile time (the same annotation is on the declaration in the header).
 void HdrLog(_In_z_ _Printf_format_string_ const char* fmt, ...) {
     const std::wstring file = DataDir() + L"\\dxgi-proxy.log";
+    RtxRotateLogIfNeeded(file);
     HANDLE h = CreateFileW(file.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
@@ -328,11 +330,13 @@ static void EnsureReal() {
         pGetDebugInterface1 = (PFN_GetDebugInterface1)GetProcAddress(g_realDxgi, "DXGIGetDebugInterface1");
         pDeclareAdapterRemovalSupport = (PFN_DeclareAdapterRemovalSupport)GetProcAddress(g_realDxgi, "DXGIDeclareAdapterRemovalSupport");
 
+        RtxInstallCrashHandlers(DataDir(), "proxy", "1.2.7", false);
         g_enabled = !FlagExists(L"dxgi-proxy.off");
         g_hdr10 = FlagExists(L"dxgi-proxy-hdr10");
         QueryWindowsDisplayState(nullptr, g_windowsHdrEnabled, g_windowsSdrWhiteNits, false);
-        HdrLog("proxy loaded (shadow-bb v2): real=%p enabled=%d hdr10=%d winHdr=%d sdrWhite=%.1f",
-               (void*)g_realDxgi, g_enabled ? 1 : 0, g_hdr10 ? 1 : 0, g_windowsHdrEnabled ? 1 : 0, g_windowsSdrWhiteNits);
+        HdrLog("proxy loaded (v1.2.7 shadow-bb v2, %s): real=%p enabled=%d hdr10=%d winHdr=%d sdrWhite=%.1f",
+               RtxQueryWindowsBuildString().c_str(), (void*)g_realDxgi,
+               g_enabled ? 1 : 0, g_hdr10 ? 1 : 0, g_windowsHdrEnabled ? 1 : 0, g_windowsSdrWhiteNits);
     });
 }
 

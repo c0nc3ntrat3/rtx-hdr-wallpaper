@@ -8,8 +8,9 @@
 #endif
 #endif
 #include "live_ipc.h"
+#include "crash_log.h"
 
-constexpr const char* kPanelVersion = "1.2.6";
+constexpr const char* kPanelVersion = "1.2.7";
 constexpr UINT kResUiHtml = 101;
 constexpr size_t kMaskRawBytes = kMaskFileBytes - kMaskHeaderBytes; // 294,912
 extern HWND g_hwnd; // defined in host_shims.cpp
@@ -30,6 +31,8 @@ void HostWebviewSetTheme(bool dark);
 void HostWebviewReveal();
 bool HostWebviewIsRevealed();
 void HostStartSplashFade();
+std::wstring HostLogsDir();
+void HostLog(const char* level, _In_z_ _Printf_format_string_ const char* fmt, ...);
 HRESULT HostWebviewInit();
 void HostWebviewResize();
 void HostWebviewShutdown();

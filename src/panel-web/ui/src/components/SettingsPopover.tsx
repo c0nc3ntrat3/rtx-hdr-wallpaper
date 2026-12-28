@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
-import { FolderOpen, Ghost, Monitor, Moon, Sun, Wrench } from 'lucide-react';
+import { FileText, FolderOpen, Ghost, Monitor, Moon, Sun, Wrench } from 'lucide-react';
 import { ThemeMode, UiPrefs } from '../types';
+import { sendBridge } from '../lib/bridge';
 import { FluentSegmented, FluentToggle, useAnimatedMount } from './FluentControls';
 
 interface SettingsPopoverProps {
@@ -108,12 +109,24 @@ export const SettingsPopover: React.FC<SettingsPopoverProps> = ({
           type="button"
           className="f-menu-item"
           onClick={() => {
+            sendBridge('openLogsDir');
+            onClose();
+          }}
+        >
+          <span className="row-gap">
+            <FileText size={14} /> 打开日志与崩溃记录
+          </span>
+        </button>
+        <button
+          type="button"
+          className="f-menu-item"
+          onClick={() => {
             onOpenDataDir();
             onClose();
           }}
         >
           <span className="row-gap">
-            <FolderOpen size={14} /> 打开配置与日志目录
+            <FolderOpen size={14} /> 打开配置与数据目录
           </span>
         </button>
         <button
