@@ -208,7 +208,7 @@ export const CompactView: React.FC<CompactViewProps> = ({
         </button>
 
         {presetsOpen && (
-          <div className="preset-grid fluent-sub-reveal" style={{ marginTop: 9 }}>
+          <div className="preset-grid" style={{ marginTop: 9 }}>
             {STYLE_PRESETS.map((p) => {
               const active = activePresetId === p.id;
               return (
