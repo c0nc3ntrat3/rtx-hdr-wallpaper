@@ -39,8 +39,8 @@ function Find-WeDir {
     param([string]$Hint)
     if (-not [string]::IsNullOrWhiteSpace($Hint)) {
         $h = $Hint.Trim('"').TrimEnd('\')
-        if (Exist (Join-Path $h 'wallpaper64.exe')) { return $h }
-        if (Exist (Join-Path $h 'wallpaper32.exe')) { return $h }
+        if (Exist ([System.IO.Path]::Combine($h, 'wallpaper64.exe'))) { return $h }
+        if (Exist ([System.IO.Path]::Combine($h, 'wallpaper32.exe'))) { return $h }
     }
     $libs = New-Object System.Collections.Generic.List[string]
     foreach ($regPath in @(
@@ -56,16 +56,22 @@ function Find-WeDir {
             }
         } catch {}
     }
-    foreach ($drive in @('C','D','E','F','G','H')) {
+    $readyDrives = @()
+    try {
+        $readyDrives = @([System.IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady } | ForEach-Object { $_.Name.TrimEnd('\') })
+    } catch {
+        $readyDrives = @('C:')
+    }
+    foreach ($driveRoot in $readyDrives) {
         foreach ($sub in @('Steam', 'Program Files (x86)\Steam', 'Program Files\Steam', 'SteamLibrary', 'Games\Steam')) {
-            $p = "${drive}:\$sub"
-            if (Exist (Join-Path $p 'steamapps\libraryfolders.vdf')) { [void]$libs.Add($p) }
-            elseif (Exist (Join-Path $p 'steamapps\common\wallpaper_engine\wallpaper64.exe')) { [void]$libs.Add($p) }
+            $p = [System.IO.Path]::Combine($driveRoot + '\', $sub)
+            if (Exist ([System.IO.Path]::Combine($p, 'steamapps\libraryfolders.vdf'))) { [void]$libs.Add($p) }
+            elseif (Exist ([System.IO.Path]::Combine($p, 'steamapps\common\wallpaper_engine\wallpaper64.exe'))) { [void]$libs.Add($p) }
         }
     }
     $snapshot = @($libs | Select-Object -Unique)
     foreach ($l in $snapshot) {
-        $vdf = Join-Path $l 'steamapps\libraryfolders.vdf'
+        $vdf = [System.IO.Path]::Combine($l, 'steamapps\libraryfolders.vdf')
         if (Exist $vdf) {
             try {
                 $txt = Get-Content -LiteralPath $vdf -Raw -ErrorAction Stop
@@ -77,9 +83,9 @@ function Find-WeDir {
         }
     }
     foreach ($l in ($libs | Select-Object -Unique)) {
-        $cand = Join-Path $l 'steamapps\common\wallpaper_engine'
-        if (Exist (Join-Path $cand 'wallpaper64.exe')) { return $cand }
-        if (Exist (Join-Path $cand 'wallpaper32.exe')) { return $cand }
+        $cand = [System.IO.Path]::Combine($l, 'steamapps\common\wallpaper_engine')
+        if (Exist ([System.IO.Path]::Combine($cand, 'wallpaper64.exe'))) { return $cand }
+        if (Exist ([System.IO.Path]::Combine($cand, 'wallpaper32.exe'))) { return $cand }
     }
     return $null
 }
