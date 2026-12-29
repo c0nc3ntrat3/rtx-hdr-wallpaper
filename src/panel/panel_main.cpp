@@ -1559,8 +1559,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case CTL_MON_COPY:
             SaveCurrentSettings();
-            CopySettingsToOtherMonitors();
-            ShowToast(hwnd, L"✓ 已把当前显示器的设置复制到其他屏");
+            if (g_wpHasProfile && !g_wpId.empty()) {
+                ShowToast(hwnd, L"当前壁纸使用独立预设，未复制到全局显示器配置");
+            } else {
+                CopySettingsToOtherMonitors();
+                ShowToast(hwnd, L"✓ 已把当前显示器的设置复制到其他屏");
+            }
             break;
 
         // Tab 0: HDR Basic (unchanged behaviour)

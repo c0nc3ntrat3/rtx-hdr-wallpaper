@@ -221,6 +221,9 @@ export const StudioView: React.FC<StudioViewProps> = ({
             <span className="wp-title-ellipsis" title={wallpaper.title || '未检测到壁纸'}>
               {wallpaper.title || '等待壁纸…'}
             </span>
+            {wallpaper.id && wallpaper.hasProfile && (
+              <span className="badge accent" title="当前壁纸已保存独立预设">独立配置</span>
+            )}
           </div>
 
           <button
@@ -234,7 +237,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
             }
             onClick={onSaveWallpaperProfile}
           >
-            <Save size={13} /> 保存壁纸预设
+            <Save size={13} /> {wallpaper.hasProfile ? '更新壁纸预设' : '保存壁纸预设'}
           </button>
 
           {wallpaper.id && wallpaper.hasProfile && (
@@ -361,7 +364,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
           onToggleBorder={() =>
             onPatchConfig(
               { regionShowBorder: !config.regionShowBorder },
-              { commit: true, saveToWallpaper: wallpaper.hasProfile }
+              { commit: true, saveToWallpaper: true }
             )
           }
           onRefreshBackbuffer={onRefreshBackbuffer}

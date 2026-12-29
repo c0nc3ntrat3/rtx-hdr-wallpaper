@@ -735,6 +735,101 @@ static void TestMaskIsolationAndLoadUndo() {
     CHECK(g_cfg.regionMaskFile == "wp_wpA.rhm");
 }
 
+// A mask commit on a real wallpaper must promote it to an independent profile
+// even when the legacy GDI mask tab is not active (g_activeTab == 0 is what the
+// WebView2 host always runs with). Global config.json must stay untouched.
+static void TestMaskCommitPromotesOutsideMaskTab() {
+    ResetPanelState();
+    ClearAllTestData();
+
+    // Clean global baseline: no regions, no mask file.
+    g_wpId.clear();
+    g_wpHasProfile = false;
+    g_activeTab = 0;
+    g_cfg = Config();
+    g_cfg.regions.clear();
+    g_cfg.regionEnabled = false;
+    g_cfg.regionBrushEnabled = false;
+    g_cfg.regionMaskFile.clear();
+    g_cfg.regionMaskRev = 0;
+    g_cfg.contrast = 0.57;
+    SaveCurrentSettings();
+    const std::string globalBefore = ReadAll(ConfigPath());
+    CHECK(!globalBefore.empty());
+    CHECK(globalBefore.find("wp_") == std::string::npos);
+    CHECK(ReadProfilesMap().empty());
+
+    g_wpId = "wpTab0";
+    g_wpHasProfile = false;
+    g_activeTab = 0;
+    LoadConfigForCurrentWallpaper();
+    CHECK(!g_wpHasProfile);
+    CHECK(g_cfg.regions.empty());
+    CHECK(g_cfg.regionMaskFile.empty());
+    CHECK_NEAR(g_cfg.contrast, 0.57, 1e-9);
+
+    std::vector<uint8_t> buf(kMaskPixels, 0);
+    buf[0] = 42;
+    buf[1] = 200;
+    buf[100] = 7;
+    CHECK(WriteMaskAndCommit(buf, true));
+
+    CHECK(g_wpHasProfile);                       // auto-promoted even on Tab 0
+    CHECK(g_cfg.regionMaskFile == "wp_wpTab0.rhm"); // bound to the wallpaper id
+    CHECK(g_cfg.regionBrushEnabled && g_cfg.regionEnabled);
+    CHECK(ReadAll(ConfigPath()) == globalBefore); // global config.json untouched
+    CHECK(g_cfg.regionMaskRev == 1);
+
+    const std::wstring maskPath = MaskDir() + L"\\wp_wpTab0.rhm";
+    std::vector<uint8_t> disk;
+    CHECK(ReadMaskFile(maskPath, disk));
+    CHECK(disk == buf);
+
+    std::string profileBlock;
+    CHECK(ProfileBlockFor("wpTab0", profileBlock));
+    if (!profileBlock.empty()) {
+        Config prof;
+        ParseConfigFields(profileBlock, prof, false);
+        CHECK(prof.regionBrushEnabled && prof.regionEnabled);
+        CHECK(prof.regionMaskFile == "wp_wpTab0.rhm");
+        CHECK(prof.regionMaskRev == 1);
+        CHECK(prof.regions.empty());
+    }
+
+    // Another wallpaper without a profile inherits the clean global config —
+    // never wpTab0's mask / brush / regions.
+    g_wpId = "wpOther";
+    g_wpHasProfile = false;
+    LoadConfigForCurrentWallpaper();
+    CHECK(!g_wpHasProfile);
+    CHECK(!g_cfg.regionBrushEnabled && !g_cfg.regionEnabled);
+    CHECK(g_cfg.regionMaskFile.empty());
+    CHECK(g_cfg.regionMaskRev == 0);
+    CHECK(g_cfg.regions.empty());
+    CHECK(ReadAll(ConfigPath()) == globalBefore);
+    EnsureBrushLoaded(true);
+    CHECK(!MaskHasInk(g_brushMask));
+
+    // Unusual / overlong wallpaper ids still get a unique g_wpId-bound mask
+    // basename instead of sharing the legacy global.rhm fallback.
+    g_wpId = std::string(60, 'a');
+    g_wpHasProfile = false;
+    g_cfg.regionMaskFile.clear();
+    const std::wstring longA = EnsureMaskFileNameW();
+    CHECK(longA.rfind(L"wp_h", 0) == 0);
+    CHECK(longA != L"global.rhm");
+    g_wpId = std::string(60, 'b');
+    g_cfg.regionMaskFile.clear();
+    const std::wstring longB = EnsureMaskFileNameW();
+    CHECK(longB.rfind(L"wp_h", 0) == 0);
+    CHECK(longA != longB);
+    g_wpId = "abc/def?x";
+    g_cfg.regionMaskFile.clear();
+    const std::wstring oddId = EnsureMaskFileNameW();
+    CHECK(oddId.rfind(L"wp_h", 0) == 0);
+    CHECK(oddId != L"global.rhm");
+}
+
 // ============================================================ 2. multi-monitor partial overrides
 static void TestMultiMonitorPartialOverridePreserved() {
     ResetPanelState();
@@ -1134,7 +1229,7 @@ static void TestPanelUiPrefs() {
     CHECK(g_uiPrefs.mode == "compact");
     CHECK(g_uiPrefs.ghostDrag);
     CHECK(g_uiPrefs.compactW == 420);
-    CHECK(g_uiPrefs.compactH == 600);
+    CHECK(g_uiPrefs.compactH == 680);
     CHECK(g_uiPrefs.studioW == 1120);
     CHECK(g_uiPrefs.studioH == 740);
     CHECK(g_uiPrefs.narrowW == LOGICAL_W);
@@ -1209,7 +1304,7 @@ static void TestPanelUiPrefs() {
     SavePanelUiPrefs();
     LoadPanelUiPrefs();
     CHECK(g_uiPrefs.compactW == 640);
-    CHECK(g_uiPrefs.compactH == 420);
+    CHECK(g_uiPrefs.compactH == 660);
     CHECK(g_uiPrefs.studioW == 2400);
     CHECK(g_uiPrefs.studioH == 620);
     CHECK(g_uiPrefs.narrowW == 1600);
@@ -1232,7 +1327,7 @@ static void TestPanelUiPrefs() {
         CHECK(g_uiPrefs.mode == "compact");
         CHECK(g_uiPrefs.ghostDrag);
         CHECK(g_uiPrefs.compactW == 420);
-        CHECK(g_uiPrefs.compactH == 600);
+        CHECK(g_uiPrefs.compactH == 680);
         CHECK(g_uiPrefs.studioW == 1120);
         CHECK(g_uiPrefs.studioH == 740);
         CHECK(g_uiPrefs.narrowW == LOGICAL_W);
@@ -1249,7 +1344,7 @@ static void TestPanelUiPrefs() {
     CHECK(!FileExistsW(ConfigPath()));
     LoadPanelUiPrefs();
     CHECK(g_uiPrefs.theme == "system" && g_uiPrefs.mode == "compact" && g_uiPrefs.ghostDrag);
-    CHECK(g_uiPrefs.compactW == 420 && g_uiPrefs.compactH == 600);
+    CHECK(g_uiPrefs.compactW == 420 && g_uiPrefs.compactH == 680);
     CHECK(g_uiPrefs.studioW == 1120 && g_uiPrefs.studioH == 740);
     CHECK(g_uiPrefs.narrowW == LOGICAL_W && g_uiPrefs.showOverlay);
 }
@@ -1730,6 +1825,7 @@ int main() {
         TestWallpaperProfileIsolation();
         TestAutoPromotionToWallpaperProfile();
         TestMaskIsolationAndLoadUndo();
+        TestMaskCommitPromotesOutsideMaskTab();
         std::printf("[2/8] multi-monitor partial override preservation\n");
         TestMultiMonitorPartialOverridePreserved();
         std::printf("[3/8] eyedropper + magic wand (connectivity/tolerance/feather/channels)\n");

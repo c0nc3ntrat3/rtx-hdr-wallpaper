@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import {
   ArrowUpRight,
+  ChevronDown,
+  ChevronRight,
   Eye,
   Monitor,
   Settings,
@@ -9,7 +11,7 @@ import {
 } from 'lucide-react';
 import { Config, HostState, ThemeMode } from '../types';
 import { clampInt } from '../lib/hdrMath';
-import { matchActivePreset, STYLE_PRESETS } from '../lib/presets';
+import { matchActivePreset, STYLE_PRESETS, StylePreset } from '../lib/presets';
 import { FluentSegmented, FluentSlider, FluentToggle } from './FluentControls';
 import { SettingsPopover } from './SettingsPopover';
 
@@ -18,6 +20,7 @@ interface CompactViewProps {
   comparing: boolean;
   onCompareHold: (active: boolean) => void;
   onPatchConfig: (patch: Partial<Config>, opts?: { commit?: boolean; saveToWallpaper?: boolean }) => void;
+  onApplyPreset: (preset: StylePreset) => void;
   onSelectMonitor: (idx: number) => void;
   onSetWallpaperHdr: (enabled: boolean) => void;
   onOpenStudio: () => void;
@@ -34,6 +37,7 @@ export const CompactView: React.FC<CompactViewProps> = ({
   comparing,
   onCompareHold,
   onPatchConfig,
+  onApplyPreset,
   onSelectMonitor,
   onSetWallpaperHdr,
   onOpenStudio,
@@ -45,8 +49,10 @@ export const CompactView: React.FC<CompactViewProps> = ({
   onDragStateChange,
 }) => {
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [presetsOpen, setPresetsOpen] = useState(false);
   const { config, wallpaper, monitors, activeMonitor, uiPrefs } = state;
   const activePresetId = matchActivePreset(config);
+  const activePresetObj = STYLE_PRESETS.find((p) => p.id === activePresetId);
   const activeMonObj = monitors.find((m) => m.key === activeMonitor) ?? monitors[0];
 
   // Intuitive Brightness slider (maps middleGrayNits 15..90; default auto ~45)
@@ -172,32 +178,54 @@ export const CompactView: React.FC<CompactViewProps> = ({
         )}
       </section>
 
-      {/* One-Click Style Presets */}
-      <section className="f-card" style={{ padding: '11px 12px' }}>
-        <div className="row-between" style={{ marginBottom: 8 }}>
+      {/* One-Click Style Presets (collapsible drawer, collapsed by default) */}
+      <section className="f-card" style={{ padding: '10px 12px' }}>
+        <button
+          type="button"
+          className="row-between"
+          onClick={() => setPresetsOpen((v) => !v)}
+          style={{
+            width: '100%',
+            background: 'transparent',
+            border: 'none',
+            padding: 0,
+            color: 'inherit',
+            cursor: 'pointer',
+          }}
+        >
           <span className="row-gap" style={{ fontWeight: 600, fontSize: 12.5 }}>
             <Sparkles size={14} color="var(--accent)" /> 风格预设
+            {!presetsOpen && (
+              <span className="badge" style={{ fontWeight: 500 }}>
+                {activePresetObj ? activePresetObj.name : '自定义'}
+              </span>
+            )}
           </span>
-          <span className="hint-text">一键出片</span>
-        </div>
+          <span className="row-gap hint-text" style={{ gap: 4 }}>
+            {presetsOpen ? '收起' : '一键出片'}
+            {presetsOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          </span>
+        </button>
 
-        <div className="preset-grid">
-          {STYLE_PRESETS.map((p) => {
-            const active = activePresetId === p.id;
-            return (
-              <button
-                key={p.id}
-                type="button"
-                className={`preset-tile${active ? ' active' : ''}`}
-                onClick={() => onPatchConfig({ hdrEnabled: true, ...p.patch }, { commit: true })}
-              >
-                <div className="preset-swatch" style={{ background: p.gradient }} />
-                <span className="preset-name">{p.name}</span>
-                <span className="preset-sub">{p.subtitle}</span>
-              </button>
-            );
-          })}
-        </div>
+        {presetsOpen && (
+          <div className="preset-grid fluent-sub-reveal" style={{ marginTop: 9 }}>
+            {STYLE_PRESETS.map((p) => {
+              const active = activePresetId === p.id;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  className={`preset-tile${active ? ' active' : ''}`}
+                  onClick={() => onApplyPreset(p)}
+                >
+                  <div className="preset-swatch" style={{ background: p.gradient }} />
+                  <span className="preset-name">{p.name}</span>
+                  <span className="preset-sub">{p.subtitle}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </section>
 
       {/* 3 Intuitive High-Frequency Sliders */}

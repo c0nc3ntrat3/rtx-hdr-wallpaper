@@ -88,7 +88,7 @@ struct PanelUiPrefs {
     std::string mode = "compact";   // "compact" | "studio"
     bool ghostDrag = true;
     int compactW = 420;
-    int compactH = 600;
+    int compactH = 680;
     int studioW = 1120;
     int studioH = 740;
     // Legacy GDI panel geometry kept for backward compatibility.

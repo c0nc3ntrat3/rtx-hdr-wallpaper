@@ -251,6 +251,56 @@ std::string BuildStateJson(bool systemDark, int previewRev) {
 }
 
 // ---------------- Config patch parsing ----------------
+static bool NearlySameRegionField(double a, double b) { return std::fabs(a - b) <= 1e-9; }
+
+// True when a setConfig patch actually changes region-HDR / mask state.
+// The React UI posts the complete Config snapshot (not a minimal diff), so mere
+// key presence would promote every ordinary grade tweak to a wallpaper profile
+// and silently disable global editing. Comparing the sanitized result with the
+// previous config keeps global grading untouched while guaranteeing that any
+// real region/mask edit on a wallpaper is persisted only to that wallpaper.
+static bool RegionMaskStateChanged(const Config& prev, const Config& next) {
+    if (prev.regionEnabled != next.regionEnabled ||
+        prev.regionBaseHdr != next.regionBaseHdr ||
+        prev.regionShowBorder != next.regionShowBorder ||
+        prev.regionBrushEnabled != next.regionBrushEnabled ||
+        prev.regionBrushStrength != next.regionBrushStrength ||
+        prev.regionBrushLumaMin != next.regionBrushLumaMin ||
+        prev.regionBrushExcludeStrength != next.regionBrushExcludeStrength ||
+        prev.regionMaskFile != next.regionMaskFile ||
+        prev.regionMaskRev != next.regionMaskRev ||
+        prev.regionFeather != next.regionFeather) {
+        return true;
+    }
+    if (prev.regions.size() != next.regions.size()) return true;
+    for (size_t i = 0; i < prev.regions.size(); ++i) {
+        const HdrRegion& a = prev.regions[i];
+        const HdrRegion& b = next.regions[i];
+        if (a.mode != b.mode || a.shape != b.shape ||
+            a.visible != b.visible || a.inverted != b.inverted ||
+            a.hueEnabled != b.hueEnabled ||
+            a.temp != b.temp || a.contrast != b.contrast || a.saturation != b.saturation ||
+            !NearlySameRegionField(a.x, b.x) || !NearlySameRegionField(a.y, b.y) ||
+            !NearlySameRegionField(a.w, b.w) || !NearlySameRegionField(a.h, b.h) ||
+            !NearlySameRegionField(a.angle, b.angle) || !NearlySameRegionField(a.radius, b.radius) ||
+            !NearlySameRegionField(a.feather, b.feather) ||
+            !NearlySameRegionField(a.strength, b.strength) ||
+            !NearlySameRegionField(a.lumaMin, b.lumaMin) ||
+            !NearlySameRegionField(a.hueCenter, b.hueCenter) ||
+            !NearlySameRegionField(a.hueRange, b.hueRange) ||
+            a.pts.size() != b.pts.size()) {
+            return true;
+        }
+        for (size_t k = 0; k < a.pts.size(); ++k) {
+            if (!NearlySameRegionField(a.pts[k].x, b.pts[k].x) ||
+                !NearlySameRegionField(a.pts[k].y, b.pts[k].y)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool ApplyConfigPatchJson(const std::string& payloadJson, bool& outSaveToWallpaper,
                           std::string& outErr) {
     outSaveToWallpaper = false;
@@ -280,11 +330,16 @@ bool ApplyConfigPatchJson(const std::string& payloadJson, bool& outSaveToWallpap
     ParseConfigFields(*patch, next, true);
     NormalizeCurvePoints(next.curvePoints);
     NormalizeRegions(next.regions);
+    const bool regionMaskChanged = RegionMaskStateChanged(g_cfg, next);
     g_cfg = next;
     if (g_brushMask.size() != kMaskPixels) g_brushMask.assign(kMaskPixels, 0);
 
     bool saveFlag = false;
     outSaveToWallpaper = GetBoolField(root, "saveToWallpaper", &saveFlag) ? saveFlag : g_wpHasProfile;
+    // A real region/mask edit on a wallpaper always belongs to that
+    // wallpaper's independent profile, even when the caller omitted
+    // saveToWallpaper (or explicitly asked for a global save).
+    if (regionMaskChanged && !g_wpId.empty()) outSaveToWallpaper = true;
     return true;
 }
 
@@ -359,6 +414,12 @@ std::string HandleBridgeMessage(const std::string& rawJson, HWND hwnd) {
         bool saveToWallpaper = false;
         bool live = false;
         GetBoolField(root, "live", &live);
+        std::string msgWpId;
+        if (GetStrField(root, "wallpaperId", &msgWpId) && !msgWpId.empty() && msgWpId != g_wpId) {
+            // A queued live save / undo from the previously active wallpaper
+            // must never be applied or persisted onto the newly selected one.
+            return live ? "" : PushState();
+        }
         std::string err;
         if (!ApplyConfigPatchJson(rawJson, saveToWallpaper, err)) return ErrorReply(err);
         if (saveToWallpaper && !g_wpId.empty()) g_wpHasProfile = true;
@@ -402,9 +463,14 @@ std::string HandleBridgeMessage(const std::string& rawJson, HWND hwnd) {
 
     if (type == "copyToOtherMonitors") {
         SaveCurrentSettings();
-        CopySettingsToOtherMonitors();
-        HostBumpPreviewRev();
-        ShowToast(hwnd, L"✓ 已把当前显示器的设置复制到其他屏");
+        if (g_wpHasProfile && !g_wpId.empty()) {
+            // A wallpaper profile must never be copied into global monitor blocks.
+            ShowToast(hwnd, L"当前壁纸使用独立预设，未复制到全局显示器配置");
+        } else {
+            CopySettingsToOtherMonitors();
+            HostBumpPreviewRev();
+            ShowToast(hwnd, L"✓ 已把当前显示器的设置复制到其他屏");
+        }
         return PushState();
     }
 
@@ -423,6 +489,8 @@ std::string HandleBridgeMessage(const std::string& rawJson, HWND hwnd) {
 
     if (type == "clearWallpaperProfile") {
         ClearWallpaperProfile();
+        EnsureRegions();
+        EnsureBrushLoaded();
         HostBumpPreviewRev();
         ShowToast(hwnd, L"✓ 已清除当前壁纸独立配置，恢复全局设置");
         return PushState();
@@ -435,6 +503,8 @@ std::string HandleBridgeMessage(const std::string& rawJson, HWND hwnd) {
         if (!Base64DecodeMask(b64, buf)) return ErrorReply("mask size must be 294912 bytes");
         bool enableBrush = false;
         if (!GetBoolField(root, "enableBrush", &enableBrush)) enableBrush = true;
+        // A mask edit must never fall through into global config.json.
+        if (!g_wpId.empty() && !g_wpHasProfile) g_wpHasProfile = true;
         if (!WriteMaskAndCommit(buf, enableBrush)) return ErrorReply("failed to write mask");
         return PushState();
     }
@@ -442,6 +512,7 @@ std::string HandleBridgeMessage(const std::string& rawJson, HWND hwnd) {
     if (type == "clearMask") {
         double ch = 3.0;
         if (!GetNumField(root, "channels", &ch)) ch = 3.0;
+        if (!g_wpId.empty() && !g_wpHasProfile) g_wpHasProfile = true;
         if (!ClearBrushMaskChannels((int)std::llround(ch))) return ErrorReply("failed to clear mask");
         return PushState();
     }
@@ -455,6 +526,7 @@ std::string HandleBridgeMessage(const std::string& rawJson, HWND hwnd) {
         GetNumField(root, "tolerance", &tolerance);
         GetNumField(root, "feather", &feather);
         GetBoolField(root, "contiguous", &contiguous);
+        if (!g_wpId.empty() && !g_wpHasProfile) g_wpHasProfile = true;
 
         if (!g_wpBgBmp) {
             if (!HostRequestBackbufferCapture(false)) EnsureWallpaperBackdrop();

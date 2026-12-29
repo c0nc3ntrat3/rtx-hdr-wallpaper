@@ -690,7 +690,7 @@ void SanitizePanelUiPrefs(PanelUiPrefs& p) {
     if (p.theme != "system" && p.theme != "dark" && p.theme != "light") p.theme = "system";
     if (p.mode != "compact" && p.mode != "studio") p.mode = "compact";
     p.compactW = ClampI(p.compactW, 360, 640);
-    p.compactH = ClampI(p.compactH, 420, 1000);
+    p.compactH = ClampI(p.compactH, 660, 1000);
     p.studioW = ClampI(p.studioW, 860, 2400);
     p.studioH = ClampI(p.studioH, 620, 1500);
     p.narrowW = ClampI(p.narrowW, 460, 1600);
@@ -712,7 +712,7 @@ void LoadPanelUiPrefs() {
         if (root.GetStr("mode", &str)) p.mode = str;
         if (root.GetBool("ghostDrag", &b)) p.ghostDrag = b;
         if (root.GetNum("compactW", &v)) p.compactW = RoundClampI(v, 360, 640);
-        if (root.GetNum("compactH", &v)) p.compactH = RoundClampI(v, 420, 1000);
+        if (root.GetNum("compactH", &v)) p.compactH = RoundClampI(v, 660, 1000);
         if (root.GetNum("studioW", &v)) p.studioW = RoundClampI(v, 860, 2400);
         if (root.GetNum("studioH", &v)) p.studioH = RoundClampI(v, 620, 1500);
         if (root.GetNum("narrowW", &v)) p.narrowW = RoundClampI(v, 460, 1600);
@@ -808,18 +808,30 @@ static std::string SanitizeMaskFileName(const std::string& raw) {
 }
 
 static std::string DefaultMaskFileName() {
-    std::string base = "global";
-    if (!g_wpId.empty() && g_wpId.size() <= 48) {
+    if (!g_wpId.empty()) {
         bool ok = true;
+        if (g_wpId.size() > 48) ok = false;
         for (char c : g_wpId) {
+            if (!ok) break;
             if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '-')) {
                 ok = false;
                 break;
             }
         }
-        if (ok) base = "wp_" + g_wpId;
+        if (ok) return "wp_" + g_wpId + ".rhm";
+        // Wallpaper ids with unusual characters or an extreme length still need
+        // a stable filename of their own; never fall back to the shared
+        // "global.rhm" (which would let two wallpapers overwrite each other).
+        unsigned long long h = 1469598103934665603ull; // FNV-1a 64-bit
+        for (unsigned char c : g_wpId) {
+            h ^= (unsigned long long)c;
+            h *= 1099511628211ull;
+        }
+        char base[32];
+        std::snprintf(base, sizeof(base), "wp_h%016llx", h);
+        return std::string(base) + ".rhm";
     }
-    return base + ".rhm";
+    return "global.rhm";
 }
 
 static void EnsureBrushVector() {
@@ -880,7 +892,11 @@ std::wstring EnsureMaskFileNameW() {
     std::string safe = SanitizeMaskFileName(g_cfg.regionMaskFile);
     // Keep every wallpaper's brush/wand mask isolated in its own wp_<id>.rhm file
     // so editing one wallpaper never overwrites another wallpaper's mask.
-    if (!g_wpId.empty() && (g_wpHasProfile || g_activeTab == 2)) {
+    // This must not depend on g_wpHasProfile or the legacy g_activeTab: the
+    // WebView2 host keeps g_activeTab at 0 and promotes the profile only when
+    // the mask is committed, so any real wallpaper always resolves to the
+    // g_wpId-bound basename while it still has no independent profile.
+    if (!g_wpId.empty()) {
         std::string expected = DefaultMaskFileName();
         if (safe.empty() || safe != expected) safe = expected;
     } else if (safe.empty()) {
@@ -1206,6 +1222,10 @@ void ClearWallpaperProfile() {
     WriteProfilesMap(profs);
     g_wpHasProfile = false;
     LoadConfigForCurrentWallpaper();
+    // LoadConfigForCurrentWallpaper only clears the loaded-mask cache; reload
+    // the brush buffer right away so callers that inspect maskHasInk or serve
+    // /api/mask never observe the removed profile's ink.
+    EnsureBrushLoaded();
     NotifyProxyConfigChanged();
 }
 
@@ -1213,6 +1233,12 @@ void ClearWallpaperProfile() {
 // save the configuration (global or current wallpaper profile).
 bool WriteMaskAndCommit(const std::vector<uint8_t>& buf, bool enableBrush) {
     if (buf.size() != kMaskPixels) return false;
+    // Any mask commit on a real wallpaper belongs to that wallpaper alone.
+    // Promote BEFORE EnsureMaskFileNameW() so both the .rhm basename
+    // (wp_<id>.rhm) and SaveCurrentSettings() target the wallpaper profile
+    // even when the legacy GDI tab (g_activeTab) is not the mask tab — the
+    // WebView2 host always runs with g_activeTab == 0.
+    if (!g_wpId.empty()) g_wpHasProfile = true;
     std::wstring name = EnsureMaskFileNameW();
     if (!WriteMaskFileAtomic(MaskDir() + L"\\" + name, buf)) return false;
     g_brushMask = buf;

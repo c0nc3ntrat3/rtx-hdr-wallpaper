@@ -775,6 +775,316 @@ static void TestCaptureBackbuffer() {
     if (fh != INVALID_HANDLE_VALUE) FindClose(fh);
 }
 
+// ============================================================ 9-11. wallpaper profile/global isolation
+static bool ProfileConfigFor(const std::string& id, Config& out) {
+    const auto profs = ReadProfilesMap();
+    const auto it = profs.find(id);
+    if (it == profs.end()) return false;
+    out = Config();
+    ParseConfigFields(it->second, out, false);
+    return true;
+}
+
+static void SeedCleanGlobal() {
+    g_wpId.clear();
+    g_wpTitle.clear();
+    g_wpHasProfile = false;
+    g_activeMonKey.clear();
+    g_multiMon = false;
+    g_activeTab = 0;
+    g_cfg = Config();
+    g_cfg.regions.clear();
+    g_cfg.regionEnabled = false;
+    g_cfg.regionBaseHdr = false;
+    g_cfg.regionShowBorder = false;
+    g_cfg.regionBrushEnabled = false;
+    g_cfg.regionMaskFile.clear();
+    g_cfg.regionMaskRev = 0;
+    g_cfg.contrast = 0.58;
+    SaveCurrentSettings();
+}
+
+// Scenario A: a region/mask edit through setConfig on a profile-less wallpaper
+// promotes it to wallpaper-profiles.json[wpA] and never touches config.json.
+static void TestWallpaperIsolationSetConfig() {
+    ResetBridgeState();
+    ClearAllTestData();
+    SeedCleanGlobal();
+    const std::string cleanGlobal = ReadAll(ConfigPath());
+    CHECK(!cleanGlobal.empty());
+    CHECK(ReadProfilesMap().empty());
+
+    JVal root;
+    g_wpId = "wpA";
+    g_wpTitle = L"Wallpaper A";
+    g_wpHasProfile = false;
+    LoadConfigForCurrentWallpaper();
+    CHECK(!g_wpHasProfile);
+    CHECK(g_cfg.regions.empty());
+
+    // Grade-only setConfig: the React UI posts the complete Config snapshot
+    // (including unchanged default region keys), so this must remain a global
+    // edit and must NOT silently promote the wallpaper to an independent profile.
+    CHECK(ParseState(HandleBridgeMessage(
+        R"JSON({"type":"setConfig","payload":{"config":{"contrast":0.61,"regionEnabled":false,"regionShowBorder":false,"regionBrushEnabled":false,"regionMaskFile":"","regionMaskRev":0,"regions":[]}}})JSON",
+        nullptr), root));
+    CHECK(!g_wpHasProfile);
+    CHECK(ReadProfilesMap().empty());
+    CHECK_NEAR(g_cfg.contrast, 0.61, 1e-6);
+    const std::string globalAfterGrade = ReadAll(ConfigPath());
+    CHECK(globalAfterGrade != cleanGlobal);
+    Config gradeGlobal;
+    ParseConfigFields(globalAfterGrade, gradeGlobal, true);
+    CHECK_NEAR(gradeGlobal.contrast, 0.61, 1e-6);
+    CHECK(gradeGlobal.regions.empty() && !gradeGlobal.regionEnabled);
+
+    // Region/mask edit WITHOUT saveToWallpaper -> auto-promote to wpA's profile.
+    CHECK(ParseState(HandleBridgeMessage(
+        R"JSON({"type":"setConfig","payload":{"config":{
+            "regionEnabled":true,"regionShowBorder":true,"regionBrushEnabled":true,
+            "regionBrushStrength":77,"regionBrushLumaMin":12,"regionBrushExcludeStrength":66,
+            "regionMaskFile":"wp_wpA.rhm","regionMaskRev":5,"regionFeather":4,
+            "regions":[{"mode":0,"shape":0,"x":0.1,"y":0.2,"w":0.3,"h":0.4,"feather":4,"strength":90}]}}})JSON",
+        nullptr), root));
+    CHECK(g_wpHasProfile);
+    const JVal* wp = root.Get("wallpaper");
+    CHECK(wp && Bool(*wp, "hasProfile"));
+    Config profA;
+    CHECK(ProfileConfigFor("wpA", profA));
+    CHECK(profA.regionEnabled && profA.regionBrushEnabled && profA.regionShowBorder);
+    CHECK(profA.regionBrushStrength == 77 && profA.regionBrushLumaMin == 12 &&
+          profA.regionBrushExcludeStrength == 66);
+    CHECK(profA.regionMaskFile == "wp_wpA.rhm" && profA.regionMaskRev == 5);
+    CHECK(profA.regions.size() == 1);
+    if (profA.regions.size() == 1) CHECK_NEAR(profA.regions[0].x, 0.1, 1e-9);
+
+    // config.json is byte-for-byte untouched by the region edit.
+    CHECK(ReadAll(ConfigPath()) == globalAfterGrade);
+    CHECK(ReadAll(ConfigPath()).find("wp_wpA.rhm") == std::string::npos);
+    Config globalAfterRegion;
+    ParseConfigFields(ReadAll(ConfigPath()), globalAfterRegion, true);
+    CHECK(globalAfterRegion.regions.empty());
+    CHECK(!globalAfterRegion.regionEnabled && !globalAfterRegion.regionBrushEnabled);
+    CHECK(globalAfterRegion.regionMaskFile.empty() && globalAfterRegion.regionMaskRev == 0);
+
+    // Even an explicit saveToWallpaper=false must not push a region edit into
+    // the global config while a real wallpaper is active.
+    CHECK(ParseState(HandleBridgeMessage(
+        R"JSON({"type":"setConfig","saveToWallpaper":false,"payload":{"config":{"regionShowBorder":false}}})JSON",
+        nullptr), root));
+    CHECK(g_wpHasProfile);
+    CHECK(ReadAll(ConfigPath()) == globalAfterGrade);
+    CHECK(ProfileConfigFor("wpA", profA));
+    CHECK(!profA.regionShowBorder);
+
+    // copyToOtherMonitors must not copy the wallpaper profile into the global
+    // per-monitor blocks of config.json.
+    MonitorEntry mon0, mon1;
+    mon0.key = "Monitor0";
+    mon0.wpId = "wpA";
+    mon1.key = "Monitor1";
+    mon1.wpId = "wpB";
+    g_monitors.push_back(mon0);
+    g_monitors.push_back(mon1);
+    g_activeMonKey = "Monitor0";
+    g_multiMon = true;
+    const std::string beforeCopy = ReadAll(ConfigPath());
+    CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"copyToOtherMonitors"})JSON", nullptr), root));
+    CHECK(ReadAll(ConfigPath()) == beforeCopy);
+    CHECK(ReadAll(ConfigPath()).find("wp_wpA.rhm") == std::string::npos);
+}
+
+// updateMask / clearMask / magicWand must also promote a profile-less
+// wallpaper before any mask/brush state is committed.
+static void TestWallpaperIsolationMaskBranches() {
+    ResetBridgeState();
+    ClearAllTestData();
+    SeedCleanGlobal();
+    const std::string savedGlobal = ReadAll(ConfigPath());
+    g_activeTab = 0;
+    JVal root;
+
+    // updateMask
+    g_wpId = "wpMask";
+    g_wpHasProfile = false;
+    LoadConfigForCurrentWallpaper();
+    CHECK(!g_wpHasProfile);
+    CHECK(g_cfg.regions.empty());
+    std::vector<uint8_t> mask(kMaskRawBytes, 0);
+    mask[0] = 111;
+    mask[1] = 222;
+    mask[2] = 33;
+    const std::string b64 = Base64Encode(mask.data(), mask.size());
+    CHECK(ParseState(HandleBridgeMessage("{\"type\":\"updateMask\",\"dataBase64\":\"" + b64 +
+                                         "\",\"enableBrush\":true}", nullptr), root));
+    CHECK(g_wpHasProfile);
+    CHECK(g_cfg.regionMaskFile == "wp_wpMask.rhm");
+    CHECK(g_cfg.regionBrushEnabled && g_cfg.regionEnabled);
+    CHECK(FileExistsW(MaskDir() + L"\\wp_wpMask.rhm"));
+    Config prof;
+    CHECK(ProfileConfigFor("wpMask", prof));
+    CHECK(prof.regionMaskFile == "wp_wpMask.rhm" && prof.regionEnabled && prof.regionBrushEnabled);
+    CHECK(ReadAll(ConfigPath()) == savedGlobal); // global config.json untouched
+    CHECK(ReadAll(ConfigPath()).find("wp_wpMask.rhm") == std::string::npos);
+    std::vector<uint8_t> disk;
+    CHECK(ReadMaskFile(MaskDir() + L"\\wp_wpMask.rhm", disk) && disk == mask);
+
+    // clearMask
+    g_wpId = "wpClear";
+    g_wpHasProfile = false;
+    LoadConfigForCurrentWallpaper();
+    CHECK(!g_wpHasProfile);
+    CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"clearMask","channels":3})JSON", nullptr), root));
+    CHECK(g_wpHasProfile);
+    CHECK(g_cfg.regionMaskFile == "wp_wpClear.rhm");
+    CHECK(FileExistsW(MaskDir() + L"\\wp_wpClear.rhm"));
+    CHECK(ProfileConfigFor("wpClear", prof));
+    CHECK(ReadAll(ConfigPath()) == savedGlobal);
+
+    // magicWand (needs a captured preview bitmap; reuse the seeded live BMP stub)
+    g_wpId = "wpWand";
+    g_wpHasProfile = false;
+    LoadConfigForCurrentWallpaper();
+    CHECK(!g_wpHasProfile);
+    g_activeMonKey = "Monitor0";
+    g_wpPreviewPath = DataDir() + L"\\preview_wand.jpg";
+    RtxHdrIpcCtrl* ipc = HostGetLiveIpc();
+    if (ipc) {
+        ipc->captureWpId[0] = '\0';
+        ipc->captureMonitorKey[0] = '\0';
+    }
+    CHECK(WriteTestBmp24(LivePreviewBmpPath(DataDir(), "Monitor0"), 16, 16, 120, 120, 240));
+    CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"captureBackbuffer"})JSON", nullptr), root));
+    CHECK(g_wpBgBmp != nullptr);
+    CHECK(ParseState(HandleBridgeMessage(
+        R"JSON({"type":"magicWand","nx":0.5,"ny":0.5,"target":0,"tolerance":30,"feather":1,"contiguous":true})JSON",
+        nullptr), root));
+    CHECK(g_wpHasProfile);
+    CHECK(g_cfg.regionMaskFile == "wp_wpWand.rhm");
+    CHECK(FileExistsW(MaskDir() + L"\\wp_wpWand.rhm"));
+    CHECK(ProfileConfigFor("wpWand", prof));
+    CHECK(ReadAll(ConfigPath()) == savedGlobal);
+    CHECK(ReadAll(ConfigPath()).find("wp_wp") == std::string::npos);
+
+    g_activeMonKey.clear();
+    g_wpPreviewPath.clear();
+    ReleaseWallpaperBackdrop();
+    g_wpBgIsLivePreview = false;
+}
+
+// Scenario B/C: switching from wpA (independent profile) to profile-less wpB
+// gives wpB the clean global config; switching back restores wpA completely.
+static void TestWallpaperIsolationProfileSwitch() {
+    ResetBridgeState();
+    ClearAllTestData();
+    SeedCleanGlobal();
+    const std::string cleanGlobal = ReadAll(ConfigPath());
+    JVal root;
+    g_activeTab = 0;
+
+    g_wpId = "wpA";
+    g_wpTitle = L"Wallpaper A";
+    g_wpHasProfile = false;
+    LoadConfigForCurrentWallpaper();
+    std::vector<uint8_t> maskA(kMaskRawBytes, 0);
+    maskA[10] = 77;
+    maskA[11] = 180;
+    const std::string b64A = Base64Encode(maskA.data(), maskA.size());
+    CHECK(ParseState(HandleBridgeMessage("{\"type\":\"updateMask\",\"dataBase64\":\"" + b64A +
+                                         "\",\"enableBrush\":true}", nullptr), root));
+    CHECK(g_wpHasProfile);
+    CHECK(ParseState(HandleBridgeMessage(
+        R"JSON({"type":"setConfig","saveToWallpaper":true,"payload":{"config":{
+            "contrast":0.73,"saturation":0.66,"vibrance":21,
+            "regionEnabled":true,"regionShowBorder":true,"regionBrushEnabled":true,
+            "regionBrushStrength":125,"regionBrushExcludeStrength":55,"regionBrushLumaMin":9,
+            "regions":[{"mode":1,"shape":1,"x":0.2,"y":0.25,"w":0.4,"h":0.3,"feather":5,"strength":70,
+                        "hueEnabled":true,"hueCenter":210,"hueRange":30,"temp":-5,"contrast":10,
+                        "saturation":-8,"visible":true,"inverted":false}]}}})JSON",
+        nullptr), root));
+    CHECK(g_wpHasProfile);
+
+    // "Save wallpaper preset": only wallpaper-profiles.json is (re)written.
+    CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"saveWallpaperProfile"})JSON", nullptr), root));
+    const JVal* wp = root.Get("wallpaper");
+    CHECK(wp && Bool(*wp, "hasProfile") && Str(*wp, "id") == "wpA");
+    CHECK(ReadAll(ConfigPath()) == cleanGlobal);
+    Config profA;
+    CHECK(ProfileConfigFor("wpA", profA));
+    CHECK_NEAR(profA.contrast, 0.73, 1e-6);
+    CHECK_NEAR(profA.saturation, 0.66, 1e-6);
+    CHECK(profA.vibrance == 21);
+    CHECK(profA.regionEnabled && profA.regionShowBorder && profA.regionBrushEnabled);
+    CHECK(profA.regionBrushStrength == 125 && profA.regionBrushExcludeStrength == 55 &&
+          profA.regionBrushLumaMin == 9);
+    CHECK(profA.regionMaskFile == "wp_wpA.rhm");
+    CHECK(profA.regions.size() == 1);
+    if (profA.regions.size() == 1) {
+        CHECK(profA.regions[0].mode == 1 && profA.regions[0].shape == 1);
+        CHECK_NEAR(profA.regions[0].x, 0.2, 1e-9);
+        CHECK(profA.regions[0].hueEnabled && profA.regions[0].hueCenter == 210);
+        CHECK(profA.regions[0].temp == -5 && profA.regions[0].contrast == 10 &&
+              profA.regions[0].saturation == -8);
+    }
+
+    // Scenario B: wpB has no profile -> clean global config, no wpA leak.
+    g_wpId = "wpB";
+    g_wpTitle = L"Wallpaper B";
+    g_wpHasProfile = false;
+    LoadConfigForCurrentWallpaper();
+    CHECK(!g_wpHasProfile);
+    CHECK(g_cfg.regions.empty());
+    CHECK(!g_cfg.regionEnabled && !g_cfg.regionBaseHdr && !g_cfg.regionShowBorder);
+    CHECK(!g_cfg.regionBrushEnabled);
+    CHECK(g_cfg.regionMaskFile.empty());
+    CHECK(g_cfg.regionMaskRev == 0);
+    CHECK_NEAR(g_cfg.contrast, 0.58, 1e-6);
+    CHECK_NEAR(g_cfg.saturation, 0.50, 1e-6);
+    CHECK(g_cfg.vibrance == 0);
+    auto profs = ReadProfilesMap();
+    CHECK(profs.find("wpA") != profs.end());
+    CHECK(profs.find("wpB") == profs.end());
+    EnsureBrushLoaded(true);
+    CHECK(!MaskHasInk(g_brushMask));
+
+    // State JSON for wpB: hasProfile=false, clean regions/mask/brush, no ink.
+    CHECK(ParseState(HandleBridgeMessage(R"JSON({"type":"ready"})JSON", nullptr), root));
+    wp = root.Get("wallpaper");
+    CHECK(wp && Str(*wp, "id") == "wpB" && !Bool(*wp, "hasProfile"));
+    const JVal* cfgJson = root.Get("config");
+    CHECK(cfgJson && !Bool(*cfgJson, "regionEnabled") && !Bool(*cfgJson, "regionBrushEnabled"));
+    CHECK(cfgJson && cfgJson->Get("regionMaskFile") && Str(*cfgJson, "regionMaskFile").empty());
+    const JVal* regs = cfgJson ? cfgJson->Get("regions") : nullptr;
+    CHECK(regs && regs->kind == JVal::K_ARR && regs->arr.empty());
+    CHECK(!Bool(root, "maskHasInk"));
+    CHECK(ReadAll(ConfigPath()) == cleanGlobal);
+
+    // Scenario C: switch back to wpA -> whole profile restored.
+    g_wpId = "wpA";
+    g_wpTitle = L"Wallpaper A";
+    LoadConfigForCurrentWallpaper();
+    CHECK(g_wpHasProfile);
+    CHECK_NEAR(g_cfg.contrast, 0.73, 1e-6);
+    CHECK_NEAR(g_cfg.saturation, 0.66, 1e-6);
+    CHECK(g_cfg.vibrance == 21);
+    CHECK(g_cfg.regionEnabled && g_cfg.regionShowBorder && g_cfg.regionBrushEnabled);
+    CHECK(g_cfg.regionMaskFile == "wp_wpA.rhm");
+    CHECK(g_cfg.regions.size() == 1);
+    EnsureBrushLoaded(true);
+    CHECK(g_brushMask[10] == 77 && g_brushMask[11] == 180);
+    CHECK(MaskHasInk(g_brushMask));
+
+    // ... and wpB is still clean afterwards.
+    g_wpId = "wpB";
+    g_wpHasProfile = false;
+    LoadConfigForCurrentWallpaper();
+    CHECK(!g_wpHasProfile && g_cfg.regions.empty() && g_cfg.regionMaskFile.empty());
+    CHECK(!g_cfg.regionBrushEnabled && !g_cfg.regionEnabled);
+    EnsureBrushLoaded(true);
+    CHECK(!MaskHasInk(g_brushMask));
+    CHECK(ReadAll(ConfigPath()) == cleanGlobal);
+}
+
 int main() {
     std::printf("RTX HDR WebView2 bridge tests (headless, isolated data dir)\n");
     if (!SetupIsolatedDataDir()) {
@@ -787,22 +1097,28 @@ int main() {
     CHECK(gdipStatus == Ok);
     HostInitShims();
     if (gdipStatus == Ok) {
-        std::printf("[1/8] BuildStateJson completeness\n");
+        std::printf("[1/11] BuildStateJson completeness\n");
         TestBuildStateJson();
-        std::printf("[2/8] ApplyConfigPatchJson partial/full/empty-regions/curve\n");
+        std::printf("[2/11] ApplyConfigPatchJson partial/full/empty-regions/curve\n");
         TestApplyConfigPatchJson();
-        std::printf("[3/8] Base64 mask codec strict length\n");
+        std::printf("[3/11] Base64 mask codec strict length\n");
         TestBase64Mask();
-        std::printf("[4/8] bridge dispatch + uiPrefs/windowMode persistence\n");
+        std::printf("[4/11] bridge dispatch + uiPrefs/windowMode persistence\n");
         TestBridgeMessages();
-        std::printf("[5/8] setConfig hdrEnabled sync with independent profile\n");
+        std::printf("[5/11] setConfig hdrEnabled sync with independent profile\n");
         TestSetConfigHdrSync();
-        std::printf("[6/8] setCompare IPC fast path and legacy fallback\n");
+        std::printf("[6/11] setCompare IPC fast path and legacy fallback\n");
         TestSetCompare();
-        std::printf("[7/8] saveWallpaperProfile independent preset\n");
+        std::printf("[7/11] saveWallpaperProfile independent preset\n");
         TestSaveWallpaperProfile();
-        std::printf("[8/8] captureBackbuffer clean preview (no desktop BitBlt)\n");
+        std::printf("[8/11] captureBackbuffer clean preview (no desktop BitBlt)\n");
         TestCaptureBackbuffer();
+        std::printf("[9/11] wallpaper isolation: region setConfig promotes, grade stays global\n");
+        TestWallpaperIsolationSetConfig();
+        std::printf("[10/11] wallpaper isolation: updateMask/clearMask/magicWand promote\n");
+        TestWallpaperIsolationMaskBranches();
+        std::printf("[11/11] wallpaper isolation: save/restore profile, clean switch to wpB\n");
+        TestWallpaperIsolationProfileSwitch();
     }
     if (gdipStatus == Ok) GdiplusShutdown(gdipToken);
     RestoreEnv();

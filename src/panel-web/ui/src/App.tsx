@@ -23,6 +23,7 @@ import {
   sendBridge,
   subscribeBridge,
 } from './lib/bridge';
+import { StylePreset } from './lib/presets';
 import {
   clamp,
   createDefaultRegion,
@@ -79,9 +80,14 @@ export const App: React.FC = () => {
   const redoStackRef = useRef<Config[]>([]);
   const [undoMeta, setUndoMeta] = useState({ canUndo: false, canRedo: false });
   const dragSnapshotRef = useRef<Config | null>(null);
+  const studioStashRef = useRef<Config | null>(null);
   const liveSaveTimerRef = useRef<number | null>(null);
   const liveSaveLastMsRef = useRef<number>(0);
-  const pendingLiveRef = useRef<{ config: Config; saveToWallpaper: boolean } | null>(null);
+  const pendingLiveRef = useRef<{
+    config: Config;
+    saveToWallpaper: boolean;
+    wallpaperId: string;
+  } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const toastExitRef = useRef<number | null>(null);
   const uiPaintedSentRef = useRef(false);
@@ -171,7 +177,10 @@ export const App: React.FC = () => {
     };
   }, [hostHydrated]);
 
-  // Fetch RG8 brush mask whenever host maskRev changes
+  // Fetch RG8 brush mask whenever host maskRev changes. hasProfile is part of
+  // the key so clearing/saving a profile (which may swap between the global and
+  // per-wallpaper .rhm files with the same rev) always refetches the matching
+  // brush mask.
   useEffect(() => {
     let cancelled = false;
     fetchMaskBinary(state.maskRev).then((buf) => {
@@ -183,7 +192,7 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [state.maskRev, state.wallpaper.id]);
+  }, [state.maskRev, state.wallpaper.id, state.wallpaper.hasProfile]);
 
   // Fetch and parse .cube 3D LUT when lutPath changes
   useEffect(() => {
@@ -263,12 +272,20 @@ export const App: React.FC = () => {
           liveSaveTimerRef.current = null;
         }
         liveSaveLastMsRef.current = performance.now();
-        sendBridge('setConfig', { config: nextCfg, saveToWallpaper });
+        sendBridge('setConfig', {
+          config: nextCfg,
+          saveToWallpaper,
+          wallpaperId: stateRef.current.wallpaper.id,
+        });
       } else {
         if (!dragSnapshotRef.current) {
           dragSnapshotRef.current = cloneConfig(beforeSnap);
         }
-        pendingLiveRef.current = { config: nextCfg, saveToWallpaper };
+        pendingLiveRef.current = {
+          config: nextCfg,
+          saveToWallpaper,
+          wallpaperId: stateRef.current.wallpaper.id,
+        };
         const flushLive = () => {
           const pending = pendingLiveRef.current;
           if (!pending) return;
@@ -277,6 +294,7 @@ export const App: React.FC = () => {
           sendBridge('setConfig', {
             config: pending.config,
             saveToWallpaper: pending.saveToWallpaper,
+            wallpaperId: pending.wallpaperId,
             live: true,
           });
         };
@@ -295,6 +313,58 @@ export const App: React.FC = () => {
     [pushUndoSnapshot]
   );
 
+  // Clear stashed studio config, queued live saves and undo history when
+  // switching wallpaper or monitor so parameters from another wallpaper are
+  // never restored or applied/saved onto the new one.
+  useEffect(() => {
+    studioStashRef.current = null;
+    pendingLiveRef.current = null;
+    dragSnapshotRef.current = null;
+    if (liveSaveTimerRef.current !== null) {
+      window.clearTimeout(liveSaveTimerRef.current);
+      liveSaveTimerRef.current = null;
+    }
+    undoStackRef.current = [];
+    redoStackRef.current = [];
+    setUndoMeta({ canUndo: false, canRedo: false });
+  }, [state.wallpaper.id, state.activeMonitor]);
+
+  // Apply a Compact-mode style preset while stashing the pre-preset Studio
+  // parameters in memory so opening Studio restores them seamlessly.
+  const handleApplyCompactPreset = useCallback(
+    (preset: StylePreset) => {
+      if (!studioStashRef.current) {
+        studioStashRef.current = cloneConfig(stateRef.current.config);
+      }
+      patchConfig({ hdrEnabled: true, ...preset.patch }, { commit: true });
+      showToast(`已应用「${preset.name}」，不影响专业台参数`);
+    },
+    [patchConfig, showToast]
+  );
+
+  // Opening Studio restores stashed pre-preset parameters (if user tried a
+  // Compact preset earlier in this session) before switching window mode.
+  const handleOpenStudio = useCallback(() => {
+    const stashed = studioStashRef.current;
+    if (stashed) {
+      studioStashRef.current = null;
+      const restored: Config = {
+        ...stashed,
+        hdrEnabled: stateRef.current.config.hdrEnabled,
+      };
+      const saveToWallpaper = stateRef.current.wallpaper.hasProfile;
+      stateRef.current = { ...stateRef.current, config: restored };
+      setState((prev) => ({ ...prev, config: restored }));
+      sendBridge('setConfig', {
+        config: restored,
+        saveToWallpaper,
+        wallpaperId: stateRef.current.wallpaper.id,
+      });
+      showToast('已恢复专业台参数');
+    }
+    sendBridge('setWindowMode', { mode: 'studio' });
+  }, [showToast]);
+
   // Undo / Redo handlers
   const handleUndo = useCallback(() => {
     const prev = undoStackRef.current.pop();
@@ -305,6 +375,7 @@ export const App: React.FC = () => {
     sendBridge('setConfig', {
       config: prev,
       saveToWallpaper: stateRef.current.wallpaper.hasProfile,
+      wallpaperId: stateRef.current.wallpaper.id,
     });
     showToast('已撤销上一步调整');
   }, [syncUndoMeta, showToast]);
@@ -318,6 +389,7 @@ export const App: React.FC = () => {
     sendBridge('setConfig', {
       config: next,
       saveToWallpaper: stateRef.current.wallpaper.hasProfile,
+      wallpaperId: stateRef.current.wallpaper.id,
     });
     showToast('已重做调整');
   }, [syncUndoMeta, showToast]);
@@ -660,9 +732,10 @@ export const App: React.FC = () => {
           comparing={compareOriginal}
           onCompareHold={handleCompareHold}
           onPatchConfig={patchConfig}
+          onApplyPreset={handleApplyCompactPreset}
           onSelectMonitor={(index) => sendBridge('selectMonitor', { index })}
           onSetWallpaperHdr={(enabled) => sendBridge('setWallpaperHdr', { enabled })}
-          onOpenStudio={() => sendBridge('setWindowMode', { mode: 'studio' })}
+          onOpenStudio={handleOpenStudio}
           onOpenShareModal={() => setShareModalOpen(true)}
           onSetTheme={handleSetTheme}
           onSetGhostDrag={handleSetGhostDrag}

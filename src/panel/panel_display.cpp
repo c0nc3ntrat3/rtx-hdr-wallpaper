@@ -412,6 +412,10 @@ static void RefreshMonitors() {
 
 // Copy the current monitor's settings into every other active monitor's block.
 void CopySettingsToOtherMonitors() {
+    // A wallpaper with an independent profile lives in wallpaper-profiles.json:
+    // copying its wallpaper-specific regions / masks into config.json["monitors"]
+    // would leak them to every other wallpaper. Skip that copy entirely.
+    if (g_wpHasProfile && !g_wpId.empty()) return;
     std::string gj = ReadAll(ConfigPath());
     Config top;
     if (!gj.empty()) ParseConfigFields(gj, top, true);

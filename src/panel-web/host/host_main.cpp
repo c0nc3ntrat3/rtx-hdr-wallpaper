@@ -549,6 +549,13 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_wpBgIsDesktopCapture = false;
                 HostRequestBackbufferCapture(true);
                 HostBumpPreviewRev();
+                // RefreshWallpaperAndInstall(true) reloaded g_cfg for the new
+                // wallpaper (clean global config or its own profile). Reload
+                // the mask matching that config as well, before snapshotting,
+                // so the WebView never sees the previous wallpaper's
+                // maskHasInk / mask buffer after a wallpaper switch.
+                EnsureRegions();
+                EnsureBrushLoaded();
                 PostJsonToWeb(BuildStateJson(HostGetSystemDark(), HostGetPreviewRev()));
             }
         }
@@ -618,6 +625,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     QueryDisplay();
     RefreshWallpaperAndInstall(false);
     LoadConfigForCurrentWallpaper();
+    EnsureRegions();
+    EnsureBrushLoaded();
     LoadPanelUiPrefs();
     SanitizePanelUiPrefs(g_uiPrefs);
     HostInitShims();
