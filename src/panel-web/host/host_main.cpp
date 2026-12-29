@@ -162,7 +162,7 @@ static void DrawWin11SplashContent(Graphics& g, int cw, int ch, bool dark, doubl
         sf.SetLineAlignment(StringAlignmentNear);
         g.DrawString(L"RTX HDR", -1, &titleFont,
                      RectF(0.0f, by + badgeSz + 12.0f * scale, (float)cw, 24.0f * scale), &sf, &titleBr);
-        g.DrawString(L"v1.2.6", -1, &subFont,
+        g.DrawString(L"v1.2.7", -1, &subFont,
                      RectF(0.0f, by + badgeSz + 34.0f * scale, (float)cw, 18.0f * scale), &sf, &subBr);
     }
 

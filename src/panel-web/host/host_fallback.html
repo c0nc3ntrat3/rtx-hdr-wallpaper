@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>RTX HDR for Wallpaper Engine · 1.2.6</title>
+<title>RTX HDR for Wallpaper Engine · 1.2.7</title>
 <style>
   body { margin: 0; padding: 28px; font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
          background: #11151c; color: #e8edf5; }
@@ -15,7 +15,7 @@
 </style>
 </head>
 <body>
-  <h1>RTX HDR for Wallpaper Engine <span class="badge">1.2.6</span></h1>
+  <h1>RTX HDR for Wallpaper Engine <span class="badge">1.2.7</span></h1>
   <p class="muted">WebView2 原生宿主自检页 — 前端资源尚未构建，当前使用内置兜底页面。</p>
   <pre id="status">桥接状态：正在握手...</pre>
 <script>
@@ -24,7 +24,7 @@
     const cfg = state && state.config || {};
     const prefs = state && state.uiPrefs || {};
     el.textContent = [
-      '版本: ' + (state && state.version || '1.2.6'),
+      '版本: ' + (state && state.version || '1.2.7'),
       '桥接: 已连接 (WebView2 WebMessage)',
       '代理安装: ' + (state && state.proxyInstalled ? '是' : '否'),
       '壁纸引擎运行: ' + (state && state.weRunning ? '是' : '否'),

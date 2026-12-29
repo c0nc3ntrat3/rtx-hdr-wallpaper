@@ -617,6 +617,8 @@ body,
   overflow-y: auto;
 }
 .compact-header {
+  position: relative;
+  z-index: 40;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -782,6 +784,8 @@ body,
   overflow: hidden;
 }
 .studio-topbar {
+  position: relative;
+  z-index: 40;
   height: 46px;
   flex-shrink: 0;
   display: flex;
