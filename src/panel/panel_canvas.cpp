@@ -1142,7 +1142,7 @@ bool CreateTypedMaskLayer(int kind) {
 
     const int idx = (int)g_cfg.regions.size();
     HdrRegion r;
-    r.mode = 0;
+    r.mode = g_cfg.regionBaseHdr ? 1 : 0;
     r.visible = true;
     r.inverted = false;
     r.strength = 100.0;

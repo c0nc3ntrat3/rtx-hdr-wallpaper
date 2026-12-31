@@ -107,7 +107,7 @@ const defaultConfig = (): Config => ({
   bloomThreshold: 150,
   bloomRadius: 50,
   regionEnabled: false,
-  regionBaseHdr: false,
+  regionBaseHdr: true,
   regionShowBorder: false,
   regionBrushEnabled: false,
   regionBrushStrength: 100,

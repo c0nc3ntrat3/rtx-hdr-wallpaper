@@ -64,12 +64,12 @@ export const App: React.FC = () => {
   const [shareModalOpen, setShareModalOpen] = useState(false);
 
   const [brushTool, setBrushTool] = useState<BrushToolState>({
-    mode: 0,
+    mode: 1,
     radius: 22,
     feather: 0.55,
   });
   const [wandTool, setWandTool] = useState<WandToolState>({
-    target: 0,
+    target: 1,
     tolerance: 22,
     contiguous: true,
     feather: 2,
@@ -435,13 +435,16 @@ export const App: React.FC = () => {
   const handleCreateMask = useCallback(
     (kind: MaskCreateKind) => {
       setInspectorTab('masks');
+      const defaultMode: 0 | 1 = stateRef.current.config.regionBaseHdr ? 1 : 0;
       if (kind === 'brush') {
         patchConfig({ regionEnabled: true, regionBrushEnabled: true }, { commit: true, saveToWallpaper: true });
+        setBrushTool((prev) => (prev.mode === 2 ? prev : { ...prev, mode: defaultMode }));
         setMaskTarget('brush');
         return;
       }
       if (kind === 'wand') {
         patchConfig({ regionEnabled: true, regionBrushEnabled: true }, { commit: true, saveToWallpaper: true });
+        setWandTool((prev) => (prev.target === 2 ? prev : { ...prev, target: defaultMode }));
         setMaskTarget('wand');
         return;
       }
@@ -453,16 +456,17 @@ export const App: React.FC = () => {
       let nextReg: HdrRegion;
       switch (kind) {
         case 'gradient':
-          nextReg = createDefaultRegion({ shape: 2, x: 0.5, y: 0.12, w: 0.5, h: 0.86, feather: 0 });
+          nextReg = createDefaultRegion({ mode: defaultMode, shape: 2, x: 0.5, y: 0.12, w: 0.5, h: 0.86, feather: 0 });
           break;
         case 'radial':
-          nextReg = createDefaultRegion({ shape: 1, x: 0.25, y: 0.2, w: 0.5, h: 0.6, feather: 6 });
+          nextReg = createDefaultRegion({ mode: defaultMode, shape: 1, x: 0.25, y: 0.2, w: 0.5, h: 0.6, feather: 6 });
           break;
         case 'polygon':
-          nextReg = createDefaultRegion({ shape: 3, pts: defaultDiamondPts(0.24, 0.18, 0.52, 0.64), feather: 3 });
+          nextReg = createDefaultRegion({ mode: defaultMode, shape: 3, pts: defaultDiamondPts(0.24, 0.18, 0.52, 0.64), feather: 3 });
           break;
         case 'colorRange':
           nextReg = createDefaultRegion({
+            mode: defaultMode,
             shape: 0,
             x: 0,
             y: 0,
@@ -476,6 +480,7 @@ export const App: React.FC = () => {
           break;
         case 'lumaRange':
           nextReg = createDefaultRegion({
+            mode: defaultMode,
             shape: 0,
             x: 0,
             y: 0,
@@ -486,7 +491,7 @@ export const App: React.FC = () => {
           });
           break;
         default:
-          nextReg = createDefaultRegion({ shape: 0, x: 0.25, y: 0.2, w: 0.5, h: 0.6, feather: 3 });
+          nextReg = createDefaultRegion({ mode: defaultMode, shape: 0, x: 0.25, y: 0.2, w: 0.5, h: 0.6, feather: 3 });
       }
       const nextRegions = [...curRegs, nextReg];
       patchConfig({ regionEnabled: true, regions: nextRegions }, { commit: true, saveToWallpaper: true });

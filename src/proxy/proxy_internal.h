@@ -92,7 +92,7 @@ struct Params {
     // v2 layered engine. regionInvert / regionFeather are legacy v1 fields that
     // are only used for config migration and as the default per-layer feather.
     int regionEnabled = 0;
-    int regionBaseHdr = 0;         // 0 = native SDR base, 1 = global HDR base
+    int regionBaseHdr = 1;         // 0 = native SDR base, 1 = global HDR base
     int regionInvert = 0;          // legacy v1 flag (migration only)
     double regionFeather = 3.0;    // legacy top-level default feather, 0..20 (% of screen height)
     int regionShowBorder = 0;

@@ -185,7 +185,7 @@ struct Config {
 
     // Region HDR v2 (shared schema with dxgi_proxy.cpp and wallpaper-profiles.json)
     bool regionEnabled = false;
-    bool regionBaseHdr = false;       // false = native SDR base, true = full-screen HDR base
+    bool regionBaseHdr = true;        // false = native SDR base, true = full-screen HDR base
     bool regionShowBorder = false;    // mode-coloured outline preview on the wallpaper
     bool regionBrushEnabled = false;  // free-hand brush mask layer
     int regionBrushStrength = 100;    // 0..150 %
